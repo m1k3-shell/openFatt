@@ -475,7 +475,8 @@ pub fn from_document(company: &Company, doc: &Document, totals: &Totals) -> Prin
                 info.push(("Trasporto a cura".into(), t.by.clone()));
             }
             if !t.carrier.is_empty() {
-                info.push(("Vettore".into(), t.carrier.clone()));
+                let vat = t.carrier_vat.trim();
+                info.push(("Vettore".into(), if vat.is_empty() { t.carrier.clone() } else { format!("{} - P.IVA {}", t.carrier, vat) }));
             }
             if let Some(n) = t.packages {
                 info.push(("Colli".into(), n.to_string()));

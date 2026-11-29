@@ -71,6 +71,8 @@ pub struct ChartOfAccounts {
     /// scadenze, senza voce).
     pub customers_code: String,
     pub suppliers_code: String,
+    /// Indirizzo email dello studio, per mandargli le fatture e i registri del periodo.
+    pub accountant_email: String,
 }
 
 fn acc(code: &str, name: &str, kind: AccountKind, group: &str) -> LedgerAccount {
@@ -107,6 +109,7 @@ impl ChartOfAccounts {
             vat_codes: Vec::new(),
             customers_code: String::new(),
             suppliers_code: String::new(),
+            accountant_email: String::new(),
         }
     }
 
@@ -185,7 +188,102 @@ pub fn sixteenth_after(d: NaiveDate) -> NaiveDate {
     due
 }
 
+/// Imposta di bollo delle fatture elettroniche di un trimestre (bollo virtuale).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct StampQuarter {
+    pub quarter: u32,
+    /// Fatture con BolloVirtuale SI trasmesse allo SdI (scartate e da inviare escluse).
+    pub count: usize,
+    pub amount: Decimal,
+}
+
+/// Soglia sotto la quale il bollo del primo (e del secondo) trimestre si versa insieme a
+/// quello dei trimestri successivi (art. 6 c. 2 DM 17/06/2014, importo del DL 73/2022 per
+/// le fatture dal 2023).
+pub const STAMP_DEFERRAL_LIMIT: Decimal = Decimal::from_parts(5000, 0, 0, false, 0);
+
+/// Codice tributo F24 del bollo sulle fatture elettroniche per trimestre (ris. AdE 42/E/2019).
+pub fn stamp_tax_code(quarter: u32) -> &'static str {
+    match quarter {
+        1 => "2521",
+        2 => "2522",
+        3 => "2523",
+        _ => "2524",
+    }
+}
+
+/// Primo giorno lavorativo da `d`: salta sabato, domenica e le festività nazionali a data
+/// fissa (Pasquetta non cade mai sulle scadenze del bollo).
+fn next_business_day(mut d: NaiveDate) -> NaiveDate {
+    const HOLIDAYS: [(u32, u32); 10] = [(1, 1), (1, 6), (4, 25), (5, 1), (6, 2), (8, 15), (11, 1), (12, 8), (12, 25), (12, 26)];
+    while matches!(d.weekday(), chrono::Weekday::Sat | chrono::Weekday::Sun) || HOLIDAYS.contains(&(d.month(), d.day())) {
+        d = d.succ_opt().unwrap();
+    }
+    d
+}
+
+/// Versamenti del bollo dell'anno: (mese che chiude i trimestri da versare, scadenza,
+/// trimestri). Scadenze: 31 maggio, 30 settembre, 30 novembre e ultimo giorno di febbraio
+/// dell'anno dopo; il primo trimestre fino a 5.000 € va con il secondo, primo e secondo
+/// insieme fino a 5.000 € vanno con il terzo. Sabato e domenica spostano al lunedì.
+pub fn stamp_schedule(year: i32, q: &[StampQuarter; 4]) -> Vec<(u32, NaiveDate, Vec<u32>)> {
+    let d = |y: i32, m: u32, dd: u32| next_business_day(NaiveDate::from_ymd_opt(y, m, dd).unwrap());
+    let a = |i: usize| q[i].amount;
+    let mut out = Vec::new();
+    let first_two = a(0) + a(1);
+    if a(0) > STAMP_DEFERRAL_LIMIT {
+        out.push((3, d(year, 5, 31), vec![1]));
+    }
+    let mut sep = Vec::new();
+    if a(0) <= STAMP_DEFERRAL_LIMIT && first_two > STAMP_DEFERRAL_LIMIT {
+        sep.push(1);
+    }
+    if first_two > STAMP_DEFERRAL_LIMIT {
+        sep.push(2);
+    }
+    out.push((6, d(year, 9, 30), sep));
+    let mut nov = Vec::new();
+    if first_two <= STAMP_DEFERRAL_LIMIT {
+        nov.extend([1, 2]);
+    }
+    nov.push(3);
+    out.push((9, d(year, 11, 30), nov));
+    let feb_end = NaiveDate::from_ymd_opt(year + 1, 3, 1).unwrap().pred_opt().unwrap();
+    out.push((12, next_business_day(feb_end), vec![4]));
+    // trimestri senza bollo: niente da versare
+    out.into_iter().map(|(m, due, qs)| (m, due, qs.into_iter().filter(|n| q[*n as usize - 1].amount > Decimal::ZERO).collect::<Vec<_>>())).filter(|(_, _, qs)| !qs.is_empty()).collect()
+}
+
+fn xml_tag<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
+    let open = format!("<{}>", tag);
+    let start = xml.find(&open)? + open.len();
+    let end = xml[start..].find(&format!("</{}>", tag))? + start;
+    Some(xml[start..end].trim())
+}
+
 impl Store {
+    /// Bollo virtuale delle fatture elettroniche emesse nei quattro trimestri dell'anno,
+    /// dalla data del documento. È lo stesso calcolo che l'Agenzia mette a disposizione nel
+    /// portale Fatture e Corrispettivi: prima di versare va confrontato con quello.
+    pub fn stamp_duty_quarters(&self, year: i32) -> Result<[StampQuarter; 4]> {
+        let mut q: [StampQuarter; 4] = std::array::from_fn(|i| StampQuarter { quarter: i as u32 + 1, ..Default::default() });
+        for e in self.einvoices(crate::Direction::Out, "", Some(year))? {
+            if matches!(e.status, crate::EInvoiceStatus::ToSend | crate::EInvoiceStatus::Rejected) {
+                continue;
+            }
+            let xml = String::from_utf8_lossy(&e.xml);
+            if xml_tag(&xml, "BolloVirtuale") != Some("SI") {
+                continue;
+            }
+            let Some(month) = e.doc_date.get(5..7).and_then(|m| m.parse::<u32>().ok()).filter(|m| (1..=12).contains(m)) else { continue };
+            let amount = xml_tag(&xml, "ImportoBollo").and_then(|v| v.parse::<Decimal>().ok()).unwrap_or(Decimal::new(200, 2));
+            let slot = &mut q[((month - 1) / 3) as usize];
+            slot.count += 1;
+            slot.amount += amount;
+        }
+        Ok(q)
+    }
+
     pub fn chart_of_accounts(&self) -> Result<ChartOfAccounts> {
         let v: Option<ChartOfAccounts> = self.get_setting("chart_of_accounts")?;
         Ok(v.unwrap_or_else(ChartOfAccounts::standard))
@@ -391,6 +489,23 @@ impl Store {
         if !items.is_empty() {
             out.push(F24Proposal { due: sixteenth_after(first), items });
         }
+        // bollo delle fatture elettroniche: trimestri che si versano dopo questo mese
+        if month % 3 == 0 {
+            let q = self.stamp_duty_quarters(year)?;
+            for (m, due, quarters) in stamp_schedule(year, &q) {
+                if m != month {
+                    continue;
+                }
+                let items = quarters
+                    .iter()
+                    .map(|n| {
+                        let sq = &q[*n as usize - 1];
+                        F24Item { code: stamp_tax_code(*n).into(), label: format!("Imposta di bollo fatture elettroniche, {}° trimestre ({} fatture)", n, sq.count), period: String::new(), year, amount: sq.amount }
+                    })
+                    .collect();
+                out.push(F24Proposal { due, items });
+            }
+        }
         // IVA: periodo che si chiude con questo mese
         let s = self.vat_settings()?;
         let p = Period::containing(first, s.periodicity);
@@ -454,11 +569,11 @@ impl Store {
 }
 
 /// Importo con due decimali e la virgola.
-fn num2(d: Decimal) -> String {
+pub(crate) fn num2(d: Decimal) -> String {
     format!("{:.2}", d.round_dp(2)).replace('.', ",")
 }
 
-fn csv_cell(s: &str) -> String {
+pub(crate) fn csv_cell(s: &str) -> String {
     // niente formule da fuori (=, +, -, @ in testa) e virgolette raddoppiate
     let s = if s.starts_with(['=', '+', '@']) || (s.starts_with('-') && s[1..].parse::<f64>().is_err()) { format!("'{}", s) } else { s.to_string() };
     if s.contains([';', '"', '\n', '\r']) {
@@ -758,5 +873,47 @@ mod tests {
         // scadenza al 16 spostata dal fine settimana
         assert_eq!(sixteenth_after(d(2026, 7, 3)), d(2026, 8, 17));
         assert_eq!(sixteenth_after(d(2026, 12, 3)), d(2027, 1, 18));
+    }
+
+    #[test]
+    fn bollo_fatture_elettroniche_trimestri_e_scadenze() {
+        let q = |a: [i64; 4]| -> [StampQuarter; 4] { std::array::from_fn(|i| StampQuarter { quarter: i as u32 + 1, count: 0, amount: Decimal::from(a[i]) }) };
+        // sotto la soglia: primo e secondo trimestre vanno con il terzo (30/11/2026 è lunedì)
+        let s = stamp_schedule(2026, &q([100, 200, 300, 400]));
+        assert_eq!(s, vec![(9, d(2026, 11, 30), vec![1, 2, 3]), (12, d(2027, 3, 1), vec![4])], "28/2/2027 è domenica: si va al lunedì");
+        // primo trimestre sotto, primo + secondo sopra: insieme al 30/9 (mercoledì)
+        let s = stamp_schedule(2026, &q([4000, 2000, 10, 0]));
+        assert_eq!(s, vec![(6, d(2026, 9, 30), vec![1, 2]), (9, d(2026, 11, 30), vec![3])]);
+        // primo trimestre sopra: 31/5/2026 è domenica, si versa l'1/6
+        let s = stamp_schedule(2026, &q([6000, 2, 2, 2]));
+        assert_eq!(s, vec![(3, d(2026, 6, 1), vec![1]), (6, d(2026, 9, 30), vec![2]), (9, d(2026, 11, 30), vec![3]), (12, d(2027, 3, 1), vec![4])]);
+        // 31/5/2031 è sabato, 1/6 domenica, 2/6 festa della Repubblica: si versa il 3/6
+        assert_eq!(stamp_schedule(2031, &q([6000, 0, 0, 0]))[0].1, d(2031, 6, 3));
+        // nessun bollo: nessun versamento
+        assert!(stamp_schedule(2026, &q([0, 0, 0, 0])).is_empty());
+        assert_eq!((stamp_tax_code(1), stamp_tax_code(4)), ("2521", "2524"));
+
+        // dall'archivio: solo fatture con BolloVirtuale SI, non scartate né da inviare
+        let s = Store::open_in_memory().unwrap();
+        let ins = |n: u32, date: &str, status: &str, bollo: bool| {
+            let xml = if bollo { "<DatiBollo><BolloVirtuale>SI</BolloVirtuale><ImportoBollo>2.00</ImportoBollo></DatiBollo>" } else { "<DatiGenerali/>" };
+            s.conn().execute("INSERT INTO einvoices(direction, file_name, status, xml, hash, doc_date, created_at) VALUES ('OUT', ?1, ?2, ?3, 'h', ?4, '2026-01-01 00:00:00')", rusqlite::params![format!("F{}.xml", n), status, xml.as_bytes(), date]).unwrap();
+        };
+        ins(1, "2026-02-10", "CONSEGNATA", true);
+        ins(2, "2026-03-31", "MANCATA_CONSEGNA", true);
+        ins(3, "2026-03-15", "SCARTATA", true);
+        ins(4, "2026-03-16", "CONSEGNATA", false);
+        ins(5, "2026-08-01", "INVIATA", true);
+        ins(6, "2026-12-30", "DA_INVIARE", true);
+        let st = s.stamp_duty_quarters(2026).unwrap();
+        assert_eq!((st[0].count, st[0].amount), (2, dec!(4.00)));
+        assert_eq!((st[2].count, st[2].amount), (1, dec!(2.00)));
+        assert_eq!(st[3].count, 0);
+        // nel prospetto F24 di settembre: primo e terzo trimestre con i loro codici
+        let p = s.f24_proposals(2026, 9).unwrap();
+        let bollo = p.iter().find(|p| p.items.iter().any(|i| i.code.starts_with("252"))).unwrap();
+        assert_eq!(bollo.due, d(2026, 11, 30));
+        assert_eq!(bollo.items.iter().map(|i| (i.code.as_str(), i.amount)).collect::<Vec<_>>(), vec![("2521", dec!(4.00)), ("2523", dec!(2.00))]);
+        assert!(s.f24_proposals(2026, 3).unwrap().iter().all(|p| p.items.iter().all(|i| !i.code.starts_with("252"))));
     }
 }

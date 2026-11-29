@@ -1263,6 +1263,87 @@ pub struct Transport {
     pub destination: String,
     /// Numero di spedizione (lettera di vettura) assegnato dal corriere.
     pub tracking: String,
+    /// Codice fiscale del vettore (se diverso dalla partita IVA).
+    pub carrier_tax_code: String,
+}
+
+/// Vettore o corriere dell'anagrafica: dati per il DDT e la fattura accompagnatoria
+/// (DatiAnagraficiVettore) e indirizzo della pagina di tracciamento.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct Carrier {
+    pub name: String,
+    /// Partita IVA con o senza prefisso del paese (IT se manca).
+    pub vat_number: String,
+    pub tax_code: String,
+    /// Iscrizione all'albo degli autotrasportatori o altra nota da stampare.
+    pub notes: String,
+    /// Indirizzo della pagina di tracciamento con `{n}` al posto del numero di spedizione,
+    /// es. `https://www.corriere.it/traccia?numero={n}`.
+    pub tracking_url: String,
+}
+
+impl Carrier {
+    /// Paese e codice della partita IVA ("IT", "01234567890").
+    pub fn vat_parts(&self) -> Option<(String, String)> {
+        vat_parts(&self.vat_number)
+    }
+
+    /// Indirizzo di tracciamento della spedizione, se il modello è valido (solo http/https,
+    /// con il segnaposto `{n}`) e il numero non è vuoto. Il numero va nell'indirizzo cifrato.
+    pub fn tracking_link(&self, number: &str) -> Option<String> {
+        tracking_link(&self.tracking_url, number)
+    }
+
+    /// Problema nel modello dell'indirizzo di tracciamento, da mostrare all'utente.
+    pub fn tracking_url_problem(&self) -> Option<&'static str> {
+        let u = self.tracking_url.trim();
+        if u.is_empty() {
+            return None;
+        }
+        let lower = u.to_ascii_lowercase();
+        if !(lower.starts_with("https://") || lower.starts_with("http://")) {
+            return Some("L'indirizzo deve cominciare con https://");
+        }
+        if !u.contains("{n}") {
+            return Some("Manca {n} al posto del numero di spedizione");
+        }
+        if u.chars().any(|c| c.is_whitespace() || c == '"' || c == '<' || c == '>') {
+            return Some("L'indirizzo contiene spazi o caratteri non validi");
+        }
+        None
+    }
+}
+
+/// Separa il prefisso del paese dalla partita IVA ("IT01234567890" o "01234567890").
+pub fn vat_parts(vat: &str) -> Option<(String, String)> {
+    let v: String = vat.chars().filter(|c| !c.is_whitespace() && *c != '.' && *c != '-').collect::<String>().to_ascii_uppercase();
+    if v.len() < 3 {
+        return None;
+    }
+    let (country, code) = if v.as_bytes()[0].is_ascii_alphabetic() && v.as_bytes()[1].is_ascii_alphabetic() { (v[..2].to_string(), v[2..].to_string()) } else { ("IT".to_string(), v) };
+    if code.is_empty() || code.len() > 28 || !code.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return None;
+    }
+    Some((country, code))
+}
+
+/// Sostituisce `{n}` nel modello con il numero di spedizione cifrato per l'indirizzo.
+pub fn tracking_link(template: &str, number: &str) -> Option<String> {
+    let c = Carrier { tracking_url: template.to_string(), ..Default::default() };
+    let n = number.trim();
+    if template.trim().is_empty() || n.is_empty() || c.tracking_url_problem().is_some() {
+        return None;
+    }
+    let mut enc = String::new();
+    for b in n.bytes() {
+        if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
+            enc.push(b as char);
+        } else {
+            enc.push_str(&format!("%{:02X}", b));
+        }
+    }
+    Some(template.trim().replace("{n}", &enc))
 }
 
 /// Riferimento a documento correlato (ordine d'acquisto, contratto, fattura collegata).
@@ -1538,7 +1619,18 @@ impl Default for Document {
     }
 }
 
+/// Dicitura dell'autofattura per acquisti da produttori agricoli in regime di esonero.
+pub const AGRI_SELF_INVOICE_NOTE: &str = "Autofattura emessa dal cessionario per conto del produttore agricolo in regime di esonero (art. 34, comma 6, DPR 633/72)";
+
 impl Document {
+    /// Autofattura TD01 per l'acquisto da un produttore agricolo esonerato (art. 34 c. 6):
+    /// la emette l'acquirente per conto dell'agricoltore, che è il cedente (FAQ AdE n. 62 e
+    /// 85 del 19/7/2019). L'IVA, con le percentuali di compensazione, è un acquisto
+    /// detraibile per chi la emette, non una vendita.
+    pub fn is_agri_self_invoice(&self) -> bool {
+        self.kind == DocKind::SelfInvoice && self.fe_type.trim() == "TD01"
+    }
+
     pub fn new(kind: DocKind) -> Self {
         let mut d = Document { kind, ..Default::default() };
         if kind.has_transport() {
@@ -1703,5 +1795,22 @@ mod variant_tests {
         assert_eq!(ean13_check_digit("400638133393"), Some(1));
         assert!(ean13_valid("4006381333931"));
         assert!(!ean13_valid("4006381333932"));
+    }
+
+    #[test]
+    fn vettore_e_tracciamento() {
+        let c = Carrier { name: "Corriere".into(), vat_number: "it 012 345 678 90".into(), tracking_url: "https://track.example.it/s?n={n}&l=it".into(), ..Default::default() };
+        assert_eq!(c.vat_parts(), Some(("IT".into(), "01234567890".into())));
+        assert_eq!(vat_parts("01234567890"), Some(("IT".into(), "01234567890".into())));
+        assert_eq!(vat_parts("DE123456789"), Some(("DE".into(), "123456789".into())));
+        assert_eq!(vat_parts(""), None);
+        assert_eq!(c.tracking_link(" 1Z 99&x "), Some("https://track.example.it/s?n=1Z%2099%26x&l=it".into()));
+        assert_eq!(c.tracking_link(""), None);
+        assert!(c.tracking_url_problem().is_none());
+        for (bad, why) in [("javascript:alert(1){n}", "https"), ("https://x.it/track", "{n}"), ("https://x.it/a b/{n}", "spazi")] {
+            let c = Carrier { tracking_url: bad.into(), ..Default::default() };
+            assert!(c.tracking_url_problem().unwrap().contains(why), "{}", bad);
+            assert_eq!(c.tracking_link("123"), None);
+        }
     }
 }

@@ -338,4 +338,133 @@ mod tests {
         assert!(all.first().map(|t| t.needs_action()).unwrap_or(false));
         let _ = d(2026, 1, 1);
     }
+
+    #[test]
+    fn bollo_virtuale_per_trimestre_e_f24() {
+        use crate::{stamp_schedule, StampQuarter};
+        // calendario: soglie di 5.000 euro e spostamento al lunedì
+        let q = |a: [i64; 4]| -> [StampQuarter; 4] { std::array::from_fn(|i| StampQuarter { quarter: i as u32 + 1, count: 1, amount: rust_decimal::Decimal::from(a[i]) }) };
+        let plan = |a| stamp_schedule(2026, &q(a)).into_iter().map(|(m, due, qs)| (m, due, qs)).collect::<Vec<_>>();
+        // importi piccoli: primo e secondo trimestre con il terzo, al 30/11/2026 (lunedì)
+        assert_eq!(plan([100, 200, 300, 400]), vec![(9, d(2026, 11, 30), vec![1, 2, 3]), (12, d(2027, 3, 1), vec![4])], "28/2/2027 è domenica: 1° marzo");
+        // primo trimestre sotto soglia ma insieme al secondo sopra: al 30/9
+        assert_eq!(plan([3000, 3000, 10, 10])[0], (6, d(2026, 9, 30), vec![1, 2]));
+        // primo trimestre sopra soglia: 31/5/2026 è domenica, si versa il 1° giugno
+        assert_eq!(plan([6000, 10, 10, 10])[0], (3, d(2026, 6, 1), vec![1]));
+        assert_eq!(plan([6000, 10, 10, 10])[1], (6, d(2026, 9, 30), vec![2]));
+        assert!(plan([0, 0, 0, 0]).is_empty());
+
+        // dalle fatture elettroniche trasmesse con bollo virtuale
+        let e = env();
+        let today = chrono::Local::now().date_naive();
+        let mut doc = Document::new(DocKind::Invoice);
+        doc.date = today;
+        doc.party_id = Some(e.b2b.id);
+        let n4 = VatRef::from_code(&e.s.vat_codes().unwrap().into_iter().find(|v| v.natura.as_deref() == Some("N4")).expect("aliquota N4"));
+        doc.lines.push(DocLine { description: "Prestazione esente".into(), qty: dec!(1), unit_price: dec!(500), vat: n4, ..Default::default() });
+        let doc = e.s.issue_document(e.s.save_document(&doc).unwrap().id).unwrap();
+        let t = openfatt_core::calc::compute(&doc).unwrap();
+        assert!(t.stamp.is_some());
+        let g = openfatt_fatturapa::generate(&e.company, &doc, &t, &openfatt_fatturapa::BuildOptions { progressivo: "00031".into(), ..Default::default() }).unwrap();
+        let inv = e.s.create_outgoing_einvoice(&doc, "IT06363391001_00031.xml", &g.xml, &g.fattura).unwrap();
+        let year = chrono::Datelike::year(&today);
+        let quarter = (chrono::Datelike::month(&today) - 1) / 3;
+        assert_eq!(e.s.stamp_duty_quarters(year).unwrap()[quarter as usize].count, 0, "da inviare: non conta");
+        e.s.mark_einvoice_sent(inv.id, "PEC").unwrap();
+        notify(&e.s, "RC", &inv.file_name, 1, |x| x);
+        let (_, _plain) = send(&e, &e.b2b, "00032");
+        let qs = e.s.stamp_duty_quarters(year).unwrap();
+        assert_eq!((qs[quarter as usize].count, qs[quarter as usize].amount), (1, dec!(2.00)));
+        // proposta F24 nel mese che chiude il trimestre giusto
+        let m = stamp_schedule(year, &qs).into_iter().next().unwrap().0;
+        let props = e.s.f24_proposals(year, m).unwrap();
+        let item = props.iter().flat_map(|p| p.items.iter()).find(|i| i.code.starts_with("252")).expect("riga del bollo");
+        assert_eq!(item.code, crate::stamp_tax_code(quarter + 1));
+        assert_eq!(item.amount, dec!(2.00));
+    }
+
+    #[test]
+    fn pacchetto_studio_esito_dopo_la_fine_del_periodo() {
+        // fattura datata nel periodo precedente, consegnata (RC) oggi: va nel pacchetto di
+        // oggi, non in quello precedente, e una sola volta
+        let e = env();
+        let today = chrono::Local::now().date_naive();
+        let old_day = today - chrono::Duration::days(40);
+        let mut doc = Document::new(DocKind::Invoice);
+        doc.date = old_day;
+        doc.party_id = Some(e.b2b.id);
+        doc.lines.push(DocLine { description: "Servizio".into(), qty: dec!(1), unit_price: dec!(100), vat: e.v.clone(), ..Default::default() });
+        let doc = e.s.issue_document(e.s.save_document(&doc).unwrap().id).unwrap();
+        let t = openfatt_core::calc::compute(&doc).unwrap();
+        let g = openfatt_fatturapa::generate(&e.company, &doc, &t, &openfatt_fatturapa::BuildOptions { progressivo: "00021".into(), ..Default::default() }).unwrap();
+        let inv = e.s.create_outgoing_einvoice(&doc, "IT06363391001_00021.xml", &g.xml, &g.fattura).unwrap();
+        e.s.mark_einvoice_sent(inv.id, "PEC").unwrap();
+        let prev = (old_day - chrono::Duration::days(1), old_day + chrono::Duration::days(1));
+        // prima dell'esito: fuori dal pacchetto del suo periodo, elencata
+        let err = e.s.accountant_package(prev.0, prev.1, false).unwrap_err();
+        assert!(err.to_string().contains("senza esito"), "{}", err);
+        notify(&e.s, "RC", &inv.file_name, 1, |x| x);
+        // il pacchetto del periodo della fattura, preparato dopo l'esito, non la prende...
+        assert!(e.s.accountant_package(prev.0, prev.1, false).is_err());
+        // ...la prende quello del periodo dell'esito, con la nota
+        let pkg = e.s.accountant_package(today - chrono::Duration::days(1), today, false).unwrap();
+        assert_eq!(pkg.issued, 1);
+        let mut z = zip::ZipArchive::new(std::io::Cursor::new(pkg.zip.clone())).unwrap();
+        let mut csv = String::new();
+        std::io::Read::read_to_string(&mut z.by_name("elenco.csv").unwrap(), &mut csv).unwrap();
+        assert!(csv.contains("fattura del periodo precedente"), "{}", csv);
+        // un periodo che copre entrambe le date la prende una volta sola
+        assert_eq!(e.s.accountant_package(prev.0, today, false).unwrap().issued, 1);
+    }
+
+    #[test]
+    fn pacchetto_per_il_commercialista() {
+        use std::io::Read;
+        let e = env();
+        let today = chrono::Local::now().date_naive();
+        let (_, ok) = send(&e, &e.b2b, "00011");
+        notify(&e.s, "RC", &ok.file_name, 1, |x| x);
+        let (_, mc) = send(&e, &e.b2b, "00012");
+        notify(&e.s, "MC", &mc.file_name, 1, |x| x);
+        let (_, pa) = send(&e, &e.pa, "00013");
+        notify(&e.s, "RC", &pa.file_name, 1, |x| x);
+        notify(&e.s, "NE", &pa.file_name, 1, |x| x.replace("<Esito>EC01</Esito>", "<Esito>EC02</Esito>"));
+        let (_, waiting) = send(&e, &e.b2b, "00014");
+        let (_, ns) = send(&e, &e.b2b, "00015");
+        notify(&e.s, "NS", &ns.file_name, 1, |x| x);
+        // ricevuta firmata: nel pacchetto va la busta .p7m originale, non l'XML estratto
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../specs/esempi/IT01234567890_FPR01.xml");
+        let bytes = std::fs::read(&path).expect("esempio ufficiale FPR01");
+        let (f, xml) = openfatt_fatturapa::read_any(&bytes).unwrap();
+        let fake_p7m = b"busta firmata di prova".to_vec();
+        e.s.import_incoming("IT01234567890_FPR01.xml.p7m", &xml, Some(&fake_p7m), &f, "321").unwrap().unwrap();
+
+        let pkg = e.s.accountant_package(today - chrono::Duration::days(1), today, true).unwrap();
+        // emesse valide: consegnata, messa a disposizione (MC), rifiutata dalla PA (resta emessa)
+        assert_eq!(pkg.issued, 3, "{:?}", pkg.left_out);
+        assert_eq!(pkg.received, 1);
+        // in attesa di esito e scartata: fuori, ma elencate
+        assert_eq!(pkg.left_out.len(), 2, "{:?}", pkg.left_out);
+        assert!(pkg.left_out.iter().any(|l| l.contains(&waiting.doc_number)));
+        let mut z = zip::ZipArchive::new(std::io::Cursor::new(pkg.zip.clone())).unwrap();
+        let names: Vec<String> = (0..z.len()).map(|i| z.by_index(i).unwrap().name().unwrap().to_string()).collect();
+        for n in ["elenco.csv", "LEGGIMI.txt", "prima_nota.csv", "registri_iva.csv", "ricevute/IT01234567890_FPR01.xml.p7m"] {
+            assert!(names.iter().any(|x| x == n), "manca {} in {:?}", n, names);
+        }
+        assert!(names.iter().any(|n| n.starts_with("emesse/ricevute_sdi/")), "{:?}", names);
+        assert!(!names.iter().any(|n| n.contains(&ns.file_name.replace(".xml", "")) && !n.contains("ricevute_sdi")), "la scartata non va inviata");
+        let mut signed = Vec::new();
+        z.by_name("ricevute/IT01234567890_FPR01.xml.p7m").unwrap().read_to_end(&mut signed).unwrap();
+        assert_eq!(signed, fake_p7m);
+        let mut csv = String::new();
+        z.by_name("elenco.csv").unwrap().read_to_string(&mut csv).unwrap();
+        assert_eq!(csv.lines().count(), 1 + 4, "{}", csv);
+        assert!(csv.contains("Rifiutata dalla PA"), "{}", csv);
+        let mut readme = String::new();
+        z.by_name("LEGGIMI.txt").unwrap().read_to_string(&mut readme).unwrap();
+        assert!(readme.contains("NON incluse"), "{}", readme);
+        // periodo senza fatture: errore chiaro
+        assert!(e.s.accountant_package(d(2020, 1, 1), d(2020, 1, 31), false).is_err());
+        assert!(e.s.accountant_package(today, today - chrono::Duration::days(1), false).is_err());
+    }
 }

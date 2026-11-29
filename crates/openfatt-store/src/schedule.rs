@@ -17,16 +17,19 @@ pub enum ReportKind {
     SalesByProduct,
     /// Scadenze aperte (CSV).
     OpenDues,
+    /// Fatture elettroniche emesse e ricevute del periodo, con prima nota e registri IVA (ZIP).
+    EInvoicesZip,
 }
 
 impl ReportKind {
-    pub const ALL: [ReportKind; 4] = [ReportKind::Accountant, ReportKind::SalesByCustomer, ReportKind::SalesByProduct, ReportKind::OpenDues];
+    pub const ALL: [ReportKind; 5] = [ReportKind::Accountant, ReportKind::EInvoicesZip, ReportKind::SalesByCustomer, ReportKind::SalesByProduct, ReportKind::OpenDues];
     pub fn label(self) -> &'static str {
         match self {
             ReportKind::Accountant => "Prima nota e registri IVA per lo studio (CSV)",
             ReportKind::SalesByCustomer => "Vendite per cliente (Excel)",
             ReportKind::SalesByProduct => "Vendite per articolo con ABC (Excel)",
             ReportKind::OpenDues => "Scadenze aperte (CSV)",
+            ReportKind::EInvoicesZip => "Fatture elettroniche, prima nota e registri per lo studio (ZIP)",
         }
     }
 }

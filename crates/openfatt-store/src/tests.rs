@@ -1029,3 +1029,91 @@ fn preferenze_personali_per_utente_e_fuori_dal_registro() {
     *s.user.borrow_mut() = String::new();
     assert_eq!(s.user_pref::<Pref>("scrivania").unwrap().cards, vec!["da_fare".to_string()]);
 }
+
+#[test]
+fn anagrafica_vettori() {
+    use openfatt_core::model::Carrier;
+    let s = Store::open_in_memory().unwrap();
+    assert!(s.carriers().unwrap().is_empty());
+    let brt = Carrier { name: " Zeta Corriere ".into(), vat_number: "IT01234567890".into(), tracking_url: "https://zeta.example/t/{n}".into(), ..Default::default() };
+    let own = Carrier { name: "Mezzo proprio".into(), ..Default::default() };
+    s.set_carriers(&[brt.clone(), own.clone(), Carrier::default()]).unwrap();
+    let list = s.carriers().unwrap();
+    assert_eq!(list.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["Mezzo proprio", "Zeta Corriere"]);
+    let z = s.carrier_named("zeta corriere").unwrap().unwrap();
+    assert_eq!(z.tracking_link("A/1").as_deref(), Some("https://zeta.example/t/A%2F1"));
+    assert!(s.carrier_named("").unwrap().is_none());
+    // nome doppio, indirizzo senza {n}, partita IVA sbagliata: rifiutati
+    assert!(s.set_carriers(&[own.clone(), Carrier { name: "MEZZO PROPRIO".into(), ..Default::default() }]).is_err());
+    assert!(s.set_carriers(&[Carrier { name: "X".into(), tracking_url: "https://x.it/".into(), ..Default::default() }]).is_err());
+    assert!(s.set_carriers(&[Carrier { name: "X".into(), vat_number: "IT!".into(), ..Default::default() }]).is_err());
+    assert!(s.set_carriers(&[Carrier { vat_number: "IT01234567890".into(), ..Default::default() }]).is_err());
+    assert_eq!(s.carriers().unwrap().len(), 2, "un salvataggio rifiutato non cambia nulla");
+}
+
+#[test]
+fn autofattura_agricoltore_nel_registro_acquisti() {
+    use openfatt_core::vat::Register;
+    let s = Store::open_in_memory().unwrap();
+    let farmer = s.save_party(&Party { name: "Az. agr. Bianchi".into(), vat_number: "06363391001".into(), role: PartyRole::Supplier, ..Default::default() }).unwrap();
+    let vid = s.save_vat_code(&VatCode { code: "C64".into(), description: "Compensazione 6,4%".into(), rate: dec!(6.4), active: true, ..Default::default() }).unwrap();
+    let v = VatRef::from_code(&s.vat_codes().unwrap().into_iter().find(|v| v.id == vid).unwrap());
+    let mut doc = Document::new(DocKind::SelfInvoice);
+    doc.fe_type = "TD01".into();
+    doc.date = d(2026, 10, 5);
+    doc.party_id = Some(farmer.id);
+    doc.lines.push(DocLine { description: "Mele".into(), qty: dec!(500), unit_price: dec!(0.80), vat: v.clone(), ..Default::default() });
+    let doc = s.issue_document(s.save_document(&doc).unwrap().id).unwrap();
+    // un'integrazione TD17 nello stesso periodo, per confronto: in entrambi i registri
+    let mut rc = Document::new(DocKind::SelfInvoice);
+    rc.fe_type = "TD17".into();
+    rc.date = d(2026, 10, 6);
+    rc.party_id = Some(farmer.id);
+    let v22 = VatRef::from_code(&s.vat_codes().unwrap().into_iter().find(|v| v.code == "22").unwrap());
+    rc.lines.push(DocLine { description: "Servizio estero".into(), qty: dec!(1), unit_price: dec!(100), vat: v22, ..Default::default() });
+    s.issue_document(s.save_document(&rc).unwrap().id).unwrap();
+
+    let sales = s.vat_register(Register::Sales, d(2026, 10, 1), d(2026, 10, 31)).unwrap();
+    assert!(!sales.iter().any(|r| r.document_id == doc.id), "l'acquisto dall'agricoltore non è una vendita");
+    assert_eq!(sales.len(), 1, "resta solo l'integrazione TD17");
+    let purchases = s.vat_register(Register::Purchases, d(2026, 10, 1), d(2026, 10, 31)).unwrap();
+    let r = purchases.iter().find(|r| r.document_id == doc.id).expect("nel registro acquisti");
+    assert_eq!(r.rates[0].tax, dec!(25.60));
+    assert!(!r.reverse_charge, "IVA detraibile, nei totali");
+    assert_eq!(r.fe_type, "TD01");
+}
+
+#[test]
+fn regime_del_margine_metodo_analitico() {
+    let s = Store::open_in_memory().unwrap();
+    let c = s.save_party(&Party { name: "Mario Privato".into(), tax_code: "RSSMRA80A01H501U".into(), ..Default::default() }).unwrap();
+    let n5 = VatRef::from_code(&s.vat_codes().unwrap().into_iter().find(|v| v.natura.as_deref() == Some("N5")).unwrap());
+    let v22 = VatRef::from_code(&s.vat_codes().unwrap().into_iter().find(|v| v.code == "22").unwrap());
+    let sell = |kind: DocKind, day: u32, lines: Vec<DocLine>| {
+        let mut doc = Document::new(kind);
+        doc.date = d(2026, 9, day);
+        doc.party_id = Some(c.id);
+        doc.lines = lines;
+        s.issue_document(s.save_document(&doc).unwrap().id).unwrap()
+    };
+    // auto usata comprata a 5.000 e venduta a 6.220: margine 1.220, IVA per scorporo 220
+    sell(DocKind::Invoice, 2, vec![
+        DocLine { description: "Auto usata".into(), qty: dec!(1), unit_price: dec!(6220), unit_cost: dec!(5000), vat: n5.clone(), ..Default::default() },
+        DocLine { description: "Passaggio di proprietà".into(), qty: dec!(1), unit_price: dec!(100), vat: v22, ..Default::default() },
+    ]);
+    // moto venduta sotto costo: margine zero, non riduce gli altri
+    sell(DocKind::Invoice, 10, vec![DocLine { description: "Moto usata".into(), qty: dec!(1), unit_price: dec!(1000), unit_cost: dec!(1500), vat: n5.clone(), ..Default::default() }]);
+    // bene senza prezzo di acquisto: avviso
+    sell(DocKind::Invoice, 12, vec![DocLine { description: "Bici usata".into(), qty: dec!(1), unit_price: dec!(122), vat: n5.clone(), ..Default::default() }]);
+    let r = s.margin_scheme(d(2026, 9, 1), d(2026, 9, 30), dec!(22)).unwrap();
+    assert_eq!(r.rows.len(), 3, "solo le righe N5");
+    assert_eq!(r.margin, dec!(1342));
+    assert_eq!((r.taxable, r.tax), (dec!(1100.00), dec!(242.00)));
+    assert!(r.rows.iter().any(|x| x.description == "Moto usata" && x.margin.is_zero() && x.note.contains("sotto costo")));
+    assert_eq!(r.warnings.len(), 1, "{:?}", r.warnings);
+    // la nota di credito che annulla la bici riduce il margine
+    sell(DocKind::CreditNote, 20, vec![DocLine { description: "Reso bici usata".into(), qty: dec!(1), unit_price: dec!(122), vat: n5, ..Default::default() }]);
+    let r = s.margin_scheme(d(2026, 9, 1), d(2026, 9, 30), dec!(22)).unwrap();
+    assert_eq!(r.margin, dec!(1220));
+    assert_eq!(r.tax, dec!(220.00));
+}

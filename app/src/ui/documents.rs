@@ -219,6 +219,14 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, group: DocGroup) {
     theme::title_row(ui, &[], group.label(), Some(theme::subline(&parts)), |ui| {
         if group == DocGroup::SelfInvoices {
             egui::menu::menu_custom_button(ui, theme::button_widget(icon::PLUS, "Nuova autofattura"), |ui| {
+                if ui.button("TD01  Acquisto da produttore agricolo esonerato (art. 34 c. 6)").on_hover_text("La emette l'acquirente per conto dell'agricoltore, con le percentuali di compensazione come aliquote (da aggiungere in Impostazioni > Aliquote IVA)").clicked() {
+                    let mut d = openfatt_core::model::Document::new(DocKind::SelfInvoice);
+                    d.fe_type = "TD01".into();
+                    d.causale = openfatt_core::model::AGRI_SELF_INVOICE_NOTE.into();
+                    cx.nav.push(Nav::EditDocument(d));
+                    ui.close_menu();
+                }
+                ui.separator();
                 for (code, desc) in openfatt_core::codes::TIPO_DOCUMENTO.iter().filter(|(c, _)| ("TD16".."TD30").contains(c) && !matches!(*c, "TD24" | "TD25")) {
                     if ui.button(format!("{}  {}", code, desc)).clicked() {
                         let mut d = openfatt_core::model::Document::new(DocKind::SelfInvoice);

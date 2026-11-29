@@ -8,6 +8,47 @@ use openfatt_core::model::{DocKind, Product, StockMove, Tracking};
 
 use crate::{date_from_sql, date_to_sql, dec_from_sql, dec_to_sql, now_sql, Result, Store, StoreError};
 
+/// Articolo trovato da una lettura, con i dati variabili del codice se c'erano.
+#[derive(Debug, Clone)]
+pub struct ScanHit {
+    pub product: Product,
+    pub variant: String,
+    pub scan: Option<openfatt_core::scan::ScannedCode>,
+}
+
+impl ScanHit {
+    /// Quantità della riga: dal codice (peso, pezzi) moltiplicata per quella digitata.
+    pub fn qty(&self, typed: Decimal) -> Decimal {
+        self.scan.as_ref().and_then(|s| s.qty).map(|q| q * typed).unwrap_or(typed)
+    }
+    /// Prezzo unitario dall'etichetta (IVA compresa). Con peso e importo insieme (bilance,
+    /// GS1-128 310n + 392n) l'importo è per tutta l'etichetta: prezzo = importo / peso, così
+    /// il totale della riga torna all'importo stampato.
+    pub fn label_unit_price(&self) -> Option<Decimal> {
+        let s = self.scan.as_ref()?;
+        let amount = s.amount?;
+        match s.qty {
+            Some(q) if !q.is_zero() => Some((amount / q).round_dp(6)),
+            _ => Some(amount),
+        }
+    }
+    /// La riga va tenuta a parte: peso, prezzo, lotto o seriale diversi a ogni lettura.
+    pub fn distinct_line(&self) -> bool {
+        self.scan.as_ref().is_some_and(|s| s.qty.is_some() || s.amount.is_some() || !s.lot.is_empty() || !s.serial.is_empty())
+    }
+    /// Applica lotto, scadenza e seriale del codice alla riga.
+    pub fn apply_tracking(&self, l: &mut openfatt_core::model::DocLine) {
+        let Some(s) = &self.scan else { return };
+        if !s.lot.is_empty() && self.product.tracking == Tracking::Lot {
+            l.lot = s.lot.clone();
+            l.lot_expiry = s.expiry;
+        }
+        if !s.serial.is_empty() && self.product.tracking == Tracking::Serial && !l.serials.contains(&s.serial) {
+            l.serials.push(s.serial.clone());
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct StockRow {
     pub product: Product,
@@ -124,6 +165,66 @@ impl Store {
             Some((id, variant)) => Ok(self.product(id)?.map(|p| (p, variant))),
             None => Ok(None),
         }
+    }
+
+    /// Regole delle etichette a peso o prezzo variabile delle bilance.
+    pub fn scale_rules(&self) -> Result<Vec<openfatt_core::scan::ScaleRule>> {
+        self.get_setting("scale_barcodes")
+    }
+
+    pub fn set_scale_rules(&self, rules: &[openfatt_core::scan::ScaleRule]) -> Result<()> {
+        let mut seen = std::collections::HashSet::new();
+        for r in rules {
+            if let Some(p) = r.problem() {
+                return Err(StoreError::Invalid(format!("Prefisso {}: {}", r.prefix, p)));
+            }
+            if !seen.insert(r.prefix.trim().to_string()) {
+                return Err(StoreError::Invalid(format!("Prefisso {} presente due volte", r.prefix)));
+            }
+        }
+        self.set_setting("scale_barcodes", &rules.to_vec())
+    }
+
+    /// Carattere che il lettore manda al posto del separatore GS dei codici GS1-128.
+    /// I lettori "a tastiera" non possono scrivere il GS: è un carattere di controllo e le
+    /// caselle di testo lo scartano. Si configurano per mandare un carattere stampabile che
+    /// nei dati GS1 non compare, come `|`, `~` o `#`.
+    pub fn gs1_separator(&self) -> Result<String> {
+        self.get_setting("gs1_separator")
+    }
+
+    pub fn set_gs1_separator(&self, sep: &str) -> Result<()> {
+        let sep = sep.trim();
+        let mut chars = sep.chars();
+        if let Some(c) = chars.next() {
+            // caratteri ammessi nei dati GS1 (insieme 82): non possono fare da separatore
+            let cset82 = c.is_ascii_alphanumeric() || "!\"%&'()*+,-./:;<=>?_".contains(c);
+            if chars.next().is_some() || cset82 || !c.is_ascii_graphic() {
+                return Err(StoreError::Invalid(format!("'{}' non va bene come separatore GS1: un solo carattere fra | ~ # ^ [ ] {{ }}", sep)));
+            }
+        }
+        self.set_setting("gs1_separator", &sep.to_string())
+    }
+
+    /// Codice letto dal lettore: prima così com'è (codice, codice a barre, variante), poi
+    /// come etichetta della bilancia (EAN-13 20-29 con peso o prezzo) o GS1-128 (GTIN con
+    /// lotto, scadenza, seriale, quantità o peso).
+    pub fn find_scanned(&self, code: &str) -> Result<Option<ScanHit>> {
+        if let Some((product, variant)) = self.find_by_code(code)? {
+            return Ok(Some(ScanHit { product, variant, scan: None }));
+        }
+        let rules = self.scale_rules()?;
+        let code = match self.gs1_separator()?.chars().next() {
+            Some(c) => code.replace(c, &char::from(0x1d).to_string()),
+            None => code.to_string(),
+        };
+        let Some(scan) = openfatt_core::scan::parse(&code, &rules) else { return Ok(None) };
+        for key in &scan.lookup {
+            if let Some((product, variant)) = self.find_by_code(key)? {
+                return Ok(Some(ScanHit { product, variant, scan: Some(scan) }));
+            }
+        }
+        Ok(None)
     }
 
     /// Ricerca esatta per codice o codice a barre (lettore barcode).

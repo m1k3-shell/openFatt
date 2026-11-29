@@ -21,6 +21,7 @@ pub enum Tab {
     Sales,
     Purchases,
     Retail,
+    Margin,
     Annual,
     Withholdings,
 }
@@ -31,6 +32,7 @@ impl Tab {
             "vendite" => Tab::Sales,
             "acquisti" => Tab::Purchases,
             "corrispettivi" => Tab::Retail,
+            "margine" => Tab::Margin,
             "annuale" => Tab::Annual,
             "ritenute" => Tab::Withholdings,
             _ => Tab::Liquidation,
@@ -113,7 +115,7 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
         ui.add_space(10.0);
     }
     ui.horizontal(|ui| {
-        for (t, label) in [(Tab::Liquidation, "Liquidazione"), (Tab::Sales, "Registro vendite"), (Tab::Purchases, "Registro acquisti"), (Tab::Retail, "Registro corrispettivi"), (Tab::Annual, "Dichiarazione annuale"), (Tab::Withholdings, "Ritenute")] {
+        for (t, label) in [(Tab::Liquidation, "Liquidazione"), (Tab::Sales, "Registro vendite"), (Tab::Purchases, "Registro acquisti"), (Tab::Retail, "Registro corrispettivi"), (Tab::Margin, "Regime del margine"), (Tab::Annual, "Dichiarazione annuale"), (Tab::Withholdings, "Ritenute")] {
             ui.selectable_value(&mut st.tab, t, label);
         }
     });
@@ -141,6 +143,9 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
         Tab::Sales => register_view(ui, cx, st, Register::Sales, period),
         Tab::Purchases => register_view(ui, cx, st, Register::Purchases, period),
         Tab::Retail => retail_view(ui, cx, period),
+        Tab::Margin => {
+            egui::ScrollArea::vertical().id_salt("vat_margin").auto_shrink([false, false]).show(ui, |ui| margin_view(ui, cx, period));
+        }
         Tab::Annual => {
             egui::ScrollArea::vertical().id_salt("vat_annual").auto_shrink([false, false]).show(ui, |ui| annual_view(ui, cx, st.year));
         }
@@ -560,6 +565,55 @@ fn register_view(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, register: Regi
                     ui.end_row();
                 }
             });
+        });
+    });
+}
+
+/// Prospetto del regime del margine (beni usati, metodo analitico) del periodo.
+fn margin_view(ui: &mut egui::Ui, cx: &mut Ctx, period: Period) {
+    let (from, to) = (period.first(), period.last());
+    let rate_id = ui.make_persistent_id("margin_rate");
+    let mut rate: Decimal = ui.data_mut(|d| d.get_persisted(rate_id)).unwrap_or(Decimal::from(22));
+    let (r, _) = super::memo(ui.ctx(), "margin_scheme", cx.store.generation(), (from, to, rate), || cx.store.margin_scheme(from, to, rate).unwrap_or_default());
+    ui.label(theme::muted("Righe vendute con natura N5 (art. 36 DL 41/1995, metodo analitico): margine = prezzo di vendita meno prezzo di acquisto della riga, imposta per scorporo dal margine. Le vendite sotto costo non riducono gli altri margini, le note di credito sì. È un prospetto di lavoro: l'imposta non entra da sola nella liquidazione e va riportata con il commercialista."));
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        ui.label("Aliquota del bene");
+        egui::ComboBox::from_id_salt("margin_rate_c").width(70.0).selected_text(format!("{}%", rate.normalize())).show_ui(ui, |ui| {
+            for v in [22, 10, 5, 4] {
+                ui.selectable_value(&mut rate, Decimal::from(v), format!("{}%", v));
+            }
+        });
+        ui.label(theme::muted(format!("margine € {} · imponibile € {} · imposta € {}", eur(r.margin), eur(r.taxable), eur(r.tax))));
+    });
+    ui.data_mut(|d| d.insert_persisted(rate_id, rate));
+    for w in &r.warnings {
+        ui.label(RichText::new(format!("{}  {}", icon::WARNING, w)).color(super::widgets::ORANGE));
+    }
+    ui.add_space(6.0);
+    theme::card_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        if r.rows.is_empty() {
+            ui.label(theme::muted("Nessuna vendita in regime del margine nel periodo (righe con l'aliquota N5)."));
+            return;
+        }
+        egui::Grid::new("margin_rows").num_columns(7).spacing([20.0, 6.0]).striped(true).show(ui, |ui| {
+            for t in ["Data", "Documento", "Bene", "Vendita", "Acquisto", "Margine", "Nota"] {
+                ui.label(theme::medium(t).size(12.0).color(theme::MUTED));
+            }
+            ui.end_row();
+            for x in r.rows.iter() {
+                if ui.link(x.date.format("%d/%m/%Y").to_string()).clicked() {
+                    cx.nav.push(Nav::OpenDocument(x.document_id));
+                }
+                ui.label(&x.document);
+                ui.label(&x.description);
+                ui.label(eur(x.sale));
+                ui.label(eur(x.cost));
+                ui.label(eur(x.margin));
+                ui.label(theme::muted(&x.note));
+                ui.end_row();
+            }
         });
     });
 }

@@ -49,7 +49,11 @@ enum Roles {
     SelfBoth,
 }
 
-fn roles_for(td: &str) -> Roles {
+fn roles_for(td: &str, doc: &Document) -> Roles {
+    if doc.is_agri_self_invoice() {
+        // autofattura per l'agricoltore esonerato: cedente l'agricoltore, SoggettoEmittente CC
+        return Roles::SupplierIsCedente;
+    }
     match td {
         "TD16" | "TD17" | "TD18" | "TD19" | "TD20" | "TD28" | "TD29" => Roles::SupplierIsCedente,
         "TD21" | "TD27" => Roles::SelfBoth,
@@ -280,15 +284,19 @@ pub fn build(company: &Company, doc: &Document, totals: &Totals, opt: &BuildOpti
         .ok_or_else(|| BuildError("Il documento deve essere emesso (numerato) prima della generazione XML".into()))?;
     let _ = number;
 
-    let roles = roles_for(&td);
+    let roles = roles_for(&td, doc);
     let p = &doc.party;
     let foreign_party = !p.country.trim().is_empty() && p.country.trim().to_ascii_uppercase() != "IT";
 
-    let (cedente, cessionario) = match roles {
+    let (mut cedente, cessionario) = match roles {
         Roles::Normal => (company_as_cedente(company)?, party_as_cessionario(p)?),
         Roles::SupplierIsCedente => (party_as_cedente(p)?, company_as_cessionario(company)),
         Roles::SelfBoth => (company_as_cedente(company)?, company_as_cessionario(company)),
     };
+    if doc.is_agri_self_invoice() {
+        // regime speciale dell'agricoltura (artt. 34 e 34-bis), di cui l'esonero fa parte
+        cedente.regime_fiscale = "RF04".into();
+    }
 
     let is_pa = matches!(roles, Roles::Normal) && p.is_pa;
     let (codice_destinatario, pec_destinatario) = match roles {
@@ -511,8 +519,15 @@ pub fn build(company: &Company, doc: &Document, totals: &Totals, opt: &BuildOpti
 
     if doc.kind == openfatt_core::model::DocKind::AccompanyingInvoice {
         if let Some(t) = &doc.transport {
+            // DatiAnagraficiVettore vuole la partita IVA e la denominazione: senza, il blocco
+            // si omette (resta il nome del vettore nel PDF)
+            let vettore = openfatt_core::model::vat_parts(&t.carrier_vat).filter(|_| !latin(&t.carrier).trim().is_empty()).map(|(paese, codice)| Soggetto {
+                id_fiscale_iva: Some(IdFiscale { paese, codice }),
+                codice_fiscale: Some(t.carrier_tax_code.trim().to_ascii_uppercase()).filter(|c| (11..=16).contains(&c.len()) && c.chars().all(|x| x.is_ascii_alphanumeric())),
+                anagrafica: Anagrafica { denominazione: Some(truncate(&latin(&t.carrier), 80)), ..Default::default() },
+            });
             generali.trasporto = Some(DatiTrasporto {
-                vettore: None,
+                vettore,
                 mezzo_trasporto: opt_latin(&t.by, 80),
                 causale_trasporto: opt_latin(&t.reason, 100),
                 numero_colli: t.packages.filter(|n| *n >= 1 && *n <= 9999),

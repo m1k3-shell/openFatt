@@ -217,6 +217,18 @@ impl OpenFattApp {
                         Some(Screen::Inventory)
                     }
                     "impostazioni" => Some(Screen::Settings),
+                    "impostazioni-vettori" => {
+                        app.settings = ui::settings::State::on_carriers_tab();
+                        Some(Screen::Settings)
+                    }
+                    "impostazioni-registratore" => {
+                        app.settings = ui::settings::State::on_rt_tab();
+                        Some(Screen::Settings)
+                    }
+                    "primanota-studio" => {
+                        app.ledger.acc = ui::accounting::State::with_export();
+                        Some(Screen::Cash)
+                    }
                     "impostazioni-email" => {
                         app.settings = ui::settings::State::on_mail_tab();
                         Some(Screen::Settings)

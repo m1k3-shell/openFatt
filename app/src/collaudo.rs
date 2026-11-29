@@ -199,6 +199,26 @@ fn collaudo_completo() {
     r.file("studio", "prima_nota.csv", s.ledger_export_csv(from, today).unwrap().as_bytes());
     r.file("studio", "registri_iva.csv", s.vat_export_csv(from, today).unwrap().as_bytes());
     r.ok("Contabilità", "prima nota e registri IVA in CSV con i codici del piano dei conti");
+    // bollo delle fatture elettroniche per trimestre e regime del margine
+    let q = s.stamp_duty_quarters(today.year()).unwrap();
+    r.ok("Contabilità", format!("bollo fatture elettroniche per trimestre: {}", q.iter().map(|x| format!("{}° € {}", x.quarter, x.amount)).collect::<Vec<_>>().join(", ")));
+    let m = s.margin_scheme(from, today, dec!(22)).unwrap();
+    r.ok("Contabilità", format!("regime del margine: {} righe, imposta € {}", m.rows.len(), m.tax));
+    // vettori e codici a barre variabili
+    s.set_carriers(&[openfatt_core::model::Carrier { name: "Corriere di prova".into(), vat_number: "IT06363391001".into(), tracking_url: "https://traccia.example.it/?n={n}".into(), ..Default::default() }]).unwrap();
+    let link = s.carrier_named("Corriere di prova").unwrap().and_then(|c| c.tracking_link("ABC 123"));
+    assert_eq!(link.as_deref(), Some("https://traccia.example.it/?n=ABC%20123"));
+    r.ok("Logistica", "anagrafica vettori con indirizzo di tracciamento");
+    s.set_scale_rules(&[openfatt_core::scan::ScaleRule::default()]).unwrap();
+    let mut p = s.product_by_code("SED01").unwrap().unwrap();
+    let plu = "2100123000000";
+    let plu = format!("{}{}", &plu[..12], openfatt_core::model::ean13_check_digit(&plu[..12]).unwrap());
+    p.barcode = plu;
+    s.save_product(&p).unwrap();
+    let label = format!("210012302500{}", openfatt_core::model::ean13_check_digit("210012302500").unwrap());
+    let hit = s.find_scanned(&label).unwrap().expect("etichetta della bilancia");
+    assert_eq!((hit.product.code.as_str(), hit.qty(dec!(1))), ("SED01", dec!(2.500)));
+    r.ok("Magazzino", "etichetta della bilancia a peso variabile riconosciuta (2,5 kg)");
     // riordino sotto scorta: due articoli con scorta minima alta
     let supplier = parties.iter().find(|p| p.role.is_supplier()).cloned();
     for code in ["SED01", "LED10"] {
@@ -394,6 +414,13 @@ fn collaudo_completo() {
     let pkg = s.conservation_package(year).unwrap();
     r.file("conservazione", &pkg.file_name, &pkg.zip);
     r.ok("Conservazione", format!("pacchetto con {} fatture e ricevute, SHA-256 {}…", pkg.count, &pkg.hash[..12]));
+    // fatture elettroniche dell'anno per lo studio (ZIP), dopo le ricevute di consegna
+    let first = NaiveDate::from_ymd_opt(year, 1, 1).unwrap();
+    let last_day = NaiveDate::from_ymd_opt(year, 12, 31).unwrap();
+    let zp = s.accountant_package(first, last_day, true).unwrap();
+    assert!(zp.issued > 0 && zp.left_out.is_empty(), "{} {:?}", zp.issued, zp.left_out);
+    r.file("studio", &zp.file_name, &zp.zip);
+    r.ok("Contabilità", format!("ZIP per lo studio: {} emesse con ricevute, {} ricevute, elenco, prima nota e registri IVA", zp.issued, zp.received));
     let bk = dir.join("chiusura.gadb");
     let last = year - 1;
     let closed = s.close_year(last, &bk);

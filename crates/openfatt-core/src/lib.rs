@@ -11,6 +11,7 @@ pub mod mailtext;
 pub mod model;
 pub mod money;
 pub mod pricing;
+pub mod scan;
 pub mod vat;
 
 pub use rust_decimal::Decimal;

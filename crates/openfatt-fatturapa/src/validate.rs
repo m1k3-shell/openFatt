@@ -453,8 +453,27 @@ pub fn validate(f: &FatturaElettronica) -> Vec<Issue> {
                 c.warn("GA-TOT", &format!("{}/ImportoTotaleDocumento", bp), format!("totale {} diverso dalla somma del riepilogo {}", tot, computed));
             }
         }
-        if pa && b.dati_generali.ordini_acquisto.iter().all(|o| o.codice_cig.is_none()) && b.dati_generali.contratti.is_empty() {
-            c.warn("GA-CIG", &format!("{}/DatiOrdineAcquisto", bp), "per la PA di norma servono riferimento ordine e CIG/CUP");
+        let g = &b.dati_generali;
+        let blocks = [("DatiOrdineAcquisto", &g.ordini_acquisto), ("DatiContratto", &g.contratti), ("DatiConvenzione", &g.convenzioni), ("DatiRicezione", &g.ricezioni), ("DatiFattureCollegate", &g.fatture_collegate)];
+        let any_cig = blocks.iter().any(|(_, v)| v.iter().any(|o| o.codice_cig.as_deref().is_some_and(|x| !x.trim().is_empty())));
+        if pa && !any_cig && g.contratti.is_empty() {
+            c.warn("GA-CIG", &format!("{}/DatiOrdineAcquisto", bp), "per la PA di norma servono riferimento ordine e CIG (art. 25 DL 66/2014: la PA non può pagare fatture senza CIG, salvo i casi esclusi dalla tracciabilità) e, per i progetti di investimento pubblico, il CUP");
+        }
+        // forma di CIG (10 caratteri) e CUP (15 caratteri): un codice sbagliato porta al rifiuto della PA
+        for (name, list) in blocks {
+            for (i, o) in list.iter().enumerate() {
+                let path = format!("{}/{}[{}]", bp, name, i + 1);
+                if let Some(cig) = o.codice_cig.as_deref().map(str::trim).filter(|x| !x.is_empty()) {
+                    if cig.len() != 10 || !cig.chars().all(|ch| ch.is_ascii_alphanumeric()) {
+                        c.warn("GA-CIGF", &format!("{}/CodiceCIG", path), format!("il CIG '{}' non ha la forma attesa (10 caratteri fra lettere e cifre)", cig));
+                    }
+                }
+                if let Some(cup) = o.codice_cup.as_deref().map(str::trim).filter(|x| !x.is_empty()) {
+                    if cup.len() != 15 || !cup.chars().all(|ch| ch.is_ascii_alphanumeric()) {
+                        c.warn("GA-CUPF", &format!("{}/CodiceCUP", path), format!("il CUP '{}' non ha la forma attesa (15 caratteri fra lettere e cifre)", cup));
+                    }
+                }
+            }
         }
     }
 

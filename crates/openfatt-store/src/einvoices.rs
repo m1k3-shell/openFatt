@@ -161,6 +161,14 @@ impl EInvoice {
             _ => (&self.file_name, &self.xml),
         }
     }
+    /// File così come è stato emesso o ricevuto, per l'archivio: la busta firmata `.p7m`
+    /// se c'è (anche per le fatture ricevute), altrimenti l'XML.
+    pub fn stored_file(&self) -> (&str, &[u8]) {
+        match &self.original {
+            Some(o) => (&self.file_name, o),
+            None => (&self.file_name, &self.xml),
+        }
+    }
     pub fn is_signed(&self) -> bool {
         self.original.is_some() && self.file_name.to_ascii_lowercase().ends_with(".p7m")
     }
@@ -246,6 +254,17 @@ impl Store {
             COLS
         ))?;
         let rows = st.query_map(params![dir.code(), like, year.map(|y| y.to_string())], row_to_einvoice)?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    /// Fatture ricevute arrivate nell'archivio fra le due date (comprese), qualunque sia la
+    /// loro data.
+    pub fn einvoices_received_between(&self, from: chrono::NaiveDate, to: chrono::NaiveDate) -> Result<Vec<EInvoice>> {
+        let mut st = self.conn().prepare(&format!(
+            "SELECT {} FROM einvoices WHERE direction = 'IN' AND substr(created_at, 1, 10) BETWEEN ?1 AND ?2 ORDER BY created_at, id",
+            COLS
+        ))?;
+        let rows = st.query_map(params![from.format("%Y-%m-%d").to_string(), to.format("%Y-%m-%d").to_string()], row_to_einvoice)?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
