@@ -1475,15 +1475,27 @@ impl Editor {
             }
             let r = ui.add(egui::TextEdit::singleline(&mut self.quick_code).desired_width(120.0).hint_text("Cod. barre + Invio"));
             if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !self.quick_code.trim().is_empty() {
-                match cx.store.find_by_code(&self.quick_code) {
-                    Ok(Some((p, variant))) => {
+                match cx.store.find_scanned(&self.quick_code) {
+                    Ok(Some(hit)) => {
+                        let p = hit.product.clone();
+                        let variant = hit.variant.clone();
                         // stesso articolo e variante come ultima riga: si incrementa la quantità
-                        if let Some(last) = self.doc.lines.last_mut().filter(|l| l.product_id == Some(p.id) && l.variant == variant && p.tracking != Tracking::Serial) {
-                            last.qty += Decimal::ONE;
+                        // (non per le etichette a peso o prezzo e i GS1-128 con lotto o seriale)
+                        if let Some(last) = self.doc.lines.last_mut().filter(|l| !hit.distinct_line() && l.product_id == Some(p.id) && l.variant == variant && p.tracking != Tracking::Serial) {
+                            last.qty += hit.qty(Decimal::ONE);
                         } else {
                             let mut lines = self.lines_for_product(cx.store, &p);
+                            let incl = self.doc.prices_include_vat;
                             if let Some(l) = lines.first_mut() {
                                 l.variant = variant;
+                                l.qty = hit.qty(l.qty);
+                                if let Some(price) = hit.label_unit_price() {
+                                    // prezzo dell'etichetta, IVA compresa: nei documenti a prezzi netti si scorpora
+                                    let rate = l.vat.rate / Decimal::from(100);
+                                    l.unit_price = if incl || rate.is_zero() { price } else { (price / (Decimal::ONE + rate)).round_dp(6) };
+                                    l.price_note = openfatt_core::scan::LABEL_PRICE_NOTE.into();
+                                }
+                                hit.apply_tracking(l);
                             }
                             self.doc.lines.extend(lines);
                         }
@@ -1715,7 +1727,28 @@ impl Editor {
         }
     }
 
-    fn transport_section(&mut self, ui: &mut egui::Ui) {
+    /// Pulsante per aprire la pagina di tracciamento del corriere (anche a documento emesso).
+    fn tracking_row(&self, ui: &mut egui::Ui, carriers: &[openfatt_core::model::Carrier]) {
+        let Some(t) = self.doc.transport.as_ref() else { return };
+        if t.tracking.trim().is_empty() || t.carrier.trim().is_empty() {
+            return;
+        }
+        let name = t.carrier.trim().to_lowercase();
+        let link = carriers.iter().find(|c| c.name.to_lowercase() == name).and_then(|c| c.tracking_link(&t.tracking));
+        ui.add_space(6.0);
+        ui.horizontal(|ui| match link {
+            Some(url) => {
+                if ui.button(format!("{}  Traccia la spedizione", icon::TRUCK)).on_hover_text(&url).clicked() {
+                    services::open_path(std::path::Path::new(&url));
+                }
+            }
+            None => {
+                ui.label(RichText::new("Per tracciare la spedizione da qui, indicare l'indirizzo di tracciamento del vettore in Impostazioni > Vettori.").small().color(super::widgets::GRAY));
+            }
+        });
+    }
+
+    fn transport_section(&mut self, ui: &mut egui::Ui, carriers: &[openfatt_core::model::Carrier]) {
         if !self.doc.kind.has_transport() {
             return;
         }
@@ -1736,7 +1769,33 @@ impl Editor {
                     }
                 });
                 ui.label("Vettore");
-                changed |= ui.add(egui::TextEdit::singleline(&mut t.carrier).desired_width(200.0)).changed();
+                ui.horizontal(|ui| {
+                    changed |= ui.add(egui::TextEdit::singleline(&mut t.carrier).desired_width(170.0)).changed();
+                    if !carriers.is_empty() {
+                        egui::ComboBox::from_id_salt("tr_carrier").width(24.0).selected_text("").show_ui(ui, |ui| {
+                            for c in carriers {
+                                if ui.selectable_label(t.carrier == c.name, &c.name).clicked() {
+                                    t.carrier = c.name.clone();
+                                    t.carrier_vat = c.vat_number.clone();
+                                    t.carrier_tax_code = c.tax_code.clone();
+                                    if t.by.is_empty() {
+                                        t.by = "Vettore".into();
+                                    }
+                                    changed = true;
+                                }
+                            }
+                        })
+                        .response
+                        .on_hover_text("Scegli dall'anagrafica dei vettori (Impostazioni > Vettori)");
+                    }
+                });
+                ui.end_row();
+                ui.label("P.IVA vettore");
+                changed |= ui.add(egui::TextEdit::singleline(&mut t.carrier_vat).desired_width(140.0)).on_hover_text("Con la partita IVA il vettore va anche nella fattura elettronica accompagnatoria").changed();
+                ui.label("C.F. vettore");
+                changed |= ui.add(egui::TextEdit::singleline(&mut t.carrier_tax_code).desired_width(140.0)).changed();
+                ui.label("");
+                ui.label("");
                 ui.end_row();
                 ui.label("Colli");
                 let mut colli = t.packages.map(Decimal::from).unwrap_or_default();
@@ -2291,7 +2350,9 @@ impl Editor {
                             });
                         }
                         DocTab::Transport => {
-                            ui.add_enabled_ui(!locked, |ui| self.transport_section(ui));
+                            let (carriers, _) = super::memo(ui.ctx(), "carriers", cx.store.generation(), (), || cx.store.carriers().unwrap_or_default());
+                            ui.add_enabled_ui(!locked, |ui| self.transport_section(ui, &carriers));
+                            self.tracking_row(ui, &carriers);
                         }
                         DocTab::Notes => {
                             ui.add_enabled_ui(!locked, |ui| {

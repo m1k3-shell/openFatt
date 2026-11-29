@@ -25,6 +25,7 @@ enum Tab {
     Fe,
     Sign,
     Rt,
+    Carriers,
     Users,
 }
 
@@ -47,6 +48,9 @@ pub struct State {
     mail: super::mail::SettingsState,
     bank: Option<openfatt_store::BankSettings>,
     print: super::print::SettingsState,
+    carriers: Option<Vec<openfatt_core::model::Carrier>>,
+    scales: Option<Vec<openfatt_core::scan::ScaleRule>>,
+    gs1_sep: Option<String>,
 }
 
 pub fn show(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
@@ -62,6 +66,7 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
         ui.selectable_value(&mut st.tab, Tab::Fe, "Fattura elettronica");
         ui.selectable_value(&mut st.tab, Tab::Sign, "Firma digitale");
         ui.selectable_value(&mut st.tab, Tab::Rt, "Registratore di cassa");
+        ui.selectable_value(&mut st.tab, Tab::Carriers, "Vettori");
         ui.selectable_value(&mut st.tab, Tab::Users, "Dati, utenti e postazioni");
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if super::theme::button(ui, super::theme::icon::PALETTE, "Aspetto...").on_hover_text("Colori delle sezioni, barra delle sezioni e finestre").clicked() {
@@ -85,11 +90,138 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
         Tab::Fe => fe(ui, cx, st),
         Tab::Sign => sign(ui, cx, st),
         Tab::Users => super::users::settings_tab(ui, cx, &mut st.users),
+        Tab::Carriers => carriers(ui, cx, st),
         Tab::Rt => {
             let cfg = st.rt.get_or_insert_with(|| super::counter::rt_config(cx.store));
             super::counter::settings_tab(ui, cx, cfg);
+            ui.add_space(12.0);
+            scale_rules(ui, cx, st);
         }
     });
+}
+
+/// Etichette delle bilance (EAN-13 a uso interno con peso o prezzo) per il banco, i
+/// documenti e l'inventario.
+fn scale_rules(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
+    use openfatt_core::scan::{ScaleRule, ScaleValue};
+    let mut reload = false;
+    let rules = st.scales.get_or_insert_with(|| cx.store.scale_rules().unwrap_or_default());
+    ui.label(RichText::new("Etichette delle bilance e codici GS1-128").strong());
+    ui.add(egui::Label::new(RichText::new("Le bilance stampano un EAN-13 che comincia con 20-29: codice dell'articolo e peso o prezzo. Per ogni prefisso usato si indica come sono disposte le cifre (vedi il manuale della bilancia). L'articolo si ritrova dal codice a barre registrato con la parte variabile a zero oppure dal codice articolo. I codici GS1-128 (GTIN con lotto, scadenza, seriale, quantità o peso) si leggono senza impostazioni.").small().color(GRAY)).wrap());
+    let mut remove = None;
+    egui::Grid::new("scale_rules").num_columns(6).striped(true).spacing([8.0, 4.0]).show(ui, |ui| {
+        for h in ["Prefisso", "Cifre articolo", "Cifre da saltare", "Valore", "Decimali", ""] {
+            ui.label(RichText::new(h).strong());
+        }
+        ui.end_row();
+        for (i, r) in rules.iter_mut().enumerate() {
+            ui.add_sized([40.0, 20.0], egui::TextEdit::singleline(&mut r.prefix));
+            ui.add(egui::DragValue::new(&mut r.item_digits).range(4..=6));
+            ui.add(egui::DragValue::new(&mut r.skip_digits).range(0..=1));
+            egui::ComboBox::from_id_salt(("scale_v", i)).selected_text(r.value.label()).show_ui(ui, |ui| {
+                for v in ScaleValue::ALL {
+                    if ui.selectable_value(&mut r.value, v, v.label()).changed() {
+                        r.decimals = match v {
+                            ScaleValue::Weight => 3,
+                            ScaleValue::Price => 2,
+                            ScaleValue::Count => 0,
+                        };
+                    }
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.add(egui::DragValue::new(&mut r.decimals).range(0..=4));
+                match r.problem() {
+                    Some(p) => {
+                        ui.label(RichText::new(super::theme::icon::WARNING).color(RED)).on_hover_text(p);
+                    }
+                    None => {
+                        let example = format!("{}{}{}{}", r.prefix.trim(), "1".repeat(r.item_digits as usize), "0".repeat(r.skip_digits as usize), "9".repeat(r.value_digits()));
+                        ui.label(RichText::new(format!("es. {}+controllo", example)).small().color(GRAY));
+                    }
+                }
+            });
+            if ui.small_button(super::theme::icon::TRASH).clicked() {
+                remove = Some(i);
+            }
+            ui.end_row();
+        }
+    });
+    if let Some(i) = remove {
+        rules.remove(i);
+    }
+    ui.horizontal(|ui| {
+        if ui.button(format!("{}  Prefisso", super::theme::icon::PLUS)).clicked() {
+            let used: Vec<String> = rules.iter().map(|r| r.prefix.trim().to_string()).collect();
+            let prefix = (20..=29).map(|n| n.to_string()).find(|p| !used.contains(p)).unwrap_or_default();
+            rules.push(ScaleRule { prefix, ..Default::default() });
+        }
+        if super::theme::primary(ui, super::theme::icon::CHECK, "Salva le etichette").clicked() && cx.msgs.check(cx.store.set_scale_rules(rules), "Etichette delle bilance salvate").is_some() {
+            reload = true;
+        }
+    });
+    if reload {
+        st.scales = None;
+    }
+    ui.add_space(6.0);
+    let sep = st.gs1_sep.get_or_insert_with(|| cx.store.gs1_separator().unwrap_or_default());
+    let mut saved = false;
+    ui.horizontal(|ui| {
+        ui.label("Separatore GS1-128 del lettore");
+        ui.add_sized([30.0, 20.0], egui::TextEdit::singleline(sep).char_limit(1))
+            .on_hover_text("I lettori che funzionano come una tastiera non possono mandare il separatore GS: si impostano per mandare un carattere stampabile al suo posto (es. | ~ #) e lo si indica qui. Vuoto se il lettore non lo usa.");
+        if ui.button("Salva").clicked() && cx.msgs.check(cx.store.set_gs1_separator(sep), "Separatore salvato").is_some() {
+            saved = true;
+        }
+    });
+    if saved {
+        st.gs1_sep = None;
+    }
+}
+
+/// Anagrafica dei vettori: dati per DDT e fattura accompagnatoria, pagina di tracciamento.
+fn carriers(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
+    let mut reload = false;
+    let list = st.carriers.get_or_insert_with(|| cx.store.carriers().unwrap_or_default());
+    ui.add(egui::Label::new(RichText::new("Vettori e corrieri da scegliere nei dati di trasporto. Con la partita IVA il vettore va anche nella fattura elettronica accompagnatoria (DatiAnagraficiVettore). Nell'indirizzo di tracciamento si scrive {n} al posto del numero di spedizione: lo si copia dalla pagina di tracciamento del corriere, provando con un numero vero.").color(super::widgets::GRAY)).wrap());
+    ui.add_space(6.0);
+    let mut remove = None;
+    egui::Grid::new("carriers").num_columns(6).striped(true).spacing([8.0, 4.0]).show(ui, |ui| {
+        for h in ["Nome", "Partita IVA", "Codice fiscale", "Albo / note", "Indirizzo di tracciamento", ""] {
+            ui.label(RichText::new(h).strong());
+        }
+        ui.end_row();
+        for (i, c) in list.iter_mut().enumerate() {
+            ui.add_sized([170.0, 20.0], egui::TextEdit::singleline(&mut c.name));
+            ui.add_sized([130.0, 20.0], egui::TextEdit::singleline(&mut c.vat_number));
+            ui.add_sized([140.0, 20.0], egui::TextEdit::singleline(&mut c.tax_code));
+            ui.add_sized([150.0, 20.0], egui::TextEdit::singleline(&mut c.notes));
+            ui.horizontal(|ui| {
+                ui.add_sized([360.0, 20.0], egui::TextEdit::singleline(&mut c.tracking_url).hint_text("https://.../traccia?numero={n}"));
+                if let Some(p) = c.tracking_url_problem() {
+                    ui.label(RichText::new(super::theme::icon::WARNING).color(super::widgets::ORANGE)).on_hover_text(p);
+                }
+            });
+            if ui.small_button(super::theme::icon::TRASH).on_hover_text("Elimina").clicked() {
+                remove = Some(i);
+            }
+            ui.end_row();
+        }
+    });
+    if let Some(i) = remove {
+        list.remove(i);
+    }
+    ui.horizontal(|ui| {
+        if ui.button(format!("{}  Vettore", super::theme::icon::PLUS)).clicked() {
+            list.push(openfatt_core::model::Carrier::default());
+        }
+        if super::theme::primary(ui, super::theme::icon::CHECK, "Salva").clicked() && cx.msgs.check(cx.store.set_carriers(list), "Vettori salvati").is_some() {
+            reload = true;
+        }
+    });
+    if reload {
+        st.carriers = None;
+    }
 }
 
 fn company(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
@@ -520,6 +652,12 @@ impl State {
     }
     pub fn on_bank_tab() -> Self {
         State { tab: Tab::Bank, ..Default::default() }
+    }
+    pub fn on_carriers_tab() -> Self {
+        State { tab: Tab::Carriers, ..Default::default() }
+    }
+    pub fn on_rt_tab() -> Self {
+        State { tab: Tab::Rt, ..Default::default() }
     }
     pub fn on_mail_tab() -> Self {
         State { tab: Tab::Mail, ..Default::default() }

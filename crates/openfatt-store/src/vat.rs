@@ -122,6 +122,12 @@ impl Store {
                         out.push(r);
                     }
                 }
+                // autofatture per acquisti da produttori agricoli esonerati: IVA detraibile
+                for (id, key) in self.issued_keys(&[DocKind::SelfInvoice], from, to)? {
+                    let Some(mut r) = self.cached_row(id, key, true, |d| if d.is_agri_self_invoice() { self.row_from(d, Register::Purchases) } else { None })? else { continue };
+                    r.kind_label = "Autofattura agricoltore esonerato".into();
+                    out.push(r);
+                }
                 // le integrazioni in reverse charge sono solo autofatture: non serve rileggere tutte le vendite
                 for mut r in self.sales_rows(&[DocKind::SelfInvoice], from, to)?.into_iter().filter(|r| r.reverse_charge) {
                     r.kind_label = format!("{} (integrazione)", r.kind_label);
@@ -138,7 +144,9 @@ impl Store {
         let mut out = Vec::new();
         for (id, key) in self.issued_keys(kinds, from, to)? {
             let row = self.cached_row(id, key, false, |d| {
-                if d.kind == DocKind::SelfInvoice && SELF_OUTSIDE.contains(&fe_type(d).as_str()) {
+                // TD20-TD23/TD29 fuori liquidazione; l'autofattura per l'agricoltore esonerato è
+                // un acquisto e va nel registro acquisti
+                if d.kind == DocKind::SelfInvoice && (SELF_OUTSIDE.contains(&fe_type(d).as_str()) || d.is_agri_self_invoice()) {
                     None
                 } else {
                     self.row_from(d, Register::Sales)
@@ -259,5 +267,78 @@ impl Store {
             out.push((p, l));
         }
         Ok(out)
+    }
+}
+
+/// Riga del prospetto del regime del margine (beni usati, art. 36 DL 41/1995, metodo analitico).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct MarginRow {
+    pub document_id: i64,
+    pub date: NaiveDate,
+    pub document: String,
+    pub description: String,
+    /// Prezzo di vendita (con il segno: negativo per le note di credito).
+    pub sale: Decimal,
+    /// Prezzo di acquisto del bene (costo della riga).
+    pub cost: Decimal,
+    /// Margine che entra nel calcolo: per le vendite sotto costo è zero.
+    pub margin: Decimal,
+    pub note: String,
+}
+
+/// Prospetto del margine di un periodo.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct MarginReport {
+    pub rows: Vec<MarginRow>,
+    pub margin: Decimal,
+    /// Margine al netto dell'imposta (scorporo con l'aliquota indicata) e imposta.
+    pub taxable: Decimal,
+    pub tax: Decimal,
+    pub rate: Decimal,
+    pub warnings: Vec<String>,
+}
+
+impl Store {
+    /// Prospetto del regime del margine con il metodo analitico: per ogni riga venduta con
+    /// natura N5 il margine è il prezzo di vendita meno il prezzo di acquisto (il costo della
+    /// riga); l'imposta si ottiene per scorporo dal margine. Le vendite sotto costo non
+    /// riducono gli altri margini; le note di credito sì, perché annullano la vendita.
+    /// È un prospetto di lavoro: l'imposta così calcolata non entra da sola nella
+    /// liquidazione periodica e va riportata con il commercialista.
+    pub fn margin_scheme(&self, from: NaiveDate, to: NaiveDate, rate: Decimal) -> Result<MarginReport> {
+        let kinds = [DocKind::Invoice, DocKind::AccompanyingInvoice, DocKind::CreditNote, DocKind::DebitNote, DocKind::RetailSale];
+        let mut rep = MarginReport { rate, ..Default::default() };
+        for (id, _) in self.issued_keys(&kinds, from, to)? {
+            let d = self.document(id)?;
+            let Ok(t) = calc::compute(&d) else { continue };
+            let sign = if d.kind.is_credit() { Decimal::NEGATIVE_ONE } else { Decimal::ONE };
+            for lc in t.lines.iter().filter(|l| !l.is_text && !l.is_generated && l.vat.natura.as_deref() == Some("N5")) {
+                let Some(line) = lc.index.and_then(|i| d.lines.get(i)) else { continue };
+                let sale = d.to_eur(lc.total) * sign;
+                let cost = openfatt_core::money::round2(line.unit_cost * line.qty) * sign;
+                let raw = sale - cost;
+                let mut note = String::new();
+                if line.unit_cost.is_zero() {
+                    note = "prezzo di acquisto mancante: margine pari all'intero prezzo".into();
+                    rep.warnings.push(format!("{} {}: {} senza prezzo di acquisto", d.kind.label(), d.number_label(), line.description));
+                }
+                let margin = if sign == Decimal::ONE && raw < Decimal::ZERO {
+                    note = "venduto sotto costo: margine zero".into();
+                    Decimal::ZERO
+                } else {
+                    raw
+                };
+                rep.margin += margin;
+                rep.rows.push(MarginRow { document_id: d.id, date: d.date, document: format!("{} {}", d.kind.label(), d.number_label()), description: line.description.clone(), sale, cost, margin, note });
+            }
+        }
+        let base = rep.margin.max(Decimal::ZERO);
+        let divisor = Decimal::ONE + rate / Decimal::from(100);
+        rep.taxable = openfatt_core::money::round2(base / divisor);
+        rep.tax = base - rep.taxable;
+        if rep.margin < Decimal::ZERO {
+            rep.warnings.push("Margine complessivo negativo nel periodo: con il metodo analitico non dà credito d'imposta.".into());
+        }
+        Ok(rep)
     }
 }

@@ -139,6 +139,47 @@ impl IntentUsage {
 pub const MAX_ATTACHMENT: usize = 20 * 1024 * 1024;
 
 impl Store {
+    /// Vettori e corrieri dell'anagrafica, in ordine di nome.
+    pub fn carriers(&self) -> Result<Vec<openfatt_core::model::Carrier>> {
+        let mut v: Vec<openfatt_core::model::Carrier> = self.get_setting("carriers")?;
+        v.sort_by_key(|c| c.name.to_lowercase());
+        Ok(v)
+    }
+
+    /// Salva l'elenco dei vettori: nome obbligatorio e unico, indirizzo di tracciamento valido.
+    pub fn set_carriers(&self, list: &[openfatt_core::model::Carrier]) -> Result<()> {
+        let mut seen = std::collections::HashSet::new();
+        let mut clean = Vec::new();
+        for c in list {
+            let mut c = c.clone();
+            c.name = c.name.trim().to_string();
+            c.tracking_url = c.tracking_url.trim().to_string();
+            if c.name.is_empty() {
+                if c == openfatt_core::model::Carrier::default() {
+                    continue;
+                }
+                return Err(StoreError::Invalid("Ogni vettore deve avere un nome".into()));
+            }
+            if !seen.insert(c.name.to_lowercase()) {
+                return Err(StoreError::Invalid(format!("Vettore '{}' presente due volte", c.name)));
+            }
+            if let Some(p) = c.tracking_url_problem() {
+                return Err(StoreError::Invalid(format!("{}: {}", c.name, p)));
+            }
+            if !c.vat_number.trim().is_empty() && c.vat_parts().is_none() {
+                return Err(StoreError::Invalid(format!("{}: partita IVA non valida", c.name)));
+            }
+            clean.push(c);
+        }
+        self.set_setting("carriers", &clean)
+    }
+
+    /// Vettore dell'anagrafica con il nome indicato nel documento.
+    pub fn carrier_named(&self, name: &str) -> Result<Option<openfatt_core::model::Carrier>> {
+        let n = name.trim().to_lowercase();
+        Ok(self.carriers()?.into_iter().find(|c| !n.is_empty() && c.name.to_lowercase() == n))
+    }
+
     pub fn recurrences(&self) -> Result<Vec<Recurrence>> {
         let mut st = self.conn().prepare("SELECT id, template_id, data FROM recurring ORDER BY next_date")?;
         let rows = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?)))?;

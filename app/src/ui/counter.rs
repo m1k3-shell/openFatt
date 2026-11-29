@@ -116,6 +116,9 @@ fn reprice_cart(store: &openfatt_store::Store, st: &mut State) {
     let vats = store.vat_codes().unwrap_or_default();
     for l in st.cart.iter_mut() {
         let Some(pid) = l.product_id else { continue };
+        if l.price_note == openfatt_core::scan::LABEL_PRICE_NOTE {
+            continue;
+        }
         let Some(p) = store.product(pid).ok().flatten() else { continue };
         match retail_price(store, st.party.as_ref(), &p, l.qty, l.vat.rate) {
             Some((g, d, n)) => {
@@ -151,6 +154,31 @@ fn add_product_variant(st: &mut State, p: &Product, variant: &str, vats: &[VatCo
         variant: variant.to_string(),
         ..Default::default()
     });
+}
+
+/// Riga da un codice con dati variabili: peso o pezzi come quantità, prezzo dell'etichetta
+/// (IVA compresa) come prezzo, lotto e seriale.
+fn add_scanned(st: &mut State, hit: &openfatt_store::ScanHit, typed: Decimal, vats: &[VatCode]) {
+    let p = &hit.product;
+    let (gross, vat) = gross_price(p, vats);
+    let mut l = DocLine {
+        product_id: Some(p.id),
+        code: p.code.clone(),
+        description: p.description.clone(),
+        qty: hit.qty(typed),
+        unit: p.unit.clone(),
+        unit_price: gross,
+        vat,
+        unit_cost: p.cost,
+        variant: hit.variant.clone(),
+        ..Default::default()
+    };
+    if let Some(price) = hit.label_unit_price() {
+        l.unit_price = price;
+        l.price_note = openfatt_core::scan::LABEL_PRICE_NOTE.into();
+    }
+    hit.apply_tracking(&mut l);
+    st.cart.push(l);
 }
 
 /// Costruisce il documento della vendita dal carrello.
@@ -365,12 +393,20 @@ fn till(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
                     Some((q, c)) => (openfatt_core::money::parse_dec(q).unwrap_or(Decimal::ONE), c.trim().to_string()),
                     None => (Decimal::ONE, st.code.trim().to_string()),
                 };
-                match cx.store.find_by_code(&code) {
-                    Ok(Some((p, variant))) => {
-                        add_product_variant(st, &p, &variant, &vats);
+                match cx.store.find_scanned(&code) {
+                    Ok(Some(hit)) if hit.distinct_line() => {
+                        // etichetta della bilancia o GS1-128: una riga per lettura
+                        add_scanned(st, &hit, qty, &vats);
                         if st.party.is_some() {
                             reprice_cart(cx.store, st);
                         }
+                    }
+                    Ok(Some(hit)) => {
+                        add_product_variant(st, &hit.product, &hit.variant, &vats);
+                        if st.party.is_some() {
+                            reprice_cart(cx.store, st);
+                        }
+                        let qty = hit.qty(qty);
                         if qty != Decimal::ONE {
                             if let Some(l) = st.cart.last_mut() {
                                 l.qty = l.qty - Decimal::ONE + qty;

@@ -304,16 +304,29 @@ impl Store {
             self.set_inventory_count(l.id, Some(Decimal::ONE), None)?;
             return Ok(InventoryLine { counted: Some(Decimal::ONE), ..l });
         }
-        let (p, variant) = self.find_by_code(code)?.ok_or_else(|| StoreError::NotFound(format!("articolo con codice '{}'", code.trim())))?;
+        // anche etichette della bilancia (peso) e GS1-128 (lotto, scadenza, seriale, quantità)
+        let hit = self.find_scanned(code)?.ok_or_else(|| StoreError::NotFound(format!("articolo con codice '{}'", code.trim())))?;
+        let qty = hit.qty(qty);
+        let (p, variant) = (hit.product, hit.variant);
+        let (lot, expiry, serial) = hit.scan.map(|s| (s.lot, s.expiry, s.serial)).unwrap_or_default();
         if p.tracking == Tracking::Serial {
+            if !serial.is_empty() {
+                let id = match self.inventory_lines(session_id)?.into_iter().find(|l| l.product_id == p.id && l.serial.eq_ignore_ascii_case(&serial)) {
+                    Some(l) => l.id,
+                    None => self.add_inventory_line(session_id, p.id, &variant, "", None, &serial, None)?,
+                };
+                self.set_inventory_count(id, Some(Decimal::ONE), None)?;
+                return self.inventory_lines(session_id)?.into_iter().find(|l| l.id == id).ok_or_else(|| StoreError::NotFound("riga dell'inventario".into()));
+            }
             // per i seriali il codice letto può essere il seriale stesso
             return Err(StoreError::Invalid(format!("{} è gestito a numeri di serie: leggere o indicare il seriale nella riga", p.code)));
         }
+        let lot = if p.tracking == Tracking::Lot { lot } else { String::new() };
         let lines = self.inventory_lines(session_id)?;
-        let candidates: Vec<&InventoryLine> = lines.iter().filter(|l| l.product_id == p.id && (variant.is_empty() || l.variant == variant)).collect();
+        let candidates: Vec<&InventoryLine> = lines.iter().filter(|l| l.product_id == p.id && (variant.is_empty() || l.variant == variant) && (lot.is_empty() || l.lot.eq_ignore_ascii_case(&lot))).collect();
         let line = match candidates.as_slice() {
             [] => {
-                let id = self.add_inventory_line(session_id, p.id, &variant, "", None, "", None)?;
+                let id = self.add_inventory_line(session_id, p.id, &variant, &lot, if lot.is_empty() { None } else { expiry }, "", None)?;
                 self.inventory_lines(session_id)?.into_iter().find(|l| l.id == id).unwrap()
             }
             [one] => (*one).clone(),
@@ -359,11 +372,17 @@ impl Store {
                     if r.counted.is_none() {
                         continue;
                     }
-                    match self.find_by_code(r.code.trim())? {
-                        Some((p, v)) => {
+                    // anche i codici dei terminalini con dati variabili (GS1-128 con lotto,
+                    // scadenza e seriale; etichette delle bilance): le colonne del file prevalgono
+                    match self.find_scanned(r.code.trim())? {
+                        Some(hit) => {
+                            let (p, v) = (hit.product, hit.variant);
+                            let (s_lot, s_exp, s_serial) = hit.scan.map(|s| (s.lot, s.expiry, s.serial)).unwrap_or_default();
                             let variant = if r.variant.trim().is_empty() { v } else { r.variant.trim().to_string() };
-                            let expiry = NaiveDate::parse_from_str(r.expiry.trim(), "%d/%m/%Y").or_else(|_| NaiveDate::parse_from_str(r.expiry.trim(), "%Y-%m-%d")).ok();
-                            match self.add_inventory_line(session_id, p.id, &variant, &r.lot, expiry, &r.serial, r.counted) {
+                            let expiry = NaiveDate::parse_from_str(r.expiry.trim(), "%d/%m/%Y").or_else(|_| NaiveDate::parse_from_str(r.expiry.trim(), "%Y-%m-%d")).ok().or(s_exp);
+                            let lot = if !r.lot.trim().is_empty() { r.lot.clone() } else if p.tracking == Tracking::Lot { s_lot } else { String::new() };
+                            let serial = if !r.serial.trim().is_empty() { r.serial.clone() } else if p.tracking == Tracking::Serial { s_serial } else { String::new() };
+                            match self.add_inventory_line(session_id, p.id, &variant, &lot, expiry, &serial, r.counted) {
                                 Ok(_) => res.added += 1,
                                 Err(e) => res.errors.push(format!("Riga {}: {}", r.file_row, e)),
                             }
@@ -587,6 +606,73 @@ mod tests {
     }
 
     const DEFAULT_WAREHOUSE_NAME: &str = crate::DEFAULT_WAREHOUSE;
+
+    #[test]
+    fn etichette_bilancia_e_gs1_128() {
+        use openfatt_core::model::ean13_check_digit;
+        use openfatt_core::scan::{ScaleRule, ScaleValue};
+        let ean = |f: &str| format!("{}{}", f, ean13_check_digit(f).unwrap());
+        let s = Store::open_in_memory().unwrap();
+        // prosciutto registrato con il codice della bilancia a zero; formaggio con il solo codice articolo
+        let pr = s.save_product(&Product { code: "PROSC".into(), description: "Prosciutto".into(), unit: "kg".into(), barcode: ean("210012300000"), ..Default::default() }).unwrap();
+        let fo = s.save_product(&Product { code: "04567".into(), description: "Formaggio".into(), ..Default::default() }).unwrap();
+        let gtin13 = ean("801234567890");
+        let colla = s.save_product(&Product { code: "COLLA".into(), description: "Colla".into(), barcode: gtin13.clone(), tracking: Tracking::Lot, ..Default::default() }).unwrap();
+        // senza regole l'etichetta non si riconosce
+        assert!(s.find_scanned(&ean("210012301250")).unwrap().is_none());
+        s.set_scale_rules(&[ScaleRule::default(), ScaleRule { prefix: "22".into(), value: ScaleValue::Price, decimals: 2, ..Default::default() }]).unwrap();
+        assert!(s.set_scale_rules(&[ScaleRule::default(), ScaleRule::default()]).is_err(), "prefisso doppio");
+        let h = s.find_scanned(&ean("210012301250")).unwrap().unwrap();
+        assert_eq!(h.product.id, pr.id);
+        assert_eq!(h.qty(Decimal::ONE), dec!(1.250));
+        assert!(h.distinct_line());
+        let h = s.find_scanned(&ean("220456701234")).unwrap().unwrap();
+        assert_eq!(h.product.id, fo.id);
+        assert_eq!(h.scan.as_ref().unwrap().amount, Some(dec!(12.34)));
+        // il codice esatto vince sempre: un EAN normale resta tale
+        let h = s.find_scanned(&gtin13).unwrap().unwrap();
+        assert!(h.scan.is_none() && !h.distinct_line());
+        // GS1-128 con lotto, scadenza e quantità per confezione
+        let sep = char::from(0x1d);
+        let gs = format!("]C1010{}17271231{}10L77{}306", gtin13, sep, sep);
+        let h = s.find_scanned(&gs).unwrap().unwrap();
+        assert_eq!(h.product.id, colla.id);
+        let mut line = openfatt_core::model::DocLine::default();
+        h.apply_tracking(&mut line);
+        assert_eq!((line.lot.as_str(), line.lot_expiry), ("L77", NaiveDate::from_ymd_opt(2027, 12, 31)));
+        // inventario: peso dall'etichetta, lotto dal GS1-128 (riga nuova con la scadenza)
+        let sid = s.create_inventory(d(10), "", "", None).unwrap();
+        let r = s.inventory_scan(sid, &ean("210012301250"), Decimal::ONE).unwrap();
+        assert_eq!(r.counted, Some(dec!(1.250)));
+        let r = s.inventory_scan(sid, &ean("210012300750"), Decimal::ONE).unwrap();
+        assert_eq!(r.counted, Some(dec!(2.000)));
+        let r = s.inventory_scan(sid, &gs, Decimal::ONE).unwrap();
+        assert_eq!((r.lot.as_str(), r.counted, r.expiry), ("L77", Some(dec!(6)), NaiveDate::from_ymd_opt(2027, 12, 31)));
+        let r = s.inventory_scan(sid, &gs, dec!(2)).unwrap();
+        assert_eq!(r.counted, Some(dec!(18)), "due confezioni da 6");
+        // lettore a tastiera: il GS non arriva, il lettore manda "|" al suo posto
+        assert!(s.find_scanned(&format!("010{}17271231|10L77|306", gtin13)).unwrap().is_none(), "senza separatore configurato non si interpreta");
+        assert!(s.set_gs1_separator("A").is_err() && s.set_gs1_separator("||").is_err() && s.set_gs1_separator("%").is_err());
+        s.set_gs1_separator("|").unwrap();
+        let h = s.find_scanned(&format!("010{}17271231|10L77|306", gtin13)).unwrap().unwrap();
+        let sc = h.scan.as_ref().unwrap();
+        assert_eq!((sc.lot.as_str(), sc.qty), ("L77", Some(dec!(6))));
+        // peso e importo insieme (310n + 392n): prezzo unitario = importo / peso
+        let h = s.find_scanned(&format!("010{}3103001500|392201200", gtin13)).unwrap().unwrap();
+        assert_eq!(h.qty(Decimal::ONE), dec!(1.500));
+        assert_eq!(h.label_unit_price(), Some(dec!(8)));
+        let h = s.find_scanned(&format!("010{}3103001237|392201234", gtin13)).unwrap().unwrap();
+        let p = h.label_unit_price().unwrap();
+        assert_eq!(openfatt_core::money::round2(p * h.qty(Decimal::ONE)), dec!(12.34), "il totale torna all'importo stampato");
+        // solo importo (etichetta a prezzo): il prezzo è l'importo
+        assert_eq!(s.find_scanned(&ean("220456701234")).unwrap().unwrap().label_unit_price(), Some(dec!(12.34)));
+        // file del terminalino con il codice GS1-128 letto: lotto e scadenza dal codice
+        let gs2 = format!("]C1010{}17280630{}10L88", gtin13, sep);
+        let imp = s.import_inventory_counts(sid, &[CountRow { code: gs2, counted: Some(dec!(4)), file_row: 2, ..Default::default() }]).unwrap();
+        assert!(imp.errors.is_empty(), "{:?}", imp.errors);
+        let l88 = s.inventory_lines(sid).unwrap().into_iter().find(|l| l.lot == "L88").expect("riga del lotto L88");
+        assert_eq!((l88.counted, l88.expiry), (Some(dec!(4)), NaiveDate::from_ymd_opt(2028, 6, 30)));
+    }
 
     #[test]
     fn variants_lots_and_scanning() {

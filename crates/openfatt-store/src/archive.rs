@@ -9,6 +9,8 @@
 
 use std::io::Write;
 
+use chrono::Datelike;
+
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 
@@ -103,7 +105,7 @@ impl Store {
                     if dir == Direction::Out && !e.status.is_final_ok() {
                         continue;
                     }
-                    let (name, data) = e.payload();
+                    let (name, data) = e.stored_file();
                     let path = format!("{}/{}", folder, name);
                     let hash = add(&mut zip, &path, data)?;
                     count += 1;
@@ -178,6 +180,183 @@ impl Store {
         self.audit("conservation", id, "delivered", note)?;
         Ok(())
     }
+}
+
+/// Pacchetto delle fatture elettroniche di un periodo da mandare al commercialista.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AccountantPackage {
+    pub file_name: String,
+    pub zip: Vec<u8>,
+    pub issued: usize,
+    pub received: usize,
+    /// Fatture emesse del periodo lasciate fuori perché non ancora valide ai fini fiscali
+    /// (da inviare, in attesa di esito, scartate): vanno mandate dopo l'esito.
+    pub left_out: Vec<String>,
+}
+
+impl Store {
+    /// Prepara lo ZIP delle fatture elettroniche del periodo per lo studio:
+    /// - `emesse/`: fatture già valide ai fini fiscali (consegnate, messe a disposizione,
+    ///   accettate o rifiutate dalla PA, decorrenza termini), con le ricevute SdI. Ognuna va
+    ///   nel periodo che contiene la più tarda fra la data del documento e quella del primo
+    ///   esito: una fattura del 30/11 consegnata il 2/12 va con dicembre, una sola volta,
+    ///   in qualunque giorno si preparino i pacchetti;
+    /// - `ricevute/`: fatture arrivate nell'archivio nel periodo, così quelle con data
+    ///   precedente ma ricevute dopo non si perdono fra un invio e l'altro;
+    /// - `elenco.csv` con numero, data, controparte, totale, stato e impronta di ogni file;
+    /// - a richiesta la prima nota e i registri IVA del periodo in CSV.
+    ///
+    /// I file sono quelli originali (anche firmati `.p7m`): lo studio li importa nel suo
+    /// programma come quelli scaricati dal cassetto fiscale.
+    pub fn accountant_package(&self, from: chrono::NaiveDate, to: chrono::NaiveDate, with_csv: bool) -> Result<AccountantPackage> {
+        use crate::accounting::{csv_cell, num2};
+        if to < from {
+            return Err(StoreError::Invalid("Il periodo finisce prima di cominciare".into()));
+        }
+        let company = self.company()?;
+        let in_period = |d: &str| d.get(..10).and_then(|d| chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").ok()).is_some_and(|d| d >= from && d <= to);
+        let fmt_date = |d: &str| d.get(..10).and_then(|d| chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").ok()).map(|d| d.format("%d/%m/%Y").to_string()).unwrap_or_default();
+        let mut csv = String::from("Verso;File;Tipo documento;Numero;Data;Controparte;Partita IVA;Totale;Stato SdI;Identificativo SdI;Ricevuta il;Firmata;Impronta SHA-256\r\n");
+        let mut issued = 0usize;
+        let mut received = 0usize;
+        let mut left_out = Vec::new();
+        let mut buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut buf);
+            let opt = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+            let add = |zip: &mut zip::ZipWriter<&mut std::io::Cursor<Vec<u8>>>, name: &str, data: &[u8]| -> Result<String> {
+                zip.start_file(name, opt).map_err(|e| StoreError::Invalid(e.to_string()))?;
+                zip.write_all(data).map_err(|e| StoreError::Invalid(e.to_string()))?;
+                Ok(sha256_hex(data))
+            };
+            let mut seen = std::collections::HashSet::new();
+            for dir in [Direction::Out, Direction::In] {
+                let folder = if dir == Direction::Out { "emesse" } else { "ricevute" };
+                // emesse per data del documento; ricevute per data di arrivo, che può cadere
+                // anche nell'anno successivo a quello della fattura
+                let list = if dir == Direction::Out {
+                    let mut l = Vec::new();
+                    for y in from.year() - 1..=to.year() {
+                        l.extend(self.einvoices(dir, "", Some(y))?);
+                    }
+                    l.sort_by(|a, b| (&a.doc_date, a.id).cmp(&(&b.doc_date, b.id)));
+                    l
+                } else {
+                    self.einvoices_received_between(from, to)?
+                };
+                for e in list {
+                    if !seen.insert(e.id) {
+                        continue;
+                    }
+                    let mut status = e.status.label().to_string();
+                    if dir == Direction::Out {
+                        let Some(doc_d) = e.doc_date.get(..10).and_then(|d| chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").ok()) else { continue };
+                        if doc_d > to {
+                            continue;
+                        }
+                        let valid = e.status.is_final_ok() || e.status == crate::EInvoiceStatus::Refused;
+                        // giorno in cui la fattura è diventata valida: primo esito dello SdI
+                        let first: Option<String> = self
+                            .conn()
+                            .query_row("SELECT MIN(received_at) FROM einvoice_events WHERE einvoice_id = ?1 AND kind IN ('RC','MC','AT','DT','NE')", [e.id], |r| r.get(0))
+                            .unwrap_or(None);
+                        let valid_on = first.as_deref().map(crate::date_from_sql).unwrap_or(doc_d).max(doc_d);
+                        if doc_d >= from {
+                            if !valid {
+                                left_out.push(format!("{} n. {} del {} ({}): {}", e.doc_type, e.doc_number, fmt_date(&e.doc_date), e.party_name, e.status.label()));
+                                continue;
+                            }
+                            if valid_on > to {
+                                left_out.push(format!("{} n. {} del {} ({}): esito del {}, va con il periodo successivo", e.doc_type, e.doc_number, fmt_date(&e.doc_date), e.party_name, valid_on.format("%d/%m/%Y")));
+                                continue;
+                            }
+                        } else {
+                            // fattura di un periodo precedente con l'esito arrivato in questo
+                            if !valid || valid_on < from {
+                                continue;
+                            }
+                            status = format!("{} (esito del {}, fattura del periodo precedente)", status, valid_on.format("%d/%m/%Y"));
+                        }
+                    } else if !in_period(&e.created_at) {
+                        continue;
+                    }
+                    let (name, data) = e.stored_file();
+                    let path = format!("{}/{}", folder, name);
+                    let hash = add(&mut zip, &path, data)?;
+                    if dir == Direction::Out {
+                        issued += 1;
+                        let mut st = self.conn().prepare("SELECT file_name, raw FROM einvoice_events WHERE einvoice_id = ?1 AND raw IS NOT NULL ORDER BY id")?;
+                        let events: Vec<(String, Vec<u8>)> = st.query_map([e.id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<std::result::Result<_, _>>()?;
+                        for (fname, raw) in events {
+                            add(&mut zip, &format!("{}/ricevute_sdi/{}", folder, fname), &raw)?;
+                        }
+                    } else {
+                        received += 1;
+                    }
+                    let row = [
+                        if dir == Direction::Out { "Emessa".to_string() } else { "Ricevuta".to_string() },
+                        path,
+                        e.doc_type.clone(),
+                        e.doc_number.clone(),
+                        fmt_date(&e.doc_date),
+                        e.party_name.clone(),
+                        e.party_vat.clone(),
+                        num2(e.total),
+                        status,
+                        e.sdi_id.clone(),
+                        if dir == Direction::In { fmt_date(&e.created_at) } else { String::new() },
+                        if e.is_signed() { "Sì".into() } else { "No".into() },
+                        hash,
+                    ];
+                    csv.push_str(&row.iter().map(|c| csv_cell(c)).collect::<Vec<_>>().join(";"));
+                    csv.push_str("\r\n");
+                }
+            }
+            if issued + received == 0 {
+                return Err(StoreError::Invalid(format!(
+                    "Nessuna fattura elettronica da mandare dal {} al {}{}",
+                    from.format("%d/%m/%Y"),
+                    to.format("%d/%m/%Y"),
+                    if left_out.is_empty() { String::new() } else { format!(" ({} emesse ancora senza esito valido)", left_out.len()) }
+                )));
+            }
+            add(&mut zip, "elenco.csv", csv.as_bytes())?;
+            if with_csv {
+                add(&mut zip, "prima_nota.csv", self.ledger_export_csv(from, to)?.as_bytes())?;
+                add(&mut zip, "registri_iva.csv", self.vat_export_csv(from, to)?.as_bytes())?;
+            }
+            let mut readme = format!(
+                "Fatture elettroniche di {} dal {} al {}\r\n\r\nemesse/: {} fatture emesse diventate valide ai fini fiscali nel periodo, con le ricevute dello SdI (comprese quelle di fine periodo precedente con l'esito arrivato in questo).\r\nricevute/: {} fatture arrivate nel periodo (anche con data precedente).\r\nelenco.csv: riepilogo di ogni file con l'impronta SHA-256.\r\n",
+                company.display_name(),
+                from.format("%d/%m/%Y"),
+                to.format("%d/%m/%Y"),
+                issued,
+                received
+            );
+            if with_csv {
+                readme.push_str("prima_nota.csv e registri_iva.csv: movimenti e registri del periodo con i codici del piano dei conti dello studio.\r\n");
+            }
+            if !left_out.is_empty() {
+                readme.push_str("\r\nFatture emesse del periodo NON incluse perché ancora senza esito valido dello SdI o con l'esito arrivato dopo la fine del periodo: entrano da sole nel pacchetto del periodo in cui arriva l'esito.\r\n");
+                for l in &left_out {
+                    readme.push_str(&format!("- {}\r\n", l));
+                }
+            }
+            add(&mut zip, "LEGGIMI.txt", readme.as_bytes())?;
+            zip.finish().map_err(|e| StoreError::Invalid(e.to_string()))?;
+        }
+        let file_name = format!("fatture_{}_{}_{}.zip", crate::archive::file_safe(&company.display_name()), from.format("%Y%m%d"), to.format("%Y%m%d"));
+        self.audit("einvoices", 0, "accountant_package", &format!("{} emesse, {} ricevute, {} - {}", issued, received, from, to))?;
+        Ok(AccountantPackage { file_name, zip: buf.into_inner(), issued, received, left_out })
+    }
+}
+
+/// Nome di file senza caratteri vietati da Windows, abbreviato.
+pub(crate) fn file_safe(s: &str) -> String {
+    let t: String = s.chars().map(|c| if c.is_alphanumeric() { c } else { '_' }).collect();
+    let t = t.split('_').filter(|p| !p.is_empty()).collect::<Vec<_>>().join("_");
+    let t: String = t.chars().take(40).collect();
+    if t.is_empty() { "azienda".into() } else { t }
 }
 
 /// Bozza del manuale della conservazione per la parte del produttore: chi fa cosa, quali

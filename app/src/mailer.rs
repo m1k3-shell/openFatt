@@ -207,6 +207,45 @@ pub fn for_communication(store: &Store, p: &Party, subject: &str, body: &str) ->
     }
 }
 
+/// Email allo studio con lo ZIP delle fatture elettroniche e dei registri del periodo.
+pub fn for_accountant(store: &Store, from: chrono::NaiveDate, to: chrono::NaiveDate, pkg: &openfatt_store::AccountantPackage) -> Compose {
+    let company = store.company().unwrap_or_default();
+    let cfg = mail_config(store);
+    let address = store.chart_of_accounts().map(|c| c.accountant_email).unwrap_or_default();
+    let period = format!("dal {} al {}", from.format("%d/%m/%Y"), to.format("%d/%m/%Y"));
+    let mut body = format!(
+        "Buongiorno,\n\nin allegato le fatture elettroniche di {} {}: {} emesse e {} ricevute, con l'elenco, la prima nota e i registri IVA del periodo.\n",
+        company.display_name(),
+        period,
+        pkg.issued,
+        pkg.received
+    );
+    if !pkg.left_out.is_empty() {
+        body.push_str(&format!("\n{} fatture emesse del periodo non hanno ancora un esito valido dello SdI nel periodo: arriveranno con il pacchetto del periodo in cui arriva l'esito (sono elencate in LEGGIMI.txt).\n", pkg.left_out.len()));
+    }
+    body.push_str(&format!("\nCordiali saluti\n{}", if cfg.signature.trim().is_empty() { company.display_name() } else { cfg.signature.clone() }));
+    let mb = pkg.zip.len() as f64 / 1_048_576.0;
+    let mut note = if address.trim().is_empty() { "Manca l'email dello studio: si indica in Prima nota > Piano dei conti.".to_string() } else { String::new() };
+    if mb > 20.0 {
+        note = format!("{} Allegato di {:.0} MB: molti server di posta rifiutano oltre 20-25 MB, meglio salvarlo e mandarlo con un servizio di condivisione.", note, mb).trim().to_string();
+    }
+    Compose {
+        kind: MailKind::Communication,
+        party_id: None,
+        party_name: "Studio".into(),
+        document_id: None,
+        level: 0,
+        due_ids: Vec::new(),
+        to: address,
+        cc: String::new(),
+        subject: format!("Fatture elettroniche {} {}", company.display_name(), period),
+        body,
+        attachments: vec![MailAttachment { name: pkg.file_name.clone(), mime: "application/zip".into(), data: pkg.zip.clone() }],
+        via_pec: false,
+        note,
+    }
+}
+
 /// Account e password necessari per un messaggio.
 pub fn account_for(store: &Store, via_pec: bool) -> Result<(SmtpAccount, Option<String>), String> {
     let mut cfg = mail_config(store);

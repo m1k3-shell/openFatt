@@ -169,7 +169,7 @@ fn professional_withholding_pa_split() {
     pa.sdi_code = "UFY9MH".into();
     doc.party = pa;
     doc.vat_liability = "S".into();
-    doc.related.push(RelatedDoc { kind: "ORDINE".into(), number: "123".into(), cig: "Z1234567890".into(), ..Default::default() });
+    doc.related.push(RelatedDoc { kind: "ORDINE".into(), number: "123".into(), cig: "Z123456789".into(), ..Default::default() });
     doc.lines.push(DocLine { description: "Progettazione".into(), qty: dec!(1), unit_price: dec!(1000), vat: v22(), withholding: true, pension_fund: true, ..Default::default() });
     doc.pension_fund = Some(PensionFund { kind: "TC04".into(), rate: dec!(4), vat: v22(), subject_to_withholding: false });
     doc.withholdings.push(Withholding::default());
@@ -456,4 +456,115 @@ fn file_ricevuti_alterati_non_bloccano_il_programma() {
     }
     // una parte delle varianti resta leggibile: la prova attraversa anche la conversione
     assert!(parsed > 50, "solo {} varianti lette", parsed);
+}
+
+#[test]
+fn fattura_accompagnatoria_con_vettore() {
+    let company = sample_company();
+    let mut doc = Document::new(DocKind::AccompanyingInvoice);
+    doc.date = NaiveDate::from_ymd_opt(2026, 11, 20).unwrap();
+    doc.party = sample_customer();
+    doc.transport = Some(Transport {
+        reason: "Vendita".into(),
+        by: "Vettore".into(),
+        carrier: "Trasporti Veloci S.r.l.".into(),
+        carrier_vat: "IT01234567890".into(),
+        carrier_tax_code: "01234567890".into(),
+        packages: Some(3),
+        gross_weight: Some(dec!(12.5)),
+        tracking: "LV123".into(),
+        ..Default::default()
+    });
+    doc.lines.push(DocLine { description: "Pannelli".into(), qty: dec!(3), unit_price: dec!(40), vat: v22(), ..Default::default() });
+    let t = finalize(&mut doc);
+    let g = generate(&company, &doc, &t, &BuildOptions { progressivo: "VET01".into(), ..Default::default() }).unwrap();
+    assert_clean("accompagnatoria_vettore", &g);
+    assert!(g.xml.contains("<DatiAnagraficiVettore>"), "{}", g.xml);
+    let tr = g.fattura.bodies[0].dati_generali.trasporto.as_ref().unwrap();
+    let v = tr.vettore.as_ref().expect("vettore");
+    assert_eq!(v.id_fiscale_iva.as_ref().unwrap().codice, "01234567890");
+    assert_eq!(v.anagrafica.denominazione.as_deref(), Some("Trasporti Veloci S.r.l."));
+    // riletto dal file
+    let back = crate::parse::parse(&g.xml).unwrap();
+    assert_eq!(back.bodies[0].dati_generali.trasporto.as_ref().unwrap().vettore.as_ref().unwrap().anagrafica.denominazione.as_deref(), Some("Trasporti Veloci S.r.l."));
+
+    // senza partita IVA del vettore il blocco non si scrive (lo schema la vuole)
+    doc.transport.as_mut().unwrap().carrier_vat.clear();
+    let g = generate(&company, &doc, &t, &BuildOptions { progressivo: "VET02".into(), ..Default::default() }).unwrap();
+    assert_clean("accompagnatoria_vettore_senza_piva", &g);
+    assert!(!g.xml.contains("DatiAnagraficiVettore"));
+}
+
+#[test]
+fn pa_forma_di_cig_e_cup() {
+    let company = sample_company();
+    let mk = |cig: &str, cup: &str| {
+        let mut doc = Document::new(DocKind::Invoice);
+        doc.date = NaiveDate::from_ymd_opt(2026, 11, 2).unwrap();
+        let mut pa = sample_customer();
+        pa.is_pa = true;
+        pa.sdi_code = "UFY9MH".into();
+        doc.party = pa;
+        doc.vat_liability = "S".into();
+        if !cig.is_empty() || !cup.is_empty() {
+            doc.related.push(RelatedDoc { kind: "CONTRATTO".into(), number: "C-9".into(), cig: cig.into(), cup: cup.into(), ..Default::default() });
+        }
+        doc.lines.push(DocLine { description: "Manutenzione".into(), qty: dec!(1), unit_price: dec!(500), vat: v22(), ..Default::default() });
+        let t = finalize(&mut doc);
+        generate(&company, &doc, &t, &BuildOptions { progressivo: "PA001".into(), ..Default::default() }).unwrap()
+    };
+    let codes = |g: &Generated| g.issues.iter().filter(|i| i.severity == Severity::Warning).map(|i| i.code.clone()).collect::<Vec<_>>();
+    // CIG e CUP nella forma giusta, anche nel contratto: nessun avviso
+    let g = mk("Z0A1B2C3D4", "J51B21000120005");
+    assert_clean("pa_cig_cup", &g);
+    assert!(!codes(&g).iter().any(|c| c.starts_with("GA-CIG") || c == "GA-CUPF"), "{:?}", codes(&g));
+    // CIG di 11 caratteri, CUP corto: avvisi, non errori (la fattura si può inviare)
+    let g = mk("Z0A1B2C3D45", "J51B2100");
+    assert!(g.is_sendable());
+    let c = codes(&g);
+    assert!(c.contains(&"GA-CIGF".to_string()) && c.contains(&"GA-CUPF".to_string()), "{:?}", c);
+    // nessun riferimento: avviso del CIG mancante
+    let g = mk("", "");
+    assert!(codes(&g).contains(&"GA-CIG".to_string()));
+}
+
+#[test]
+fn autofattura_agricoltore_esonerato() {
+    // FAQ AdE n. 62 e 85 del 19/7/2019: TD01 emessa dall'acquirente per conto dell'agricoltore
+    let company = sample_company();
+    let mut doc = Document::new(DocKind::SelfInvoice);
+    doc.fe_type = "TD01".into();
+    doc.date = NaiveDate::from_ymd_opt(2026, 10, 5).unwrap();
+    doc.causale = AGRI_SELF_INVOICE_NOTE.into();
+    doc.party = Party {
+        name: "Az. agr. Bianchi Luigi".into(),
+        vat_number: "06363391001".into(),
+        address: "Loc. Prati".into(),
+        zip: "38050".into(),
+        city: "Pergine".into(),
+        province: "TN".into(),
+        role: PartyRole::Supplier,
+        ..Default::default()
+    };
+    // percentuale di compensazione (es. 6,4%) come aliquota
+    let comp = VatRef { vat_id: Some(9), rate: dec!(6.4), natura: None, legal_ref: String::new(), split: false };
+    doc.lines.push(DocLine { description: "Mele golden".into(), qty: dec!(500), unit: "kg".into(), unit_price: dec!(0.80), vat: comp, ..Default::default() });
+    doc.stamp.mode = StampMode::No;
+    assert!(doc.is_agri_self_invoice());
+    let t = finalize(&mut doc);
+    assert_eq!(t.vat_rows[0].tax, dec!(25.60));
+    let g = generate(&company, &doc, &t, &BuildOptions { progressivo: "AGR01".into(), ..Default::default() }).unwrap();
+    assert_clean("autofattura_agricoltore", &g);
+    let h = &g.fattura.header;
+    assert_eq!(g.fattura.bodies[0].dati_generali.documento.tipo_documento, "TD01");
+    assert_eq!(h.soggetto_emittente.as_deref(), Some("CC"));
+    assert_eq!(h.cedente.id_fiscale_iva.codice, "06363391001", "cedente: l'agricoltore");
+    assert_eq!(h.cedente.regime_fiscale, "RF04");
+    assert_eq!(h.cessionario.id_fiscale_iva.as_ref().unwrap().codice, company.vat_number, "cessionario: chi emette");
+    assert_eq!(h.dati_trasmissione.codice_destinatario, "0000000");
+    assert!(g.xml.contains("<AliquotaIVA>6.40</AliquotaIVA>"), "{}", g.xml);
+    // una fattura normale resta normale
+    let mut normal = doc.clone();
+    normal.kind = DocKind::Invoice;
+    assert!(!normal.is_agri_self_invoice());
 }

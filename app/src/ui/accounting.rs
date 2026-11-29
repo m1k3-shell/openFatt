@@ -9,7 +9,7 @@ use rust_decimal::Decimal;
 
 use super::theme::{self, icon};
 use super::widgets::{self, eur, GRAY, GREEN, ORANGE, RED};
-use super::Ctx;
+use super::{Ctx, Nav};
 
 const MONTHS: [&str; 12] = ["gennaio", "febbraio", "marzo", "aprile", "maggio", "giugno", "luglio", "agosto", "settembre", "ottobre", "novembre", "dicembre"];
 
@@ -41,6 +41,12 @@ impl State {
             }
         }
         st
+    }
+
+    /// Finestra per lo studio già aperta dall'inizio dell'anno (catture dello schermo).
+    pub fn with_export() -> Self {
+        let t = chrono::Local::now().date_naive();
+        State { export: Some((NaiveDate::from_ymd_opt(t.year(), 1, 1).unwrap(), t)), ..Default::default() }
     }
 
     pub fn with_chart(store: &openfatt_store::Store) -> Self {
@@ -104,7 +110,7 @@ pub fn toolbar(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, accounts: &[Stri
     if ui.button("Piano dei conti").clicked() {
         st.chart = Some(cx.store.chart_of_accounts().unwrap_or_default());
     }
-    if ui.button(format!("{}  Per lo studio...", icon::EXPORT)).on_hover_text("Prima nota e registri IVA in CSV con i codici del commercialista").clicked() {
+    if ui.button(format!("{}  Per lo studio...", icon::EXPORT)).on_hover_text("Fatture elettroniche del periodo (ZIP), prima nota e registri IVA in CSV con i codici del commercialista").clicked() {
         let t = today();
         st.export = Some((NaiveDate::from_ymd_opt(t.year(), 1, 1).unwrap(), t));
     }
@@ -333,7 +339,7 @@ fn f24_window(ctx: &egui::Context, cx: &mut Ctx, st: &mut State, accounts: &[Str
                 reload = true;
             }
         });
-        ui.label(RichText::new("Ritenute operate sui compensi pagati nel mese (1040 lavoro autonomo, 1038 provvigioni) e IVA del periodo che si chiude: il commercialista o l'home banking compilano il modello con questi importi.").small().color(GRAY));
+        ui.label(RichText::new("Ritenute operate sui compensi pagati nel mese (1040 lavoro autonomo, 1038 provvigioni) e IVA del periodo che si chiude: il commercialista o l'home banking compilano il modello con questi importi. Nei mesi di fine trimestre anche l'imposta di bollo delle fatture elettroniche (2521-2524), con la scadenza che tiene conto della soglia di 5.000 €: confrontarla con l'importo calcolato dall'Agenzia nel portale Fatture e Corrispettivi prima di versare.").small().color(GRAY));
         let mut remove = None;
         egui::Grid::new("f24_items").striped(true).num_columns(5).spacing([10.0, 4.0]).show(ui, |ui| {
             for h in ["Codice tributo", "Descrizione", "Rif. (mese)", "Anno", "Importo"] {
@@ -453,6 +459,10 @@ fn chart_window(ctx: &egui::Context, cx: &mut Ctx, st: &mut State) {
             ui.label("pagamenti a fornitori");
             ui.add(egui::TextEdit::singleline(&mut c.suppliers_code).desired_width(90.0));
         });
+        ui.horizontal(|ui| {
+            ui.label("Email dello studio");
+            ui.add(egui::TextEdit::singleline(&mut c.accountant_email).desired_width(260.0).hint_text("per mandare fatture e registri del periodo"));
+        });
         ui.label(theme::medium("Codici IVA dello studio"));
         let vats = cx.store.vat_codes().unwrap_or_default();
         egui::Grid::new("chart_vat").num_columns(4).spacing([10.0, 4.0]).show(ui, |ui| {
@@ -523,6 +533,35 @@ fn export_window(ctx: &egui::Context, cx: &mut Ctx, st: &mut State) {
             }
             if ui.button("Chiudi").clicked() {
                 close = true;
+            }
+        });
+        ui.separator();
+        ui.label(theme::medium("Fatture elettroniche del periodo"));
+        ui.label(RichText::new("Un file ZIP con le fatture emesse (già valide per lo SdI, con le ricevute) e quelle ricevute nel periodo, così come sono arrivate (anche firmate .p7m), l'elenco in CSV, la prima nota e i registri IVA: lo studio lo importa come i file scaricati dal cassetto fiscale.").small().color(GRAY));
+        ui.horizontal(|ui| {
+            let pkg = |cx: &mut Ctx| match cx.store.accountant_package(*from, *to, true) {
+                Ok(p) => {
+                    if !p.left_out.is_empty() {
+                        cx.msgs.warn(format!("{} fatture emesse del periodo non incluse perché ancora senza esito valido: sono elencate in LEGGIMI.txt", p.left_out.len()));
+                    }
+                    Some(p)
+                }
+                Err(e) => {
+                    cx.msgs.err(e.to_string());
+                    None
+                }
+            };
+            if theme::primary(ui, icon::ARCHIVE, "Salva ZIP...").clicked() {
+                if let Some(p) = pkg(cx) {
+                    if let Some(path) = rfd::FileDialog::new().add_filter("ZIP", &["zip"]).set_file_name(&p.file_name).save_file() {
+                        cx.msgs.check(std::fs::write(&path, &p.zip), &format!("{} emesse e {} ricevute salvate in {}", p.issued, p.received, path.display()));
+                    }
+                }
+            }
+            if ui.button("Invia allo studio...").on_hover_text("Prepara l'email allo studio con lo ZIP allegato, da rivedere prima dell'invio").clicked() {
+                if let Some(p) = pkg(cx) {
+                    cx.nav.push(Nav::Mail(vec![crate::mailer::for_accountant(cx.store, *from, *to, &p)]));
+                }
             }
         });
         ui.separator();

@@ -53,7 +53,7 @@ pub use invoicing::{can_deduct_down_payments, creditable_kinds, deducted_down_pa
 pub use extras::{add_months, copy_line, intent_amount, period_text, Attachment, IntentUsage, LastPrice, ProductImport, Recurrence};
 pub use annual::{region_of, AnnualVat, Quadro, Rigo, REGIONS};
 pub use agenda::{AgendaItem, AgendaKind, Card, CardKind, CardMove, LoyaltySettings};
-pub use archive::{conservation_manual, verify_conservation_package, ConservationPackage, ConservationRecord, ConservationSettings, PackageCheck};
+pub use archive::{conservation_manual, verify_conservation_package, AccountantPackage, ConservationPackage, ConservationRecord, ConservationSettings, PackageCheck};
 pub use import_easyfatt::EasyfattImport;
 pub use openfatt_fbread::Dump as EasyfattDump;
 pub use imports::{MetelImport, ShopImport};
@@ -67,15 +67,15 @@ pub use ledger::{default_account, distribute, method_text, AccountBalance, Alloc
 pub use mail::{MailKind, MailLogEntry, MailStatus, ReminderCandidate};
 pub use inventory::{ga_core_count::CountRow, CountImport, InventoryApplied, InventoryLine, InventorySession, InventoryStatus, InventoryTotals};
 pub use parties::PartyFilter;
-pub use products::{StockInfo, StockRow, StockState};
+pub use products::{ScanHit, StockInfo, StockRow, StockState};
 pub use retail::RetailDay;
 pub use tracking::{LotRow, TraceRow, LOT_UNKNOWN};
 pub use warehouses::DEFAULT_WAREHOUSE;
-pub use vat::VatSettings;
+pub use vat::{MarginReport, MarginRow, VatSettings};
 pub use schedule::{last_closed_period, Every, ReportKind, ScheduledReport};
 pub use fresh::{FreshOptions, FreshReport};
 pub use sdi::{SdiAction, SdiTask};
-pub use accounting::{sixteenth_after, withholding_tax_code, AccountKind, CategoryTotal, ChartOfAccounts, F24Item, F24Payment, F24Proposal, LedgerAccount, ReconLine, ReconMatch, OPENING, TRANSFER};
+pub use accounting::{sixteenth_after, stamp_schedule, stamp_tax_code, withholding_tax_code, StampQuarter, STAMP_DEFERRAL_LIMIT, AccountKind, CategoryTotal, ChartOfAccounts, F24Item, F24Payment, F24Proposal, LedgerAccount, ReconLine, ReconMatch, OPENING, TRANSFER};
 pub use reorder::{reorder_qty, ReorderLine};
 pub use credit::{credit_text, CreditStatus};
 pub use fiscal::{apply_regime, flat_vat, percipient_totals, EnasarcoSettings, EnasarcoUsage, EnasarcoYear, PercipientTotal, Regime, WithholdingRow, CASH_VAT_NOTE, FLAT_NO_WITHHOLDING_NOTE};

@@ -241,6 +241,16 @@ pub fn run_scheduled(store: &Store, today: chrono::NaiveDate) -> (Vec<String>, V
                     stats_xlsx(&p, &format!("{} dal {} al {}", r.kind.label(), from.format("%d/%m/%Y"), to.format("%d/%m/%Y")), &rows)?;
                     vec![p]
                 }
+                openfatt_store::ReportKind::EInvoicesZip => match store.accountant_package(from, to, true) {
+                    Ok(p) => {
+                        let f = dir.join(&p.file_name);
+                        std::fs::write(&f, &p.zip).map_err(|e| e.to_string())?;
+                        vec![f]
+                    }
+                    // periodo senza fatture: niente file, ma il periodo è fatto
+                    Err(openfatt_store::StoreError::Invalid(m)) if m.starts_with("Nessuna fattura") => Vec::new(),
+                    Err(e) => return Err(e.to_string()),
+                },
                 openfatt_store::ReportKind::OpenDues => {
                     let p = dir.join(format!("scadenze_aperte_{}.csv", to.format("%Y%m%d")));
                     std::fs::write(&p, store.open_dues_csv().map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
