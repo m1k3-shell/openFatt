@@ -51,6 +51,21 @@ fn collaudo_completo() {
     crate::demo::populate(&s).unwrap();
     let today = chrono::Local::now().date_naive();
     r.ok("Archivio", format!("creato con i dati dimostrativi ({:.1} MB), integrità: {}", s.file_size() as f64 / 1_048_576.0, s.integrity_check().unwrap()));
+    // i codici a barre dei dati dimostrativi devono essere EAN validi: con la cifra di
+    // controllo sbagliata la lettura GS1-128 (che la verifica) non ritrova l'articolo
+    let mut eans = 0;
+    for p in s.products("", true).unwrap() {
+        for code in std::iter::once(p.barcode.as_str()).chain(p.variants.barcodes.iter().map(|b| b.barcode.as_str())) {
+            if code.len() == 13 && code.bytes().all(|b| b.is_ascii_digit()) {
+                assert!(openfatt_core::model::ean13_valid(code), "{}: codice a barre {} con la cifra di controllo sbagliata", p.code, code);
+                eans += 1;
+            }
+        }
+    }
+    assert!(eans > 0, "nei dati dimostrativi serve almeno un EAN-13");
+    let gs1 = s.find_scanned("(01)02000001000021(3922)0499").unwrap().expect("variante demo letta come GS1-128");
+    assert_eq!((gs1.variant.as_str(), gs1.label_unit_price()), ("M/Blu", Some(dec!(4.99))));
+    r.ok("Magazzino", format!("codici EAN-13 dei dati dimostrativi validi ({}); GS1-128 con prezzo in etichetta riconosciuto", eans));
     let vats = s.vat_codes().unwrap();
     let v22 = vats.iter().find(|v| v.code == "22").unwrap().clone();
     let parties = s.parties(&Default::default()).unwrap();

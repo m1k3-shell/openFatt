@@ -203,7 +203,7 @@ pub fn populate(s: &Store) -> Result<(), StoreError> {
             values1: vec!["S".into(), "M".into(), "L".into()],
             axis2: "Colore".into(),
             values2: vec!["Blu".into(), "Grigio".into()],
-            barcodes: vec![VariantBarcode { variant: "M/Blu".into(), barcode: "2000001000025".into() }],
+            barcodes: vec![VariantBarcode { variant: "M/Blu".into(), barcode: "2000001000021".into() }],
         },
         ..Default::default()
     })?;
