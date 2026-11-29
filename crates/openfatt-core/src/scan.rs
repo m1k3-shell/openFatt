@@ -207,6 +207,12 @@ fn gs1_date(s: &str) -> Option<NaiveDate> {
     NaiveDate::from_ymd_opt(year, mm, dd)
 }
 
+/// Caratteri ammessi nei dati degli identificatori GS1 (insieme 82 delle GS1 General
+/// Specifications).
+pub fn is_cset82(c: char) -> bool {
+    c.is_ascii_alphanumeric() || "!\"%&'()*+,-./:;<=>?_".contains(c)
+}
+
 /// Codici GS1 generali (GTIN-14, SSCC): cifra di controllo modulo 10.
 pub fn gs1_check_ok(digits: &str) -> bool {
     if digits.len() < 2 || !digits.bytes().all(|b| b.is_ascii_digit()) {
@@ -287,7 +293,10 @@ pub fn parse_gs1(raw: &str) -> Option<ScannedCode> {
             let end = body.find(GS).unwrap_or(body.len()).min(len);
             &body[..end]
         };
-        if data.is_empty() {
+        // solo i caratteri ammessi nei dati GS1 (insieme 82): un carattere estraneo, come il
+        // separatore sostitutivo di un lettore non ancora configurato, rende la lettura non
+        // valida invece di finire dentro il lotto e far perdere i dati che seguono
+        if data.is_empty() || !data.chars().all(is_cset82) {
             return None;
         }
         rest = &body[data.len()..];
@@ -410,6 +419,8 @@ mod tests {
         assert!(parse("]C10180123", &[]).is_none());
         // un numero qualunque non è un GS1-128
         assert!(parse("0123456789", &[]).is_none());
+        // separatore sostitutivo "|" non configurato: lettura rifiutata, non lotto "L1|3922..."
+        assert!(parse(&format!("01{}10L1|392200750", gtin14), &[]).is_none());
         assert!(parse(&gtin13, &[]).is_none());
     }
 }

@@ -198,7 +198,7 @@ impl Store {
         let mut chars = sep.chars();
         if let Some(c) = chars.next() {
             // caratteri ammessi nei dati GS1 (insieme 82): non possono fare da separatore
-            let cset82 = c.is_ascii_alphanumeric() || "!\"%&'()*+,-./:;<=>?_".contains(c);
+            let cset82 = openfatt_core::scan::is_cset82(c);
             if chars.next().is_some() || cset82 || !c.is_ascii_graphic() {
                 return Err(StoreError::Invalid(format!("'{}' non va bene come separatore GS1: un solo carattere fra | ~ # ^ [ ] {{ }}", sep)));
             }
