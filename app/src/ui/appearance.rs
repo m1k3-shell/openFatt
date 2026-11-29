@@ -16,7 +16,7 @@ const PREF: &str = "aspetto";
 
 /// Pulsanti della barra delle sezioni: (codice, nome, icona, sezione).
 pub const DOCK: [(&str, &str, &str, Section); 14] = [
-    ("start", "Start", icon::HOUSE, Section::Start),
+    ("start", "HOME", icon::HOUSE, Section::Start),
     ("banco", "Banco", icon::CASH_REGISTER, Section::Counter),
     ("clienti", "Clienti", icon::USERS, Section::Customers),
     ("fornitori", "Fornitori", icon::TRUCK, Section::Suppliers),
@@ -278,7 +278,7 @@ fn colors(ui: &mut egui::Ui, p: &mut Prefs) -> bool {
 fn dock(ui: &mut egui::Ui, p: &mut Prefs) -> bool {
     let mut changed = false;
     heading(ui, icon::SQUARES_FOUR, "Barra delle sezioni");
-    ui.label(RichText::new("Ordina i pulsanti con le frecce e togli quelli che non usi. Start e Opzioni restano sempre.").size(12.5).color(theme::MUTED));
+    ui.label(RichText::new("Ordina i pulsanti con le frecce e togli quelli che non usi. HOME e Opzioni restano sempre.").size(12.5).color(theme::MUTED));
     ui.add_space(6.0);
     let mut items = p.dock_items();
     let n = items.len();

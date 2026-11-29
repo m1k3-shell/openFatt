@@ -519,7 +519,7 @@ impl Editor {
                             if ui.button(t.label()).clicked() {
                                 ui.close_menu();
                                 if let Some(d) = cx.msgs.check(cx.store.transform(&[self.doc.id], *t), "") {
-                                    cx.msgs.ok(format!("{} creato", t.label()));
+                                    cx.msgs.ok(format!("Nuovo documento: {}", t.label()));
                                     cx.nav.push(Nav::OpenDocument(d.id));
                                 }
                             }
@@ -540,7 +540,7 @@ impl Editor {
                         };
                         if theme::ghost(ui, true, icon::ARROW_RIGHT, label).clicked() {
                             if let Some(d) = cx.msgs.check(cx.store.transform(&[self.doc.id], *t), "") {
-                                cx.msgs.ok(format!("{} creato", t.label()));
+                                cx.msgs.ok(format!("Nuovo documento: {}", t.label()));
                                 cx.nav.push(Nav::OpenDocument(d.id));
                             }
                         }

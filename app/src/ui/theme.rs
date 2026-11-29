@@ -116,7 +116,7 @@ impl Section {
 
     pub fn label(self) -> &'static str {
         match self {
-            Section::Start => "Start",
+            Section::Start => "HOME",
             Section::Customers => "Clienti",
             Section::Suppliers => "Fornitori",
             Section::Products => "Prodotti",

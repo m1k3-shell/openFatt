@@ -904,7 +904,8 @@ impl eframe::App for OpenFattApp {
         egui::TopBottomPanel::bottom("status").exact_height(30.0).frame(bar(theme::SURFACE)).show(ctx, |ui| {
             let busy = self.pec_busy.clone().or_else(|| self.composer.busy_text());
             let summary = self.store.as_ref().map(|_| self.backups.summary());
-            ui::shell::status_bar(ui, self.store.as_ref(), busy.as_deref(), pec_ok, summary, &mut self.nav);
+            let msg = self.msgs.current();
+            ui::shell::status_bar(ui, self.store.as_ref(), busy.as_deref(), pec_ok, summary, msg, &mut self.nav);
         });
 
         // segnale di presenza della postazione

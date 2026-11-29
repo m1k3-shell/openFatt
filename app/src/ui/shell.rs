@@ -292,7 +292,7 @@ pub fn tool_bar(ui: &mut Ui, store: &Store, recent: &[PathBuf], search: &mut Sea
         for code in dock {
             match *code {
                 "start" => {
-                if tool_button(ui, Section::Start, icon::HOUSE, "Start", is(Section::Start), 0, false).clicked() {
+                if tool_button(ui, Section::Start, icon::HOUSE, "HOME", is(Section::Start), 0, false).clicked() {
                     nav.push(Nav::Go(Screen::Home));
                 }
                 }
@@ -642,14 +642,21 @@ fn result_row(ui: &mut Ui, ic: &str, title: &str, desc: &str, w: f32) -> bool {
 }
 
 /// Barra di stato in fondo alla finestra.
-pub fn status_bar(ui: &mut Ui, store: Option<&Store>, pec_busy: Option<&str>, pec_ok: bool, backup: Option<(crate::backups::Health, String)>, nav: &mut Vec<Nav>) {
+pub fn status_bar(ui: &mut Ui, store: Option<&Store>, pec_busy: Option<&str>, pec_ok: bool, backup: Option<(crate::backups::Health, String)>, msg: Option<&super::Msg>, nav: &mut Vec<Nav>) {
     ui.horizontal_centered(|ui| {
         ui.spacing_mut().item_spacing.x = 18.0;
         let small = |t: &str| RichText::new(t).size(12.0).color(MUTED);
         if let Some(s) = store {
             let name = s.company().map(|c| c.display_name()).unwrap_or_default();
             ui.label(RichText::new(if name.is_empty() { "Azienda da configurare".to_string() } else { name }).size(12.0).color(INK));
-            ui.label(small(&s.path().display().to_string()));
+            let path = s.path().display().to_string();
+            let n = path.chars().count();
+            if n > 60 {
+                let tail: String = path.chars().skip(n - 57).collect();
+                ui.label(small(&format!("...{}", tail))).on_hover_text(&path);
+            } else {
+                ui.label(small(&path));
+            }
         } else {
             ui.label(small("Nessun archivio aperto"));
         }
@@ -688,6 +695,10 @@ pub fn status_bar(ui: &mut Ui, store: Option<&Store>, pec_busy: Option<&str>, pe
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.label(small(&format!("openFatt {}", env!("CARGO_PKG_VERSION"))));
+            // esito dell'ultimo comando: nella barra di stato, lontano dai pulsanti
+            if let Some(m) = msg {
+                super::Msgs::status_pill(ui, m);
+            }
         });
     });
 }

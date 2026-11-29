@@ -44,7 +44,7 @@ pub mod yearend;
 
 use std::time::Instant;
 
-use eframe::egui::{self, Color32, RichText};
+use eframe::egui::{self, Color32};
 use openfatt_core::model::{DocKind, PartyRole};
 use openfatt_store::Store;
 
@@ -101,31 +101,56 @@ impl Msgs {
         }
     }
 
-    pub fn show(&mut self, ctx: &egui::Context) {
+    fn expire(&mut self) {
         self.list.retain(|m| m.at.elapsed().as_secs() < if m.kind == MsgKind::Err { 9 } else { 5 });
+    }
+
+    /// Messaggio da mostrare nella barra di stato: l'ultimo ancora valido.
+    /// Sta nella barra in fondo alla finestra e non copre i pulsanti delle schermate.
+    pub fn current(&mut self) -> Option<&Msg> {
+        self.expire();
+        self.list.last()
+    }
+
+    /// Disegna il messaggio come etichetta colorata dentro la barra di stato.
+    pub fn status_pill(ui: &mut egui::Ui, m: &Msg) {
+        let (bg, fg) = match m.kind {
+            MsgKind::Ok => (Color32::from_rgb(0xdc, 0xfa, 0xe5), Color32::from_rgb(0x04, 0x25, 0x0e)),
+            MsgKind::Warn => (Color32::from_rgb(0xff, 0xf4, 0xd6), Color32::from_rgb(0x92, 0x40, 0x0e)),
+            MsgKind::Err => (Color32::from_rgb(0xff, 0xed, 0xea), Color32::from_rgb(0x83, 0x1c, 0x1e)),
+        };
+        let ic = match m.kind {
+            MsgKind::Ok => theme::icon::CHECK_CIRCLE,
+            MsgKind::Warn => theme::icon::WARNING,
+            MsgKind::Err => theme::icon::WARNING_CIRCLE,
+        };
+        // disegnata a mano: larga quanto il testo, accorciata con "..." se non c'è posto
+        let (pad, gap) = (10.0, 6.0);
+        let font = egui::FontId::proportional(12.5);
+        let painter = ui.painter().clone();
+        let icon = painter.layout_no_wrap(ic.to_string(), egui::FontId::proportional(14.0), fg);
+        let room = ui.available_width().min(620.0) - 2.0 * pad - gap - icon.size().x;
+        let mut text = m.text.clone();
+        let mut galley = painter.layout_no_wrap(text.clone(), font.clone(), fg);
+        let cut = galley.size().x > room;
+        while galley.size().x > room && !text.is_empty() {
+            text.pop();
+            galley = painter.layout_no_wrap(format!("{}...", text.trim_end()), font.clone(), fg);
+        }
+        let size = egui::vec2(2.0 * pad + icon.size().x + gap + galley.size().x, 22.0);
+        let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::hover());
+        painter.rect_filled(rect, 11.0, bg);
+        let x = rect.left() + pad;
+        painter.galley(egui::pos2(x, rect.center().y - icon.size().y / 2.0), icon.clone(), fg);
+        painter.galley(egui::pos2(x + icon.size().x + gap, rect.center().y - galley.size().y / 2.0), galley, fg);
+        if cut {
+            resp.on_hover_text(&m.text);
+        }
+    }
+
+    pub fn show(&mut self, ctx: &egui::Context) {
+        self.expire();
         if !self.list.is_empty() {
-            egui::Area::new(egui::Id::new("toasts")).anchor(egui::Align2::RIGHT_BOTTOM, [-16.0, -16.0]).show(ctx, |ui| {
-                for m in self.list.iter().rev().take(5) {
-                    let (bg, fg) = match m.kind {
-                        MsgKind::Ok => (Color32::from_rgb(0xdc, 0xfa, 0xe5), Color32::from_rgb(0x04, 0x25, 0x0e)),
-                        MsgKind::Warn => (Color32::from_rgb(0xff, 0xf4, 0xd6), Color32::from_rgb(0x92, 0x40, 0x0e)),
-                        MsgKind::Err => (Color32::from_rgb(0xff, 0xed, 0xea), Color32::from_rgb(0x83, 0x1c, 0x1e)),
-                    };
-                    let ic = match m.kind {
-                        MsgKind::Ok => theme::icon::CHECK_CIRCLE,
-                        MsgKind::Warn => theme::icon::WARNING,
-                        MsgKind::Err => theme::icon::WARNING_CIRCLE,
-                    };
-                    egui::Frame::new().fill(bg).corner_radius(8.0).inner_margin(egui::Margin::symmetric(14, 10)).show(ui, |ui| {
-                        ui.set_max_width(460.0);
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(ic).size(18.0).color(fg));
-                            ui.label(RichText::new(&m.text).color(fg));
-                        });
-                    });
-                    ui.add_space(6.0);
-                }
-            });
             ctx.request_repaint_after(std::time::Duration::from_millis(500));
         }
         let mut close = false;

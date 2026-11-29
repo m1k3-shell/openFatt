@@ -895,7 +895,7 @@ pub fn show(ui: &mut Ui, cx: &mut Ctx, st: &mut State) {
 
     // ---------------- barra del titolo ----------------
     let editing = st.editing;
-    theme::title_row(ui, &[], "Start", Some(theme::subline(&[("Scrivania", false)])), |ui| {
+    theme::title_row(ui, &[], "HOME", Some(theme::subline(&[("Scrivania", false)])), |ui| {
         if editing {
             if theme::primary(ui, icon::CHECK, "Fine").clicked() {
                 st.editing = false;

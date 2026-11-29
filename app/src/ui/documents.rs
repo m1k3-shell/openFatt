@@ -578,7 +578,7 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, group: DocGroup) {
                         if theme::ghost(ui, true, icon::ARROW_RIGHT, &label).clicked() {
                             let ids: Vec<i64> = selected.iter().map(|d| d.id).collect();
                             if let Some(d) = cx.msgs.check(cx.store.transform(&ids, *t), "") {
-                                cx.msgs.ok(format!("{} creato in bozza", t.label()));
+                                cx.msgs.ok(format!("Nuovo documento in bozza: {}", t.label()));
                                 cx.nav.push(Nav::OpenDocument(d.id));
                             }
                         }
