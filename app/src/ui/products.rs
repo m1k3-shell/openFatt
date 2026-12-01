@@ -40,6 +40,9 @@ pub struct State {
     panel_tab: u8,
     panel_rows: Vec<ListRow>,
     stock_info: super::quick::StockInfoCache,
+    /// Note fissate: finestra aperta e ultimo articolo di cui si è mostrato l'avviso.
+    pin_notes: Option<super::pinned::NotesDialog>,
+    pin_seen: Option<i64>,
 }
 
 /// Prezzo di un listino nella scheda dell'articolo.
@@ -52,7 +55,7 @@ struct ListRow {
 
 impl Default for State {
     fn default() -> Self {
-        State { search: String::new(), selected: None, editing: None, confirm_delete: None, show_inactive: false, bulk_pct: Decimal::ZERO, bulk_open: false, grid: Grid::new("articoli"), multi: None, comp_search: String::new(), data: Default::default(), stock_cache: Default::default(), suppliers: Default::default(), attachments: None, photo: None, list_sel: None, ivati: false, list_prices: Default::default(), price_title: (String::new(), ""), panel: None, panel_dirty: false, panel_gen: 0, panel_tab: 0, panel_rows: Vec::new(), stock_info: Default::default() }
+        State { search: String::new(), selected: None, editing: None, confirm_delete: None, show_inactive: false, bulk_pct: Decimal::ZERO, bulk_open: false, grid: Grid::new("articoli"), multi: None, comp_search: String::new(), data: Default::default(), stock_cache: Default::default(), suppliers: Default::default(), attachments: None, photo: None, list_sel: None, ivati: false, list_prices: Default::default(), price_title: (String::new(), ""), panel: None, panel_dirty: false, panel_gen: 0, panel_tab: 0, panel_rows: Vec::new(), stock_info: Default::default(), pin_notes: None, pin_seen: None }
     }
 }
 
@@ -76,6 +79,8 @@ impl State {
         self.editing = None;
         self.panel = None;
         self.panel_dirty = false;
+        // aperto dalla ricerca: le note fissate si mostrano di nuovo
+        self.pin_seen = None;
     }
 }
 
@@ -159,6 +164,13 @@ fn side_panel(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, vats: &[openfatt_
         }
     }
     st.panel_gen = cx.store.generation();
+    // note fissate: si mostrano quando si sceglie un articolo, non a ogni ricaricamento
+    if !new_unsaved && wanted != st.pin_seen {
+        st.pin_seen = wanted;
+        if let Some(p) = &st.panel {
+            cx.msgs.pin("product", p.id, format!("{} {}", p.code, p.description).trim().to_string());
+        }
+    }
     let Some(mut p) = st.panel.take() else {
         ui.centered_and_justified(|ui| {
             ui.label(theme::muted("Seleziona un prodotto dall'elenco"));
@@ -171,6 +183,8 @@ fn side_panel(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, vats: &[openfatt_
     egui::TopBottomPanel::bottom("product_actions").frame(egui::Frame::new().inner_margin(egui::Margin { left: 0, right: 0, top: 6, bottom: 0 })).show_inside(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
+            // un pulsante che non ci sta va a capo intero, senza spezzare la scritta
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
             if st.panel_dirty && theme::primary(ui, icon::FLOPPY_DISK, "Salva").clicked() {
                 save = true;
             }
@@ -179,6 +193,10 @@ fn side_panel(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, vats: &[openfatt_
                 if theme::button(ui, icon::PAPERCLIP, &if n > 0 { format!("Allegati ({})", n) } else { "Allegati...".to_string() }).clicked() {
                     st.attachments = Some(super::linetools::Attachments::new("product", p.id, p.description.clone()));
                 }
+                if super::pinned::button(ui, cx.store, "product", p.id) {
+                    st.pin_notes = Some(super::pinned::NotesDialog::new("product", p.id, p.description.clone()));
+                }
+                ui.end_row();
                 if theme::button(ui, icon::IMAGE, "Scheda...").on_hover_text("Foto, varianti, lotti, distinta base").clicked() {
                     st.editing = Some(p.clone());
                 }
@@ -840,6 +858,11 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
     if let Some(a) = &mut st.attachments {
         if !a.show(ui.ctx(), cx.store, cx.msgs) {
             st.attachments = None;
+        }
+    }
+    if let Some(n) = &mut st.pin_notes {
+        if !n.show(ui.ctx(), cx.store, cx.msgs) {
+            st.pin_notes = None;
         }
     }
     if let Some(id) = st.confirm_delete {

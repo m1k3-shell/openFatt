@@ -34,6 +34,7 @@ mod ledger;
 mod mail;
 mod migrations;
 mod parties;
+mod pinned;
 mod pricing;
 mod products;
 mod retail;
@@ -68,6 +69,7 @@ pub use ledger::{default_account, distribute, method_text, AccountBalance, Alloc
 pub use mail::{MailKind, MailLogEntry, MailStatus, ReminderCandidate};
 pub use inventory::{ga_core_count::CountRow, CountImport, InventoryApplied, InventoryLine, InventorySession, InventoryStatus, InventoryTotals};
 pub use parties::PartyFilter;
+pub use pinned::{PinnedNote, PIN_ENTITIES};
 pub use products::{ScanHit, StockInfo, StockRow, StockState};
 pub use retail::RetailDay;
 pub use tracking::{LotRow, TraceRow, LOT_UNKNOWN};

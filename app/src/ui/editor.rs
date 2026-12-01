@@ -19,6 +19,8 @@ pub struct Editor {
     vats: Vec<VatCode>,
     payments: Vec<PaymentMethod>,
     quick_code: String,
+    /// Articoli di cui si sono già mostrate le note fissate in questo documento.
+    pins_shown: std::collections::HashSet<i64>,
     manual_number: String,
     confirm_close: bool,
     fe_status: Option<String>,
@@ -102,6 +104,7 @@ impl Editor {
             vats,
             payments: store.payment_methods().unwrap_or_default(),
             quick_code: String::new(),
+            pins_shown: Default::default(),
             confirm_close: false,
             fe_status,
             fulfillment,
@@ -251,6 +254,13 @@ impl Editor {
         String::new()
     }
 
+    /// Note fissate dell'articolo, la prima volta che entra nel documento.
+    fn pin_product(&mut self, msgs: &mut super::Msgs, p: &Product) {
+        if self.pins_shown.insert(p.id) {
+            msgs.pin("product", p.id, format!("{} {}", p.code, p.description).trim().to_string());
+        }
+    }
+
     fn line_from_product(&self, store: &openfatt_store::Store, p: &Product) -> DocLine {
         let vat = if self.doc.party.default_vat_id.is_some() {
             self.default_vat()
@@ -318,6 +328,9 @@ impl Editor {
 
     fn set_party(&mut self, store: &openfatt_store::Store, msgs: &mut super::Msgs, p: Party) {
         let changed_party = self.doc.party_id != Some(p.id);
+        if changed_party {
+            msgs.pin("party", p.id, p.display_name());
+        }
         self.doc.party_id = Some(p.id);
         if self.doc.payment_id.is_none() {
             self.doc.payment_id = p.default_payment_id;
@@ -494,6 +507,9 @@ impl Editor {
                 let n = cx.store.attachments("document", self.doc.id).map(|a| a.len()).unwrap_or(0);
                 if theme::ghost(ui, true, icon::PAPERCLIP, &if n > 0 { format!("Allegati ({})", n) } else { "Allegati...".to_string() }).clicked() {
                     self.tools.attachments = Some(super::linetools::Attachments::new("document", self.doc.id, self.doc.title()));
+                }
+                if super::pinned::button(ui, cx.store, "document", self.doc.id) {
+                    self.tools.pin_notes = Some(super::pinned::NotesDialog::new("document", self.doc.id, self.doc.title()));
                 }
             }
             if self.payable() && self.doc.due_dates.iter().any(|d| !d.is_paid()) && theme::ghost(ui, true, if self.doc.kind.is_credit() { icon::ARROWS_LEFT_RIGHT } else { icon::HAND_COINS }, if self.doc.kind.is_credit() { "Compensa" } else if self.receivable() { "Incasso" } else { "Pagamento" }).on_hover_text("Stato del pagamento: saldo, acconto o compensazione").clicked() {
@@ -1500,6 +1516,7 @@ impl Editor {
             });
             ui.data_mut(|d| d.insert_temp(search_id, search));
             if let Some(p) = picked {
+                self.pin_product(cx.msgs, &p);
                 let lines = self.lines_for_product(cx.store, &p);
                 self.doc.lines.extend(lines);
                 changed = true;
@@ -1515,6 +1532,7 @@ impl Editor {
                         if let Some(last) = self.doc.lines.last_mut().filter(|l| !hit.distinct_line() && l.product_id == Some(p.id) && l.variant == variant && p.tracking != Tracking::Serial) {
                             last.qty += hit.qty(Decimal::ONE);
                         } else {
+                            self.pin_product(cx.msgs, &p);
                             let mut lines = self.lines_for_product(cx.store, &p);
                             let incl = self.doc.prices_include_vat;
                             if let Some(l) = lines.first_mut() {
