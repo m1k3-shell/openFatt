@@ -32,7 +32,7 @@ Scritto in Rust, applicazione desktop nativa per Windows. Licenza **AGPL-3.0-or-
 - **Note ad uso interno dall'elenco**: nella colonna *Note interne* di DDT, preventivi, ordini e fatture si scrive con un clic sulla cella, anche a documento emesso (non vanno in stampa né nella fattura elettronica).
 - **Nota di credito sulla fattura da stornare**: *Storna fattura...* elenca le fatture emesse del cliente; si storna tutta la fattura, solo alcune righe o si cita soltanto (rettifica di prezzo o sconto). La fattura va nei riferimenti (DatiFattureCollegate, anche se nasce da DDT), in testa alle righe ("Storno fattura n. ... del ...") e nella causale. Lo stesso dalla trasformazione fattura → nota di credito. Emettendo una nota senza fattura collegata il programma avvisa.
 - **Acconto su preventivo o ordine**: dal preventivo (o dall'ordine) *Fattura d'acconto...* crea la fattura d'acconto in percentuale o per importo, con la riga "Acconto su preventivo n. 84 del 15/11/2026" divisa per aliquota. La fattura di saldo si fa in due modi:
-  - dal preventivo: l'acconto si detrae da solo;
+  - dal preventivo, o dall'ordine o dal DDT che ne derivano: l'acconto si detrae da solo;
   - dall'acconto (*Fattura di saldo*): si riprende anche il lavoro del preventivo ancora da fatturare.
 
   *Includi documenti* sul preventivo fa lo stesso in una fattura già aperta.
@@ -213,7 +213,7 @@ Al primo avvio si crea un archivio vuoto oppure un **archivio dimostrativo** con
 
 ## Verifiche
 
-- **282 test automatici** (`cargo test --workspace`), tra cui gli esempi numerici dell'Elenco controlli SdI, la rilettura degli esempi ufficiali FatturaPA e delle notifiche SdI, il percorso completo sull'archivio dimostrativo, il ciclo SdI simulato con le notifiche ufficiali di esempio (scarto, mancata consegna, rifiuto della PA), la riconciliazione da estratti conto camt.053 sintetici.
+- **283 test automatici** (`cargo test --workspace`), tra cui gli esempi numerici dell'Elenco controlli SdI, la rilettura degli esempi ufficiali FatturaPA e delle notifiche SdI, il percorso completo sull'archivio dimostrativo, il ciclo SdI simulato con le notifiche ufficiali di esempio (scarto, mancata consegna, rifiuto della PA), la riconciliazione da estratti conto camt.053 sintetici.
 - **Collaudo completo** (`cargo test -p openfatt collaudo -- --nocapture`): percorre tutte le funzioni (righe speciali, valuta, dichiarazione d'intento, NSO, produzione, distinte bancarie, LIPE, agenti, statistiche, ricorrenti, carte, negozio online, utenti e blocchi, fine anno, conservazione, interscambio, copie di sicurezza) e salva i file prodotti in `target/collaudo` con un rapporto.
 - I file prodotti sono **validi contro gli schemi ufficiali**: fatture elettroniche (`tools/valida-xsd.ps1`, schema VFPR12 1.2.3), bonifici e SDD CBI (`tools/valida-cbi.ps1`), Comunicazione LIPE (`tools/valida-lipe.ps1`).
 - Codici a barre riletti con un decodificatore indipendente (ZXing); firme verificate con il validatore di .NET.

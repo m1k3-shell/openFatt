@@ -1356,3 +1356,25 @@ fn carico_includi_documenti() {
     println!("documenti in sospeso: {} in {:?}", n, t.elapsed());
     assert_eq!(n, 0);
 }
+
+#[test]
+fn acconto_sul_preventivo_detratto_fatturando_il_ddt() {
+    let (s, c, p, v) = setup();
+    s.add_manual_stock_move(&StockMove { product_id: p.id, qty: dec!(50), reason: "Carico iniziale".into(), date: d(2026, 1, 1), ..Default::default() }).unwrap();
+    // preventivo da 1.000 (100 x 10), acconto del 20%, poi ordine e DDT
+    let q = s.issue_document(new_doc(&s, DocKind::Quote, &c, d(2026, 10, 1), vec![line(&p, dec!(100), &v)]).id).unwrap();
+    let dp = s.issue_document(s.down_payment_from(q.id, dec!(20), true).unwrap().id).unwrap();
+    let ord = s.issue_document(s.transform(&[q.id], DocKind::CustomerOrder).unwrap().id).unwrap();
+    let ddt = s.issue_document(s.transform(&[ord.id], DocKind::DeliveryNote).unwrap().id).unwrap();
+    // fattura dal DDT: l'acconto del preventivo si detrae da solo
+    let inv = s.transform(&[ddt.id], DocKind::Invoice).unwrap();
+    assert_eq!(openfatt_core::calc::compute(&inv).unwrap().taxable, dec!(800), "1.000 di merce meno 200 di acconto");
+    assert!(inv.related.iter().any(|r| r.kind == "FATTURA" && r.number == dp.number_label()));
+    s.delete_document(inv.id).unwrap();
+    // lo stesso includendo il DDT in una fattura nuova
+    let mut inv = Document::new(DocKind::Invoice);
+    inv.party_id = Some(c.id);
+    let rep = s.include_documents(&mut inv, &[ddt.id]).unwrap();
+    assert_eq!(rep.deducted, vec![dp.number_label()]);
+    assert_eq!(openfatt_core::calc::compute(&inv).unwrap().taxable, dec!(800));
+}

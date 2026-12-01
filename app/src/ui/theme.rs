@@ -525,14 +525,15 @@ pub fn button_enabled(ui: &mut Ui, enabled: bool, icon: &str, text: &str) -> Res
     ui.add_enabled(enabled, button_widget(icon, text))
 }
 
-/// Colori dei pulsanti d'azione secondari: fondo chiaro nel colore della sezione e bordo
-/// sottile, così si riconoscono come pulsanti anche senza passarci sopra con il mouse.
+/// Colori dei pulsanti d'azione secondari: fondo bianco e bordo nel colore della sezione,
+/// così si riconoscono come pulsanti su qualunque sfondo (anche le barre colorate chiare,
+/// come quella della selezione negli elenchi) senza passarci sopra con il mouse.
 pub fn tool_visuals(ui: &mut Ui) {
     let tn = tint();
-    let border = Stroke::new(1.0_f32, mix(tn.tint, tn.main, 0.35));
+    let border = Stroke::new(1.0_f32, mix(tn.tint, tn.main, 0.55));
     let w = &mut ui.visuals_mut().widgets;
     for (st, fill, stroke) in [
-        (&mut w.inactive, mix(tn.tint, Color32::WHITE, 0.35), border),
+        (&mut w.inactive, Color32::WHITE, border),
         (&mut w.hovered, tn.soft, Stroke::new(1.0_f32, mix(tn.soft, tn.main, 0.55))),
         (&mut w.active, mix(tn.soft, tn.main, 0.15), Stroke::new(1.0_f32, tn.main)),
         (&mut w.open, mix(tn.soft, tn.main, 0.15), Stroke::new(1.0_f32, tn.main)),
