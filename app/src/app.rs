@@ -279,6 +279,12 @@ impl OpenFattApp {
                         None
                     }
                     "banco" => Some(Screen::Counter),
+                    "banco-demo" => {
+                        if let Some(st) = app.store.as_ref() {
+                            app.counter = ui::counter::State::demo(st);
+                        }
+                        Some(Screen::Counter)
+                    }
                     "editor-stampe" => {
                         app.settings = ui::settings::State::on_print_tab();
                         app.settings.print_state().layouts.start_new(false);

@@ -68,7 +68,7 @@ openFatt è gratuito e open source. Se ti è utile, puoi sostenerne lo sviluppo 
 
 **Banco**
 - **Codici a barre con dati variabili**: etichette delle bilance (EAN-13 20-29 con peso, prezzo o pezzi, disposizione delle cifre configurabile per prefisso in *Impostazioni > Registratore di cassa*) e **GS1-128** (GTIN con lotto, scadenza, seriale, quantità, peso, importo; con FNC1, `]C1` o in forma leggibile con le parentesi), al banco, nei documenti e nell'inventario. I lettori a tastiera non possono mandare il separatore GS: si impostano per mandare un carattere come `|`, `~` o `#` e lo si indica in *Impostazioni > Registratore di cassa*. Con peso e importo sulla stessa etichetta il prezzo unitario è importo ÷ peso, così la riga torna all'importo stampato.
-- Cassa con lettore di codici a barre, **tasti touch** per categoria, pagamenti misti, resi; documento commerciale emesso dal **registratore telematico** (adattatore nel formato INI pubblico, Epson XML in rete, comandi a modelli via file o HTTP, simulatore); corrispettivi giornalieri.
+- Cassa a tasselli: **catalogo con le categorie** a sinistra (un tassello per articolo con prezzo IVA compresa, colore della categoria), campo unico per leggere il codice a barre o cercare, **display del totale** e **scontrino** a destra (si tocca una riga per cambiarne quantità, prezzo, sconto, IVA e variante), **tastierino a video** per schermi touch, pagamento con *Contanti esatti*, *Carta / bancomat* e banconote da sommare, resto in evidenza; pagamenti misti, resi; documento commerciale emesso dal **registratore telematico** (adattatore nel formato INI pubblico, Epson XML in rete, comandi a modelli via file o HTTP, simulatore); corrispettivi giornalieri.
 - **Carte fedeltà** a punti e **buoni regalo** (buoni multiuso).
 
 **Magazzino**
@@ -222,7 +222,7 @@ Al primo avvio si crea un archivio vuoto oppure un **archivio dimostrativo** con
 
 ## Verifiche
 
-- **287 test automatici** (`cargo test --workspace`), tra cui gli esempi numerici dell'Elenco controlli SdI, la rilettura degli esempi ufficiali FatturaPA e delle notifiche SdI, il percorso completo sull'archivio dimostrativo, il ciclo SdI simulato con le notifiche ufficiali di esempio (scarto, mancata consegna, rifiuto della PA), la riconciliazione da estratti conto camt.053 sintetici.
+- **288 test automatici** (`cargo test --workspace`), tra cui gli esempi numerici dell'Elenco controlli SdI, la rilettura degli esempi ufficiali FatturaPA e delle notifiche SdI, il percorso completo sull'archivio dimostrativo, il ciclo SdI simulato con le notifiche ufficiali di esempio (scarto, mancata consegna, rifiuto della PA), la riconciliazione da estratti conto camt.053 sintetici.
 - **Collaudo completo** (`cargo test -p openfatt collaudo -- --nocapture`): percorre tutte le funzioni (righe speciali, valuta, dichiarazione d'intento, NSO, produzione, distinte bancarie, LIPE, agenti, statistiche, ricorrenti, carte, negozio online, utenti e blocchi, fine anno, conservazione, interscambio, copie di sicurezza) e salva i file prodotti in `target/collaudo` con un rapporto.
 - I file prodotti sono **validi contro gli schemi ufficiali**: fatture elettroniche (`tools/valida-xsd.ps1`, schema VFPR12 1.2.3), bonifici e SDD CBI (`tools/valida-cbi.ps1`), Comunicazione LIPE (`tools/valida-lipe.ps1`).
 - Codici a barre riletti con un decodificatore indipendente (ZXing); firme verificate con il validatore di .NET.

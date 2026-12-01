@@ -96,3 +96,22 @@ Richiesta: fissare una nota a un fornitore, cliente, articolo o documento. La no
 - Il test sull'interfaccia ha trovato un difetto, ora corretto: il suggerimento che compariva passando sopra i pulsanti dell'avviso prendeva il clic.
 - Collaudo completo superato.
 - Catture controllate a vista: avviso con due note sul cliente, avviso sull'articolo e sul documento, finestra delle note con una nota attiva e una visionata, pulsanti nelle barre.
+
+## Grafica della vendita al banco
+
+Richiesta: migliorare l'aspetto della vendita al banco, prendendo spunto (senza copiarla) dalla schermata di un altro programma con categorie, tasselli degli articoli, visore e tastierino.
+
+| Voce | Stato | Cosa c'è |
+|---|---|---|
+| Catalogo a tasselli | completato | A sinistra l'elenco delle categorie («Tutti» e una per categoria, con un filo colorato e il numero di articoli). Al centro un tassello per articolo con codice, prezzo IVA compresa ben in vista, descrizione su tre righe e una banda del colore della categoria. Un tocco aggiunge l'articolo, un altro tocco aggiunge un pezzo. |
+| Codice e ricerca nello stesso campo | completato | Il campo in alto legge il codice a barre (anche «3*codice» e le etichette delle bilance) e, mentre si scrive, filtra i tasselli. Con Invio si aggiunge il codice letto oppure l'unico articolo trovato. |
+| Display e scontrino | completato | A destra un visore scuro con il totale grande, righe e pezzi, imponibile e IVA per aliquota. Sotto c'è lo scontrino: una riga per articolo con importo, quantità × prezzo, sconto e variante o lotto. Toccando una riga si apre il riquadro per cambiarne descrizione, quantità (− / +), prezzo, sconto, IVA e variante, o per toglierla. |
+| Pagamento | completato | Due pulsanti grandi, *Contanti esatti* e *Carta / bancomat*; le banconote da 5 a 100 € si sommano ai contanti ricevuti. Resto o importo mancante sono scritti in grande. Cliente sempre a vista; carta o buono, lotteria, codice fiscale e reso stanno in una sezione che si apre. *Chiudi vendita* (F12) è largo quanto il conto e mostra l'importo. |
+| Tastierino a video | completato | Pulsante *Tastierino* per gli schermi touch: si battono le cifre e poi si sceglie dove vanno (quantità, prezzo o sconto della riga scelta, oppure contanti ricevuti), con *Cancella* e *Togli riga*. |
+| Schede del banco | corretto | Le schede *Cassa*, *Vendite* e *Corrispettivi* e il nome del registratore finivano fuori dalla finestra, a destra della barra del titolo. Ora stanno dentro la barra. |
+
+**Verifiche**:
+- 288 test automatici, tutti superati. Il nuovo test disegna la cassa senza finestra e controlla che nulla esca dallo schermo. Poi preme davvero: un tassello due volte (2 pezzi), 3 e *Quantità* sul tastierino, la banconota da 50 € (resto 26,21) e *Chiudi vendita*, e verifica che la vendita sia registrata e lo scontrino torni vuoto. Controlla anche che la banconota non azzeri l'importo elettronico già scritto (pagamenti misti) e che una maglia con varianti, toccata nel catalogo, si possa chiudere solo dopo aver scelto la variante.
+- Un codice di sole cifre che non corrisponde a nessun articolo (lettura del lettore) dà «non trovato», come prima: la ricerca per somiglianza vale solo per il testo scritto a mano. *Svuota* non interrompe più l'invio al registratore della vendita appena chiusa.
+- Il test ha trovato un difetto, ora corretto: la riga della descrizione nel riquadro della riga era più larga dello spazio disponibile e tagliava il bordo destro del conto.
+- Catture controllate a vista: cassa con tre righe, riga scelta e tastierino; schede *Vendite* e *Corrispettivi*.
