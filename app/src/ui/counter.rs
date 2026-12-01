@@ -3,7 +3,7 @@
 use std::sync::mpsc::{channel, Receiver};
 
 use chrono::NaiveDate;
-use eframe::egui::{self, RichText};
+use eframe::egui::{self, Color32, RichText, Stroke};
 use openfatt_core::calc;
 use openfatt_core::model::*;
 use openfatt_core::money::{fmt_it_trim, round2};
@@ -11,6 +11,7 @@ use openfatt_pos::{Driver, PayKind, Receipt, ReceiptLine, ReceiptPayment, RtConf
 use rust_decimal::Decimal;
 
 use super::grid::{Col, Grid, Val};
+use super::theme::{self, icon};
 use super::widgets::{self, eur, GRAY, GREEN, ORANGE, RED};
 use super::{Ctx, Nav};
 
@@ -46,7 +47,14 @@ pub struct State {
     /// Carta fedeltà o buono regalo letto al banco
     card_code: String,
     gift_use: Decimal,
+    /// Tastierino numerico a video (schermi touch)
     touch: bool,
+    /// Riga dello scontrino scelta (si modifica sotto l'elenco)
+    sel: Option<usize>,
+    /// Cifre battute sul tastierino, in attesa di un tasto d'azione
+    pad: String,
+    /// Categoria del catalogo a tasselli ("" = tutte)
+    cat: String,
     /// Articoli di cui si sono già mostrate le note fissate in questa vendita.
     pins_shown: std::collections::HashSet<i64>,
 }
@@ -78,6 +86,9 @@ impl Default for State {
             card_code: String::new(),
             gift_use: Decimal::ZERO,
             touch: false,
+            sel: None,
+            pad: String::new(),
+            cat: String::new(),
         }
     }
 }
@@ -91,6 +102,23 @@ impl State {
             _ => Tab::Till,
         };
         State { tab, ..Default::default() }
+    }
+}
+
+impl State {
+    /// Cassa già avviata con qualche articolo e il tastierino (collaudi e immagini).
+    pub fn demo(store: &openfatt_store::Store) -> Self {
+        let vats = store.vat_codes().unwrap_or_default();
+        let mut st = State { touch: true, ..Default::default() };
+        for (code, qty) in [("SED01", 1), ("LED10", 4), ("COL01", 2)] {
+            if let Some(p) = store.product_by_code(code).ok().flatten() {
+                let i = add_product(&mut st, &p, &vats);
+                st.cart[i].qty = Decimal::from(qty);
+                st.sel = Some(i);
+            }
+        }
+        st.cash_given = Decimal::from(250);
+        st
     }
 }
 
@@ -113,7 +141,7 @@ fn pin_product(st: &mut State, msgs: &mut super::Msgs, p: &Product) {
     }
 }
 
-fn add_product(st: &mut State, p: &Product, vats: &[VatCode]) {
+fn add_product(st: &mut State, p: &Product, vats: &[VatCode]) -> usize {
     add_product_variant(st, p, "", vats)
 }
 
@@ -147,11 +175,12 @@ fn reprice_cart(store: &openfatt_store::Store, st: &mut State) {
     }
 }
 
-fn add_product_variant(st: &mut State, p: &Product, variant: &str, vats: &[VatCode]) {
+/// Aggiunge l'articolo (o un pezzo alla riga uguale già presente); restituisce la riga.
+fn add_product_variant(st: &mut State, p: &Product, variant: &str, vats: &[VatCode]) -> usize {
     if p.tracking != Tracking::Serial {
-        if let Some(l) = st.cart.iter_mut().rev().find(|l| l.product_id == Some(p.id) && l.discounts.is_empty() && l.variant == variant) {
-            l.qty += Decimal::ONE;
-            return;
+        if let Some(i) = st.cart.iter().rposition(|l| l.product_id == Some(p.id) && l.discounts.is_empty() && l.variant == variant) {
+            st.cart[i].qty += Decimal::ONE;
+            return i;
         }
     }
     let (gross, vat) = gross_price(p, vats);
@@ -167,11 +196,12 @@ fn add_product_variant(st: &mut State, p: &Product, variant: &str, vats: &[VatCo
         variant: variant.to_string(),
         ..Default::default()
     });
+    st.cart.len() - 1
 }
 
 /// Riga da un codice con dati variabili: peso o pezzi come quantità, prezzo dell'etichetta
 /// (IVA compresa) come prezzo, lotto e seriale.
-fn add_scanned(st: &mut State, hit: &openfatt_store::ScanHit, typed: Decimal, vats: &[VatCode]) {
+fn add_scanned(st: &mut State, hit: &openfatt_store::ScanHit, typed: Decimal, vats: &[VatCode]) -> usize {
     let p = &hit.product;
     let (gross, vat) = gross_price(p, vats);
     let mut l = DocLine {
@@ -192,6 +222,7 @@ fn add_scanned(st: &mut State, hit: &openfatt_store::ScanHit, typed: Decimal, va
     }
     hit.apply_tracking(&mut l);
     st.cart.push(l);
+    st.cart.len() - 1
 }
 
 /// Costruisce il documento della vendita dal carrello.
@@ -383,243 +414,570 @@ fn windows(ui: &egui::Ui, cx: &mut Ctx, st: &mut State) {
     }
 }
 
+/// Display del totale: fondo scuro come il visore di una cassa.
+const DISPLAY_BG: Color32 = Color32::from_rgb(0x17, 0x1b, 0x22);
+const DISPLAY_LABEL: Color32 = Color32::from_rgb(0x9a, 0xa3, 0xaf);
+const DISPLAY_AMOUNT: Color32 = Color32::from_rgb(0x6e, 0xe7, 0xa0);
+const DISPLAY_REFUND: Color32 = Color32::from_rgb(0xfb, 0xbf, 0x72);
+
+/// Colori per riconoscere a colpo d'occhio le categorie del catalogo.
+const CAT_COLORS: [Color32; 8] = [
+    Color32::from_rgb(0x3b, 0x82, 0xf6),
+    Color32::from_rgb(0x10, 0xb9, 0x81),
+    Color32::from_rgb(0xf5, 0x9e, 0x0b),
+    Color32::from_rgb(0x8b, 0x5c, 0xf6),
+    Color32::from_rgb(0xef, 0x44, 0x44),
+    Color32::from_rgb(0x06, 0xb6, 0xd4),
+    Color32::from_rgb(0xec, 0x48, 0x99),
+    Color32::from_rgb(0x84, 0xcc, 0x16),
+];
+
+/// Categoria "tutti gli articoli" del catalogo.
+const ALL: &str = "*";
+
+fn top_category(p: &Product) -> String {
+    p.category.split('>').next().unwrap_or("").trim().to_string()
+}
+
+fn cat_color(cats: &[String], cat: &str) -> Color32 {
+    match cats.iter().position(|c| c == cat) {
+        Some(i) => CAT_COLORS[i % CAT_COLORS.len()],
+        None => theme::CONTROL,
+    }
+}
+
+/// Codice letto o battuto nel campo in alto (Invio): codice a barre, codice articolo o,
+/// se la ricerca trova un solo articolo, quello. "3*codice" = quantità 3.
+fn enter_code(cx: &mut Ctx, st: &mut State, vats: &[VatCode]) {
+    let (qty, code) = match st.code.split_once('*') {
+        Some((q, c)) => (openfatt_core::money::parse_dec(q).unwrap_or(Decimal::ONE), c.trim().to_string()),
+        None => (Decimal::ONE, st.code.trim().to_string()),
+    };
+    let idx = match cx.store.find_scanned(&code) {
+        Ok(Some(hit)) if hit.distinct_line() => {
+            // etichetta della bilancia o GS1-128: una riga per lettura
+            pin_product(st, cx.msgs, &hit.product);
+            Some(add_scanned(st, &hit, qty, vats))
+        }
+        Ok(Some(hit)) => {
+            pin_product(st, cx.msgs, &hit.product);
+            let i = add_product_variant(st, &hit.product, &hit.variant, vats);
+            let q = hit.qty(qty);
+            if q != Decimal::ONE {
+                st.cart[i].qty = st.cart[i].qty - Decimal::ONE + q;
+            }
+            Some(i)
+        }
+        // un codice di sole cifre viene dal lettore: se non c'è, non si cerca per somiglianza
+        _ if code.chars().all(|c| c.is_ascii_digit()) => {
+            cx.msgs.warn(format!("Articolo '{}' non trovato", code));
+            None
+        }
+        _ => match cx.store.products_page(&code, false, 2).unwrap_or_default().as_slice() {
+            [p] => {
+                pin_product(st, cx.msgs, p);
+                let i = add_product(st, p, vats);
+                if qty != Decimal::ONE {
+                    st.cart[i].qty = st.cart[i].qty - Decimal::ONE + qty;
+                }
+                Some(i)
+            }
+            [] => {
+                cx.msgs.warn(format!("Articolo '{}' non trovato", code));
+                None
+            }
+            _ => {
+                // più articoli: la ricerca resta e si tocca quello giusto fra i tasselli
+                cx.msgs.warn("Più articoli corrispondono: toccare quello giusto");
+                st.focus_code = true;
+                return;
+            }
+        },
+    };
+    if let Some(i) = idx {
+        if st.party.is_some() {
+            reprice_cart(cx.store, st);
+        }
+        st.sel = Some(i);
+    }
+    st.code.clear();
+    st.focus_code = true;
+}
+
+/// Articolo toccato nel catalogo.
+fn pick(cx: &mut Ctx, st: &mut State, p: &Product, vats: &[VatCode]) {
+    pin_product(st, cx.msgs, p);
+    let i = add_product(st, p, vats);
+    if st.party.is_some() {
+        reprice_cart(cx.store, st);
+    }
+    st.sel = Some(i);
+    st.focus_code = true;
+    if !p.variants.is_empty() {
+        cx.msgs.warn("Articolo con varianti: scegliere la variante nella riga dello scontrino");
+    }
+}
+
 fn till(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
     let vats = cx.store.vat_codes().unwrap_or_default();
+    if st.sel.is_some_and(|i| i >= st.cart.len()) {
+        st.sel = None;
+    }
+    let right = (ui.available_width() * 0.36).clamp(380.0, 520.0);
+    egui::SidePanel::right("banco_conto")
+        .resizable(false)
+        .exact_width(right)
+        .show_separator_line(false)
+        .frame(egui::Frame::new().inner_margin(egui::Margin { left: 14, ..Default::default() }))
+        .show_inside(ui, |ui| bill(ui, cx, st, &vats));
+    egui::CentralPanel::default().frame(egui::Frame::new()).show_inside(ui, |ui| catalog(ui, cx, st, &vats));
+}
+
+/// Parte sinistra: campo del codice, categorie e tasselli degli articoli, tastierino.
+fn catalog(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, vats: &[VatCode]) {
+    let t = theme::tint();
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(icon::BARCODE).size(26.0).color(t.main));
+        let w = (ui.available_width() - 360.0).max(200.0);
+        let r = ui.add(egui::TextEdit::singleline(&mut st.code).desired_width(w).hint_text("Leggi il codice a barre o scrivi per cercare").font(egui::TextStyle::Heading).margin(egui::vec2(10.0, 7.0)));
+        if st.focus_code {
+            r.request_focus();
+            st.focus_code = false;
+        }
+        if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !st.code.trim().is_empty() {
+            enter_code(cx, st, vats);
+        }
+        if !st.code.is_empty() && theme::icon_button(ui, icon::X, "Cancella la ricerca").clicked() {
+            st.code.clear();
+            st.focus_code = true;
+        }
+        if theme::ghost(ui, true, icon::PLUS, "Voce libera").on_hover_text("Riga senza articolo: descrizione e prezzo a mano").clicked() {
+            let v = vats.iter().find(|v| v.code == "22").map(VatRef::from_code).unwrap_or_default();
+            st.cart.push(DocLine { description: "Vendita".into(), qty: Decimal::ONE, vat: v, ..Default::default() });
+            st.sel = Some(st.cart.len() - 1);
+        }
+        if theme::ghost(ui, !st.cart.is_empty(), icon::TRASH, "Svuota").on_hover_text("Toglie tutte le righe e ricomincia la vendita").clicked() {
+            // l'invio in corso al registratore della vendita precedente non va perso
+            *st = State { tab: st.tab, touch: st.touch, cat: std::mem::take(&mut st.cat), last: st.last.take(), pending: st.pending.take(), manual: st.manual.take(), ..Default::default() };
+        }
+        ui.scope(|ui| {
+            theme::tool_visuals(ui);
+            ui.toggle_value(&mut st.touch, RichText::new(format!("{}  Tastierino", icon::NUMPAD)).family(theme::medium_family()))
+                .on_hover_text("Tastierino numerico a video per schermi touch: quantità, prezzo, sconto e contanti");
+        });
+    });
+    ui.add_space(10.0);
+
+    let search = st.code.split_once('*').map(|(_, c)| c).unwrap_or(&st.code).trim().to_string();
+    let (all, _) = super::memo(ui.ctx(), "banco_catalogo", cx.store.generation(), (), || {
+        cx.store.products_page("", false, 2000).unwrap_or_default().into_iter().filter(|p| p.price > Decimal::ZERO).collect::<Vec<_>>()
+    });
+    let (found, _) = super::memo(ui.ctx(), "banco_ricerca", cx.store.generation(), search.clone(), || {
+        if search.is_empty() {
+            Vec::new()
+        } else {
+            cx.store.products_page(&search, false, 120).unwrap_or_default()
+        }
+    });
+    let mut cats: Vec<String> = all.iter().map(top_category).filter(|c| !c.is_empty()).collect();
+    cats.sort();
+    cats.dedup();
+    if st.cat != ALL && !cats.contains(&st.cat) {
+        st.cat = ALL.to_string();
+    }
+
+    if st.touch {
+        egui::SidePanel::right("banco_tastierino")
+            .resizable(false)
+            .exact_width(250.0)
+            .show_separator_line(false)
+            .frame(egui::Frame::new().inner_margin(egui::Margin { left: 12, ..Default::default() }))
+            .show_inside(ui, |ui| keypad(ui, cx, st));
+    }
+    if search.is_empty() && !cats.is_empty() {
+        egui::SidePanel::left("banco_categorie")
+            .resizable(false)
+            .exact_width(180.0)
+            .show_separator_line(false)
+            .frame(egui::Frame::new().inner_margin(egui::Margin { right: 10, ..Default::default() }))
+            .show_inside(ui, |ui| {
+                egui::ScrollArea::vertical().id_salt("banco_cat").auto_shrink([false, false]).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    let n_all = all.len();
+                    if category_button(ui, "Tutti", n_all, theme::INK_SOFT, st.cat == ALL).clicked() {
+                        st.cat = ALL.to_string();
+                    }
+                    for c in &cats {
+                        let n = all.iter().filter(|p| top_category(p) == *c).count();
+                        if category_button(ui, c, n, cat_color(&cats, c), st.cat == *c).clicked() {
+                            st.cat = c.clone();
+                        }
+                    }
+                });
+            });
+    }
+    egui::CentralPanel::default().frame(egui::Frame::new()).show_inside(ui, |ui| {
+        let list: Vec<&Product> = if !search.is_empty() {
+            found.iter().collect()
+        } else {
+            all.iter().filter(|p| st.cat == ALL || top_category(p) == st.cat).collect()
+        };
+        if !search.is_empty() {
+            ui.label(theme::muted(format!("{} articoli per «{}» · Invio aggiunge il codice letto o l'unico trovato", list.len(), search)).size(12.0));
+            ui.add_space(4.0);
+        }
+        if list.is_empty() {
+            ui.add_space(40.0);
+            ui.vertical_centered(|ui| {
+                ui.label(RichText::new(icon::SQUARES_FOUR).size(40.0).color(theme::CONTROL));
+                ui.label(theme::muted(if search.is_empty() { "Nessun articolo con prezzo di vendita: aggiungerli in Prodotti" } else { "Nessun articolo trovato" }));
+            });
+            return;
+        }
+        const LIMIT: usize = 240;
+        let mut picked = None;
+        egui::ScrollArea::vertical().id_salt("banco_tasselli").auto_shrink([false, false]).show(ui, |ui| {
+            let gap = 8.0;
+            let avail = ui.available_width() - 4.0;
+            let cols = ((avail + gap) / (150.0 + gap)).floor().max(1.0) as usize;
+            let w = (avail - gap * (cols as f32 - 1.0)) / cols as f32;
+            for row in list.chunks(cols).take(LIMIT.div_ceil(cols)) {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    for p in row {
+                        let (g, _) = gross_price(p, vats);
+                        if tile(ui, p, g, cat_color(&cats, &top_category(p)), egui::vec2(w, 96.0)).clicked() {
+                            picked = Some((*p).clone());
+                        }
+                    }
+                });
+                ui.add_space(gap - ui.spacing().item_spacing.y);
+            }
+            if list.len() > LIMIT {
+                ui.label(theme::muted(format!("Altri {} articoli: scegliere una categoria o cercare", list.len() - LIMIT)));
+            }
+        });
+        if let Some(p) = picked {
+            pick(cx, st, &p, vats);
+        }
+    });
+}
+
+/// Voce dell'elenco delle categorie: filo colorato, nome e numero di articoli.
+fn category_button(ui: &mut egui::Ui, name: &str, n: usize, color: Color32, selected: bool) -> egui::Response {
+    let t = theme::tint();
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 48.0), egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        let fill = if selected { t.soft } else if resp.hovered() { t.hover } else { theme::SURFACE };
+        let stroke = Stroke::new(1.0_f32, if selected { t.main } else { theme::BORDER });
+        let p = ui.painter();
+        p.rect(rect, 6, fill, stroke, egui::StrokeKind::Inside);
+        p.rect_filled(egui::Rect::from_min_size(rect.min + egui::vec2(6.0, 10.0), egui::vec2(4.0, rect.height() - 20.0)), 2, color);
+        let count = p.layout_no_wrap(n.to_string(), egui::FontId::proportional(12.0), theme::MUTED);
+        let max_w = rect.width() - 30.0 - count.size().x - 8.0;
+        let mut job = egui::text::LayoutJob::single_section(name.to_string(), egui::TextFormat { font_id: egui::FontId::new(15.0, theme::medium_family()), color: theme::INK, ..Default::default() });
+        job.wrap = egui::text::TextWrapping { max_width: max_w, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+        let text = ui.fonts(|f| f.layout_job(job));
+        p.galley(egui::pos2(rect.left() + 18.0, rect.center().y - text.size().y / 2.0), text, theme::INK);
+        p.galley(egui::pos2(rect.right() - 10.0 - count.size().x, rect.center().y - count.size().y / 2.0), count, theme::MUTED);
+    }
+    resp.on_hover_text(name)
+}
+
+/// Tassello di un articolo: banda della categoria, codice, prezzo IVA compresa e descrizione.
+fn tile(ui: &mut egui::Ui, p: &Product, price: Decimal, color: Color32, size: egui::Vec2) -> egui::Response {
+    let t = theme::tint();
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        let pressed = resp.is_pointer_button_down_on();
+        let fill = if pressed { t.soft } else if resp.hovered() { t.hover } else { theme::SURFACE };
+        let stroke = Stroke::new(1.0_f32, if resp.hovered() { t.main } else { theme::BORDER });
+        let pt = ui.painter();
+        pt.rect(rect, 8, fill, stroke, egui::StrokeKind::Inside);
+        pt.rect_filled(egui::Rect::from_min_size(rect.min, egui::vec2(rect.width(), 5.0)), egui::CornerRadius { nw: 8, ne: 8, sw: 0, se: 0 }, color);
+        let price = pt.layout_no_wrap(format!("€ {}", eur(price)), egui::FontId::new(16.0, theme::bold_family()), theme::INK);
+        let price_w = price.size().x;
+        pt.galley(egui::pos2(rect.right() - 10.0 - price_w, rect.top() + 12.0), price, theme::INK);
+        let mut job = egui::text::LayoutJob::single_section(p.code.clone(), egui::TextFormat { font_id: egui::FontId::proportional(11.0), color: theme::MUTED, ..Default::default() });
+        job.wrap = egui::text::TextWrapping { max_width: (rect.width() - price_w - 28.0).max(10.0), max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+        let code = ui.fonts(|f| f.layout_job(job));
+        pt.galley(egui::pos2(rect.left() + 10.0, rect.top() + 15.0), code, theme::MUTED);
+        let mut job = egui::text::LayoutJob::single_section(p.description.clone(), egui::TextFormat { font_id: egui::FontId::new(13.0, theme::medium_family()), color: theme::INK_SOFT, ..Default::default() });
+        job.wrap = egui::text::TextWrapping { max_width: rect.width() - 20.0, max_rows: 3, break_anywhere: false, overflow_character: Some('…') };
+        let desc = ui.fonts(|f| f.layout_job(job));
+        pt.galley(egui::pos2(rect.left() + 10.0, rect.bottom() - 9.0 - desc.size().y), desc, theme::INK_SOFT);
+    }
+    resp.on_hover_text(format!("{} {}", p.code, p.description))
+}
+
+/// Tasto del tastierino.
+fn pad_key(ui: &mut egui::Ui, label: &str, size: egui::Vec2, action: bool) -> egui::Response {
+    ui.scope(|ui| {
+        theme::tool_visuals(ui);
+        let t = theme::tint();
+        let text = if action { RichText::new(label).size(15.0).family(theme::medium_family()).color(t.dark) } else { RichText::new(label).size(22.0).family(theme::medium_family()).color(theme::INK) };
+        ui.add(egui::Button::new(text).min_size(size))
+    })
+    .inner
+}
+
+/// Tastierino a video: si battono le cifre, poi il tasto dice dove vanno.
+fn keypad(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
+    egui::Frame::new().fill(DISPLAY_BG).corner_radius(8).inner_margin(egui::Margin::symmetric(14, 8)).show(ui, |ui| {
+        let w = ui.available_width();
+        ui.allocate_ui_with_layout(egui::vec2(w, 40.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.set_min_size(egui::vec2(w, 40.0));
+            ui.label(RichText::new(if st.pad.is_empty() { "0" } else { st.pad.as_str() }).size(30.0).family(theme::bold_family()).color(DISPLAY_AMOUNT));
+        });
+    });
+    let target = match st.sel.and_then(|i| st.cart.get(i)) {
+        Some(l) => format!("Riga: {}", widgets::truncate(&l.description, 30)),
+        None => "Toccare una riga dello scontrino".to_string(),
+    };
+    ui.label(theme::muted(target).size(12.0));
+    ui.add_space(4.0);
+    let gap = 6.0;
+    ui.spacing_mut().item_spacing = egui::vec2(gap, gap);
+    let w = (ui.available_width() - 2.0 * gap) / 3.0;
+    let mut key: Option<&str> = None;
+    for row in [["7", "8", "9"], ["4", "5", "6"], ["1", "2", "3"], [",", "0", "back"]] {
+        ui.horizontal(|ui| {
+            for k in row {
+                let label = if k == "back" { icon::BACKSPACE } else { k };
+                if pad_key(ui, label, egui::vec2(w, 52.0), false).clicked() {
+                    key = Some(k);
+                }
+            }
+        });
+    }
+    ui.add_space(6.0);
+    let w2 = (ui.available_width() - gap) / 2.0;
+    for row in [[("Quantità", "qty"), ("Prezzo", "price")], [("Sconto %", "disc"), ("Contanti", "cash")], [("Cancella", "clear"), ("Togli riga", "del")]] {
+        ui.horizontal(|ui| {
+            for (label, k) in row {
+                if pad_key(ui, label, egui::vec2(w2, 46.0), true).clicked() {
+                    key = Some(k);
+                }
+            }
+        });
+    }
+    let Some(k) = key else { return };
+    match k {
+        "back" => {
+            st.pad.pop();
+        }
+        "clear" => st.pad.clear(),
+        "," => {
+            if !st.pad.contains(',') && st.pad.len() < 10 {
+                if st.pad.is_empty() {
+                    st.pad.push('0');
+                }
+                st.pad.push(',');
+            }
+        }
+        d if d.len() == 1 && d.chars().all(|c| c.is_ascii_digit()) => {
+            if st.pad.len() < 10 {
+                st.pad.push_str(d);
+            }
+        }
+        "cash" => {
+            st.cash_given = openfatt_core::money::parse_dec(&st.pad).unwrap_or_default();
+            st.pad.clear();
+        }
+        "del" => match st.sel {
+            Some(i) if i < st.cart.len() => {
+                st.cart.remove(i);
+                st.sel = None;
+            }
+            _ => cx.msgs.warn("Toccare prima la riga dello scontrino da togliere"),
+        },
+        action => {
+            let Some(l) = st.sel.and_then(|i| st.cart.get_mut(i)) else {
+                cx.msgs.warn("Toccare prima una riga dello scontrino");
+                return;
+            };
+            let v = openfatt_core::money::parse_dec(&st.pad);
+            match (action, v) {
+                ("disc", _) => l.discounts = st.pad.trim_end_matches(',').to_string(),
+                ("qty", Some(v)) if v > Decimal::ZERO => l.qty = v,
+                ("price", Some(v)) => {
+                    l.unit_price = v;
+                    l.price_note.clear();
+                }
+                _ => {
+                    cx.msgs.warn("Battere prima il numero sul tastierino");
+                    return;
+                }
+            }
+            st.pad.clear();
+        }
+    }
+}
+
+/// Parte destra: display del totale, scontrino, riga scelta, pagamento e chiusura.
+fn bill(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, vats: &[VatCode]) {
+    let t = theme::tint();
     let mut doc = build_doc(st);
     let totals = calc::compute(&doc);
     let total = totals.as_ref().map(|t| t.total).unwrap_or_default();
     let due = total.abs();
+    // carta fedeltà o buono regalo
+    let card = if st.card_code.trim().is_empty() { None } else { cx.store.card_by_code(&st.card_code).ok().flatten() };
+    let (points, credit) = card.as_ref().map(|c| cx.store.card_balance(c.id).unwrap_or_default()).unwrap_or_default();
+    let is_gift = card.as_ref().map(|c| c.kind == openfatt_store::CardKind::Gift).unwrap_or(false);
+    if is_gift {
+        st.gift_use = st.gift_use.min(credit).min(due);
+    }
+    let gift = if is_gift { st.gift_use.min(due) } else { Decimal::ZERO };
+    let due_before_gift = due;
+    let due = due - gift;
+    let cash_part = (due - st.electronic.min(due)).max(Decimal::ZERO);
+    let change = if st.cash_given > cash_part { st.cash_given - cash_part } else { Decimal::ZERO };
+    let missing = if st.cash_given.is_zero() { Decimal::ZERO } else { (cash_part - st.cash_given).max(Decimal::ZERO) };
 
-    ui.columns(2, |cols| {
-        // --- carrello ---
-        let ui = &mut cols[0];
+    // --- display ---
+    egui::Frame::new().fill(DISPLAY_BG).corner_radius(10).inner_margin(egui::Margin::symmetric(18, 12)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Codice / barcode").strong());
-            let r = ui.add(egui::TextEdit::singleline(&mut st.code).desired_width(220.0).hint_text("leggi o digita e premi Invio").font(egui::TextStyle::Heading));
-            if st.focus_code {
-                r.request_focus();
-                st.focus_code = false;
-            }
-            if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !st.code.trim().is_empty() {
-                // "3*codice" = quantità 3
-                let (qty, code) = match st.code.split_once('*') {
-                    Some((q, c)) => (openfatt_core::money::parse_dec(q).unwrap_or(Decimal::ONE), c.trim().to_string()),
-                    None => (Decimal::ONE, st.code.trim().to_string()),
-                };
-                match cx.store.find_scanned(&code) {
-                    Ok(Some(hit)) if hit.distinct_line() => {
-                        // etichetta della bilancia o GS1-128: una riga per lettura
-                        pin_product(st, cx.msgs, &hit.product);
-                        add_scanned(st, &hit, qty, &vats);
-                        if st.party.is_some() {
-                            reprice_cart(cx.store, st);
-                        }
-                    }
-                    Ok(Some(hit)) => {
-                        pin_product(st, cx.msgs, &hit.product);
-                        add_product_variant(st, &hit.product, &hit.variant, &vats);
-                        if st.party.is_some() {
-                            reprice_cart(cx.store, st);
-                        }
-                        let qty = hit.qty(qty);
-                        if qty != Decimal::ONE {
-                            if let Some(l) = st.cart.last_mut() {
-                                l.qty = l.qty - Decimal::ONE + qty;
-                            }
-                        }
-                    }
-                    _ => cx.msgs.warn(format!("Articolo '{}' non trovato", code)),
-                }
-                st.code.clear();
-                st.focus_code = true;
-            }
+            ui.vertical(|ui| {
+                ui.label(RichText::new(if st.refund { "DA RESTITUIRE" } else { "TOTALE" }).size(13.0).family(theme::medium_family()).color(DISPLAY_LABEL));
+                let pieces: Decimal = st.cart.iter().map(|l| l.qty.abs()).sum();
+                let n = st.cart.len();
+                ui.label(RichText::new(format!("{} {} · {} pz", n, if n == 1 { "riga" } else { "righe" }, fmt_it_trim(pieces, 0, 3))).size(12.0).color(DISPLAY_LABEL));
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(RichText::new(format!("€ {}", eur(due_before_gift))).size(44.0).family(theme::bold_family()).color(if st.refund { DISPLAY_REFUND } else { DISPLAY_AMOUNT }));
+            });
         });
-        ui.horizontal(|ui| {
-            let search_id = ui.make_persistent_id("pos_search");
-            let mut search: String = ui.data_mut(|d| d.get_temp(search_id)).unwrap_or_default();
-            let mut picked = None;
-            egui::ComboBox::from_id_salt("pos_add").width(300.0).height(420.0).selected_text("\u{E30C} cerca articolo...").show_ui(ui, |ui| {
-                ui.add(egui::TextEdit::singleline(&mut search).hint_text("codice o descrizione").desired_width(280.0)).request_focus();
-                for p in cx.store.products_page(&search, false, 60).unwrap_or_default() {
-                    let (g, _) = gross_price(&p, &vats);
-                    if ui.selectable_label(false, format!("{}  {}  € {}", p.code, p.description, eur(g))).clicked() {
-                        picked = Some(p);
-                    }
+        match &totals {
+            Ok(tt) if !tt.vat_rows.is_empty() => {
+                let rows: Vec<String> = tt.vat_rows.iter().map(|r| format!("{} imp. {} IVA {}", r.natura.clone().unwrap_or_else(|| format!("{}%", fmt_it_trim(r.rate, 0, 2))), eur(r.taxable.abs()), eur(r.tax.abs()))).collect();
+                ui.label(RichText::new(rows.join("   ·   ")).size(11.0).color(DISPLAY_LABEL));
+            }
+            Ok(_) => {}
+            Err(e) => {
+                ui.label(RichText::new(e.to_string()).color(DISPLAY_REFUND));
+            }
+        }
+        if !gift.is_zero() {
+            ui.label(RichText::new(format!("Buono − € {}   ·   da pagare € {}", eur(gift), eur(due))).size(14.0).family(theme::medium_family()).color(DISPLAY_AMOUNT));
+        }
+    });
+    ui.add_space(10.0);
+
+    // --- in basso: riga scelta, pagamento, cliente, chiusura ---
+    egui::TopBottomPanel::bottom("banco_pagamento")
+        .resizable(false)
+        .show_separator_line(false)
+        .frame(egui::Frame::new().inner_margin(egui::Margin { top: 8, ..Default::default() }))
+        .show_inside(ui, |ui| {
+            line_editor(ui, cx, st, vats);
+            let gap = 8.0;
+            ui.spacing_mut().item_spacing.x = gap;
+            let half = (ui.available_width() - gap) / 2.0;
+            ui.horizontal(|ui| {
+                let cash_on = st.electronic.is_zero() && !st.cash_given.is_zero();
+                if pay_button(ui, icon::MONEY, "Contanti esatti", cash_on, egui::vec2(half, 46.0)).clicked() {
+                    st.electronic = Decimal::ZERO;
+                    st.cash_given = due;
+                }
+                let card_on = !due.is_zero() && st.electronic >= due;
+                if pay_button(ui, icon::CREDIT_CARD, "Carta / bancomat", card_on, egui::vec2(half, 46.0)).clicked() {
+                    st.electronic = due;
+                    st.cash_given = Decimal::ZERO;
                 }
             });
-            ui.data_mut(|d| d.insert_temp(search_id, search));
-            if let Some(p) = picked {
-                pin_product(st, cx.msgs, &p);
-                add_product(st, &p, &vats);
-                if st.party.is_some() {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                let notes = [5, 10, 20, 50, 100];
+                let w = (ui.available_width() - gap * notes.len() as f32 - 36.0) / notes.len() as f32;
+                for v in notes {
+                    let r = ui.scope(|ui| {
+                        theme::tool_visuals(ui);
+                        ui.add(egui::Button::new(RichText::new(format!("{} €", v)).size(15.0).family(theme::medium_family())).min_size(egui::vec2(w, 34.0)))
+                    });
+                    if r.inner.on_hover_text("Aggiunge la banconota ai contanti ricevuti").clicked() {
+                        st.cash_given += Decimal::from(v);
+                    }
+                }
+                if theme::icon_button(ui, icon::X, "Azzera contanti ed elettronico").clicked() {
+                    st.cash_given = Decimal::ZERO;
+                    st.electronic = Decimal::ZERO;
+                }
+            });
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label("Contanti ricevuti");
+                widgets::dec_field(ui, "pos_cash", &mut st.cash_given, 90.0, 2);
+                ui.add_space(6.0);
+                ui.label("Elettronico");
+                widgets::dec_field(ui, "pos_el", &mut st.electronic, 90.0, 2);
+            });
+            ui.add_space(6.0);
+            egui::Frame::new().fill(theme::RAISED).stroke(Stroke::new(1.0_f32, theme::BORDER)).corner_radius(8).inner_margin(egui::Margin::symmetric(14, 6)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    let (label, amount, color) = if missing > Decimal::ZERO { ("Mancano", missing, RED) } else { ("Resto", change, GREEN) };
+                    ui.label(theme::medium(label).size(17.0).color(color));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(theme::bold(format!("€ {}", eur(amount))).size(28.0).color(color));
+                    });
+                });
+            });
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(icon::USER).size(17.0).color(t.main));
+                ui.label("Cliente");
+                let current = st.party.as_ref().map(|p| p.display_name()).unwrap_or_default();
+                let w = ui.available_width() - 4.0;
+                if let Some(p) = widgets::party_picker(ui, cx.store, "pos_party", &current, Some(PartyRole::Customer), w) {
+                    if st.customer_tax_code.is_empty() {
+                        st.customer_tax_code = if p.tax_code.is_empty() { p.vat_number.clone() } else { p.tax_code.clone() };
+                    }
+                    if st.party.as_ref().map(|x| x.id) != Some(p.id) {
+                        cx.msgs.pin("party", p.id, p.display_name());
+                    }
+                    st.party = Some(p);
                     reprice_cart(cx.store, st);
                 }
-                st.focus_code = true;
-            }
-            if ui.button("\u{E3D4} Voce libera").clicked() {
-                let v = vats.iter().find(|v| v.code == "22").map(VatRef::from_code).unwrap_or_default();
-                st.cart.push(DocLine { description: "Vendita".into(), qty: Decimal::ONE, vat: v, ..Default::default() });
-            }
-            if ui.button("\u{E4A6} Svuota").clicked() {
-                *st = State { tab: st.tab, touch: st.touch, ..Default::default() };
-            }
-            ui.toggle_value(&mut st.touch, format!("{} Tasti", super::theme::icon::HAND_TAP)).on_hover_text("Tasti grandi per schermo touch: un tasto per articolo, per categoria");
-        });
-        if st.touch {
-            touch_keys(ui, cx, st, &vats);
-        }
-        ui.separator();
-        let mut remove = None;
-        let sale_wh = cx.store.resolve_warehouse(&rt_config(cx.store).warehouse).ok();
-        let products: Vec<Option<Product>> = st.cart.iter().map(|l| l.product_id.and_then(|id| cx.store.product(id).ok().flatten())).collect();
-        let refund = st.refund;
-        egui::ScrollArea::vertical().max_height(ui.available_height() - 10.0).show(ui, |ui| {
-            egui::Grid::new("cart").striped(true).num_columns(8).spacing([6.0, 6.0]).show(ui, |ui| {
-                for h in ["Descrizione", "Variante / lotto / serie", "Q.tà", "Prezzo", "Sc.%", "IVA", "Importo", ""] {
-                    ui.strong(h);
-                }
-                ui.end_row();
-                for (i, l) in st.cart.iter_mut().enumerate() {
-                    ui.add_sized([200.0, 22.0], egui::TextEdit::singleline(&mut l.description));
-                    super::tracking::cell(ui, cx.store, products[i].as_ref(), l, i + 1000, refund, sale_wh.as_deref());
-                    ui.horizontal(|ui| {
-                        if ui.small_button("−").clicked() && l.qty > Decimal::ONE {
-                            l.qty -= Decimal::ONE;
-                        }
-                        widgets::dec_field(ui, ("pq", i), &mut l.qty, 46.0, 3);
-                        if ui.small_button("+").clicked() {
-                            l.qty += Decimal::ONE;
-                        }
-                    });
-                    widgets::dec_field(ui, ("pp", i), &mut l.unit_price, 70.0, 2);
-                    ui.add(egui::TextEdit::singleline(&mut l.discounts).desired_width(44.0));
-                    widgets::vat_combo(ui, ("pv", i), &mut l.vat, &vats, 60.0);
-                    let lt = round2(calc::apply_cascade(l.unit_price, &calc::parse_discounts(&l.discounts).unwrap_or_default()) * l.qty);
-                    ui.label(RichText::new(eur(lt)).strong());
-                    if ui.small_button("\u{E4A6}").clicked() {
-                        remove = Some(i);
-                    }
-                    ui.end_row();
-                }
             });
-            if st.cart.is_empty() {
-                ui.add_space(30.0);
-                ui.label(RichText::new("Carrello vuoto: leggere un codice a barre o cercare un articolo").color(GRAY));
+            let mut head = String::from("Carta o buono, lotteria, codice fiscale, reso");
+            let set: Vec<&str> = [(!st.card_code.trim().is_empty(), "carta"), (!st.lottery_code.trim().is_empty(), "lotteria"), (!st.customer_tax_code.trim().is_empty(), "C.F."), (st.refund, "RESO")].iter().filter(|(on, _)| *on).map(|(_, s)| *s).collect();
+            if !set.is_empty() {
+                head = format!("{}  ·  {}", head, set.join(", "));
             }
-        });
-        if let Some(i) = remove {
-            st.cart.remove(i);
-        }
-
-        // --- pagamento ---
-        let ui = &mut cols[1];
-        egui::Frame::group(ui.style()).inner_margin(14.0).show(ui, |ui| {
-            ui.vertical(|ui| {
-                ui.label(RichText::new(if st.refund { "DA RESTITUIRE" } else { "TOTALE" }).strong().color(GRAY));
-                ui.label(RichText::new(format!("€ {}", eur(due))).size(44.0).strong().color(if st.refund { ORANGE } else { ui.visuals().text_color() }));
-                if let Ok(t) = &totals {
-                    for r in &t.vat_rows {
-                        ui.label(RichText::new(format!("{}: imponibile {} IVA {}", r.natura.clone().unwrap_or_else(|| format!("{}%", fmt_it_trim(r.rate, 0, 2))), eur(r.taxable.abs()), eur(r.tax.abs()))).small().color(GRAY));
-                    }
-                } else if let Err(e) = &totals {
-                    ui.label(RichText::new(e.to_string()).color(RED));
-                }
-                ui.separator();
-                // carta fedeltà o buono regalo
-                let card = if st.card_code.trim().is_empty() { None } else { cx.store.card_by_code(&st.card_code).ok().flatten() };
-                ui.horizontal(|ui| {
+            egui::CollapsingHeader::new(RichText::new(head).size(13.0)).id_salt("banco_altro").default_open(false).show(ui, |ui| {
+                egui::Grid::new("banco_altri_dati").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
                     ui.label("Carta / buono");
-                    ui.add(egui::TextEdit::singleline(&mut st.card_code).desired_width(150.0).hint_text("leggi la carta"));
-                    match &card {
-                        Some(c) => {
-                            let (pts, credit) = cx.store.card_balance(c.id).unwrap_or_default();
-                            if c.kind == openfatt_store::CardKind::Gift {
-                                ui.label(RichText::new(format!("buono: credito € {}", eur(credit))).color(GREEN));
+                    ui.horizontal(|ui| {
+                        ui.add(egui::TextEdit::singleline(&mut st.card_code).desired_width(140.0).hint_text("leggi la carta"));
+                        match &card {
+                            Some(_) if is_gift => {
+                                ui.label(RichText::new(format!("credito € {}", eur(credit))).color(GREEN));
                                 ui.label("usa €");
                                 widgets::dec_field(ui, "gift_use", &mut st.gift_use, 70.0, 2);
-                                if st.gift_use > credit {
-                                    st.gift_use = credit;
-                                }
-                                if st.gift_use > due {
-                                    st.gift_use = due;
-                                }
-                            } else {
-                                ui.label(RichText::new(format!("{} punti, +{} con questa spesa", fmt_it_trim(pts, 0, 0), fmt_it_trim(cx.store.loyalty_points_for(due).unwrap_or_default(), 0, 0))).color(GREEN));
                             }
-                        }
-                        None if !st.card_code.trim().is_empty() => {
-                            ui.label(RichText::new("carta non trovata").color(RED));
-                        }
-                        None => {}
-                    }
-                });
-                let gift = if card.as_ref().map(|c| c.kind == openfatt_store::CardKind::Gift).unwrap_or(false) { st.gift_use.min(due) } else { Decimal::ZERO };
-                let due_before_gift = due;
-                let due = due - gift;
-                egui::Grid::new("pay").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
-                    ui.label("Pagamento elettronico");
-                    ui.horizontal(|ui| {
-                        widgets::dec_field(ui, "pos_el", &mut st.electronic, 110.0, 2);
-                        if ui.button("\u{E1D2} tutto").clicked() {
-                            st.electronic = due;
-                            st.cash_given = Decimal::ZERO;
+                            Some(_) => {
+                                ui.label(RichText::new(format!("{} punti, +{}", fmt_it_trim(points, 0, 0), fmt_it_trim(cx.store.loyalty_points_for(due_before_gift).unwrap_or_default(), 0, 0))).color(GREEN));
+                            }
+                            None if !st.card_code.trim().is_empty() => {
+                                ui.label(RichText::new("non trovata").color(RED));
+                            }
+                            None => {}
                         }
                     });
                     ui.end_row();
-                    ui.label("Contanti ricevuti");
-                    ui.horizontal(|ui| {
-                        widgets::dec_field(ui, "pos_cash", &mut st.cash_given, 110.0, 2);
-                        if ui.button("\u{E554} importo esatto").clicked() {
-                            st.electronic = Decimal::ZERO;
-                            st.cash_given = due;
-                        }
-                    });
+                    ui.label("C.F./P.IVA sul documento");
+                    ui.add(egui::TextEdit::singleline(&mut st.customer_tax_code).desired_width(180.0));
+                    ui.end_row();
+                    ui.label("Codice lotteria");
+                    ui.add(egui::TextEdit::singleline(&mut st.lottery_code).desired_width(140.0));
                     ui.end_row();
                     ui.label("");
-                    ui.horizontal(|ui| {
-                        for v in [5, 10, 20, 50, 100] {
-                            if ui.small_button(format!("{} €", v)).clicked() {
-                                st.cash_given = Decimal::from(v);
-                            }
-                        }
-                    });
+                    ui.checkbox(&mut st.refund, "Reso (restituzione merce)");
                     ui.end_row();
-                });
-                let cash_part = (due - st.electronic.min(due)).max(Decimal::ZERO);
-                let change = if st.cash_given > cash_part { st.cash_given - cash_part } else { Decimal::ZERO };
-                let missing = if st.cash_given.is_zero() { Decimal::ZERO } else { (cash_part - st.cash_given).max(Decimal::ZERO) };
-                if missing > Decimal::ZERO {
-                    ui.label(RichText::new(format!("Mancano € {}", eur(missing))).size(20.0).color(RED));
-                } else {
-                    ui.label(RichText::new(format!("Resto € {}", eur(change))).size(26.0).strong().color(GREEN));
-                }
-                ui.separator();
-                ui.horizontal(|ui| {
-                    ui.label("Cliente");
-                    let current = st.party.as_ref().map(|p| p.display_name()).unwrap_or_default();
-                    if let Some(p) = widgets::party_picker(ui, cx.store, "pos_party", &current, Some(PartyRole::Customer), 200.0) {
-                        if st.customer_tax_code.is_empty() {
-                            st.customer_tax_code = if p.tax_code.is_empty() { p.vat_number.clone() } else { p.tax_code.clone() };
-                        }
-                        if st.party.as_ref().map(|x| x.id) != Some(p.id) {
-                            cx.msgs.pin("party", p.id, p.display_name());
-                        }
-                        st.party = Some(p);
-                        reprice_cart(cx.store, st);
-                    }
-                });
-                ui.horizontal(|ui| {
-                    ui.label("C.F./P.IVA sul documento");
-                    ui.add(egui::TextEdit::singleline(&mut st.customer_tax_code).desired_width(170.0));
-                });
-                ui.horizontal(|ui| {
-                    ui.label("Codice lotteria");
-                    ui.add(egui::TextEdit::singleline(&mut st.lottery_code).desired_width(120.0));
-                });
-                ui.checkbox(&mut st.refund, "Reso (restituzione merce)");
-                if st.refund {
-                    egui::Grid::new("refund_ref").num_columns(2).show(ui, |ui| {
-                        ui.label("Documento originale: matricola RT");
+                    if st.refund {
+                        ui.label("Matricola RT originale");
                         ui.text_edit_singleline(&mut st.refund_ref.rt_serial);
                         ui.end_row();
                         ui.label("N. chiusura / n. documento");
@@ -633,76 +991,247 @@ fn till(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
                         widgets::opt_date_field(ui, "refund_date", &mut d);
                         st.refund_ref.date = d;
                         ui.end_row();
-                    });
-                }
-                ui.add_space(8.0);
-                let busy = st.pending.is_some();
-                let can_close = !st.cart.is_empty() && totals.is_ok() && missing.is_zero() && !busy && !due_before_gift.is_zero();
-                let close_key = ui.input(|i| i.key_pressed(egui::Key::F12));
-                let btn = ui.add_enabled(can_close, egui::Button::new(RichText::new("\u{E182} Chiudi vendita (F12)").size(22.0)).min_size(egui::vec2(260.0, 52.0)));
-                if btn.clicked() || (close_key && can_close) {
-                    // pagamenti: elettronico fino al totale, il resto in contanti
-                    let sign = if st.refund { Decimal::NEGATIVE_ONE } else { Decimal::ONE };
-                    let el = st.electronic.min(due);
-                    let mut payments = Vec::new();
-                    if !el.is_zero() {
-                        payments.push(RetailPayment { method: RetailPayMethod::Electronic, amount: el * sign });
                     }
-                    if !cash_part.is_zero() {
-                        payments.push(RetailPayment { method: RetailPayMethod::Cash, amount: cash_part * sign });
-                    }
-                    // buono multiuso speso: pagamento con buoni sul documento commerciale
-                    if !gift.is_zero() {
-                        payments.push(RetailPayment { method: RetailPayMethod::Ticket, amount: gift * sign });
-                    }
-                    doc.retail = Some(RetailInfo {
-                        payments,
-                        cash_given: if st.cash_given.is_zero() { cash_part } else { st.cash_given },
-                        change,
-                        customer_tax_code: st.customer_tax_code.trim().to_uppercase(),
-                        lottery_code: st.lottery_code.trim().to_uppercase(),
-                        refund_of: if st.refund { Some(st.refund_ref.clone()) } else { None },
-                        ..Default::default()
-                    });
-                    let cfg = rt_config(cx.store);
-                    doc.warehouse = cfg.warehouse.clone();
-                    match cx.store.record_retail_sale(&doc, &cfg.cash_account, &cfg.electronic_account) {
-                        Ok(saved) => {
-                            if let Some(c) = &card {
-                                let today = chrono::Local::now().date_naive();
-                                let r = if c.kind == openfatt_store::CardKind::Gift {
-                                    if gift.is_zero() { Ok(0) } else { cx.store.add_card_move(c.id, today, Decimal::ZERO, -gift * sign, Some(saved.id), &format!("Vendita {}", saved.number_label())) }
-                                } else {
-                                    let pts = cx.store.loyalty_points_for(due_before_gift).unwrap_or_default() * sign;
-                                    cx.store.add_card_move(c.id, today, pts, Decimal::ZERO, Some(saved.id), &format!("Vendita {}", saved.number_label()))
-                                };
-                                if let Err(e) = r {
-                                    cx.msgs.err(e.to_string());
-                                }
-                            }
-                            st.last = Some((saved.number_label(), change));
-                            start_emission(cx, st, &saved);
-                            let keep_tab = st.tab;
-                            let pending = st.pending.take();
-                            let manual = st.manual.take();
-                            let last = st.last.take();
-                            *st = State { tab: keep_tab, pending, manual, last, ..Default::default() };
-                        }
-                        Err(e) => cx.msgs.err(e.to_string()),
-                    }
-                }
-                if busy {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label("Invio al registratore...");
-                    });
-                }
-                if let Some((n, ch)) = &st.last {
-                    ui.label(RichText::new(format!("Ultima vendita n. {} · resto € {}", n, eur(*ch))).color(GRAY));
-                }
+                });
             });
+            ui.add_space(6.0);
+            let busy = st.pending.is_some();
+            // articolo con varianti toccato nel catalogo: la variante si sceglie nella riga
+            let no_variant = st.cart.iter().find(|l| l.variant.trim().is_empty() && l.product_id.and_then(|id| cx.store.product(id).ok().flatten()).is_some_and(|p| !p.variants.is_empty()));
+            if let Some(l) = no_variant {
+                ui.label(RichText::new(format!("Scegliere la variante di «{}»: toccare la riga dello scontrino", widgets::truncate(&l.description, 30))).color(ORANGE));
+            }
+            let can_close = !st.cart.is_empty() && totals.is_ok() && missing.is_zero() && !busy && !due_before_gift.is_zero() && no_variant.is_none();
+            let close_key = ui.input(|i| i.key_pressed(egui::Key::F12));
+            let label = format!("{}   {}   € {}", icon::CHECK_CIRCLE, if st.refund { "Chiudi reso" } else { "Chiudi vendita" }, eur(due));
+            let btn = ui
+                .scope(|ui| {
+                    if can_close {
+                        theme::flat_visuals(ui, t.main, theme::mix(t.main, Color32::BLACK, 0.15), t.dark);
+                    }
+                    let text = RichText::new(label).size(20.0).family(theme::medium_family());
+                    let text = if can_close { text.color(Color32::WHITE) } else { text };
+                    ui.add_enabled(can_close, egui::Button::new(text).min_size(egui::vec2(ui.available_width(), 56.0)))
+                })
+                .inner
+                .on_hover_text("F12");
+            if btn.clicked() || (close_key && can_close) {
+                // pagamenti: elettronico fino al totale, il resto in contanti
+                let sign = if st.refund { Decimal::NEGATIVE_ONE } else { Decimal::ONE };
+                let el = st.electronic.min(due);
+                let mut payments = Vec::new();
+                if !el.is_zero() {
+                    payments.push(RetailPayment { method: RetailPayMethod::Electronic, amount: el * sign });
+                }
+                if !cash_part.is_zero() {
+                    payments.push(RetailPayment { method: RetailPayMethod::Cash, amount: cash_part * sign });
+                }
+                // buono multiuso speso: pagamento con buoni sul documento commerciale
+                if !gift.is_zero() {
+                    payments.push(RetailPayment { method: RetailPayMethod::Ticket, amount: gift * sign });
+                }
+                doc.retail = Some(RetailInfo {
+                    payments,
+                    cash_given: if st.cash_given.is_zero() { cash_part } else { st.cash_given },
+                    change,
+                    customer_tax_code: st.customer_tax_code.trim().to_uppercase(),
+                    lottery_code: st.lottery_code.trim().to_uppercase(),
+                    refund_of: if st.refund { Some(st.refund_ref.clone()) } else { None },
+                    ..Default::default()
+                });
+                let cfg = rt_config(cx.store);
+                doc.warehouse = cfg.warehouse.clone();
+                match cx.store.record_retail_sale(&doc, &cfg.cash_account, &cfg.electronic_account) {
+                    Ok(saved) => {
+                        if let Some(c) = &card {
+                            let today = chrono::Local::now().date_naive();
+                            let r = if is_gift {
+                                if gift.is_zero() { Ok(0) } else { cx.store.add_card_move(c.id, today, Decimal::ZERO, -gift * sign, Some(saved.id), &format!("Vendita {}", saved.number_label())) }
+                            } else {
+                                let pts = cx.store.loyalty_points_for(due_before_gift).unwrap_or_default() * sign;
+                                cx.store.add_card_move(c.id, today, pts, Decimal::ZERO, Some(saved.id), &format!("Vendita {}", saved.number_label()))
+                            };
+                            if let Err(e) = r {
+                                cx.msgs.err(e.to_string());
+                            }
+                        }
+                        st.last = Some((saved.number_label(), change));
+                        start_emission(cx, st, &saved);
+                        let keep = State { tab: st.tab, touch: st.touch, cat: std::mem::take(&mut st.cat), pending: st.pending.take(), manual: st.manual.take(), last: st.last.take(), ..Default::default() };
+                        *st = keep;
+                    }
+                    Err(e) => cx.msgs.err(e.to_string()),
+                }
+            }
+            if busy {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Invio al registratore...");
+                });
+            }
+            if let Some((n, ch)) = &st.last {
+                ui.label(theme::muted(format!("Ultima vendita n. {} · resto € {}", n, eur(*ch))).size(12.0));
+            }
+        });
+
+    // --- scontrino: occupa lo spazio rimasto ---
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(icon::RECEIPT).size(17.0).color(t.main));
+        ui.label(theme::medium(if st.refund { "Scontrino di reso" } else { "Scontrino" }).size(15.0));
+        if let Some(p) = &st.party {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let _ = theme::pill(ui, &widgets::truncate(&p.display_name(), 32), theme::Tone::Neutral);
+            });
+        }
+    });
+    ui.add_space(4.0);
+    let mut clicked = None;
+    theme::card_frame().inner_margin(egui::Margin::ZERO).show(ui, |ui| {
+        egui::ScrollArea::vertical().id_salt("banco_scontrino").auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            if st.cart.is_empty() {
+                ui.add_space(40.0);
+                ui.vertical_centered(|ui| {
+                    ui.label(RichText::new(icon::SHOPPING_CART).size(40.0).color(theme::CONTROL));
+                    ui.add_space(6.0);
+                    ui.label(theme::medium("Scontrino vuoto").size(15.0).color(theme::MUTED));
+                    ui.label(theme::muted("Leggere un codice a barre o toccare un articolo").size(12.0));
+                });
+            }
+            for (i, l) in st.cart.iter().enumerate() {
+                if receipt_row(ui, i, l, st.sel == Some(i), st.refund).clicked() {
+                    clicked = Some(i);
+                }
+            }
         });
     });
+    if let Some(i) = clicked {
+        st.sel = if st.sel == Some(i) { None } else { Some(i) };
+    }
+}
+
+/// Pulsante grande di pagamento; pieno nel colore della sezione quando è il metodo scelto.
+fn pay_button(ui: &mut egui::Ui, icon: &str, text: &str, active: bool, size: egui::Vec2) -> egui::Response {
+    ui.scope(|ui| {
+        let t = theme::tint();
+        if active {
+            theme::flat_visuals(ui, t.main, theme::mix(t.main, Color32::BLACK, 0.15), t.dark);
+        } else {
+            theme::tool_visuals(ui);
+        }
+        let color = if active { Color32::WHITE } else { theme::INK };
+        ui.add(egui::Button::new(RichText::new(format!("{}  {}", icon, text)).size(16.0).family(theme::medium_family()).color(color)).min_size(size))
+    })
+    .inner
+}
+
+/// Riga dello scontrino: descrizione e importo, sotto quantità, prezzo, sconto e variante.
+fn receipt_row(ui: &mut egui::Ui, i: usize, l: &DocLine, selected: bool, refund: bool) -> egui::Response {
+    let t = theme::tint();
+    let disc = calc::parse_discounts(&l.discounts).unwrap_or_default();
+    let amount = round2(calc::apply_cascade(l.unit_price, &disc) * l.qty);
+    let mut prep = egui::Frame::new().inner_margin(egui::Margin { left: 14, right: 12, top: 8, bottom: 8 }).begin(ui);
+    {
+        let ui = &mut prep.content_ui;
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(theme::bold(format!("€ {}", eur(if refund { -amount } else { amount }))).size(15.0));
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    let desc = if l.description.trim().is_empty() { "(senza descrizione)" } else { l.description.as_str() };
+                    ui.add(egui::Label::new(theme::medium(desc).size(14.0)).truncate().selectable(false));
+                });
+            });
+        });
+        let mut sub = format!("{} × € {}", fmt_it_trim(l.qty, 0, 3), eur(l.unit_price));
+        if !l.discounts.trim().is_empty() {
+            sub.push_str(&format!("   sconto {}%", l.discounts.trim()));
+        }
+        let mut extra: Vec<String> = [l.variant.trim(), l.lot.trim()].into_iter().filter(|s| !s.is_empty()).map(String::from).collect();
+        if !l.serials.is_empty() {
+            extra.push(format!("s/n {}", l.serials.join(", ")));
+        }
+        if !extra.is_empty() {
+            sub.push_str(&format!("   ·   {}", extra.join(" · ")));
+        }
+        ui.add(egui::Label::new(RichText::new(sub).size(12.0).color(theme::MUTED)).truncate().selectable(false));
+    }
+    let area = prep.allocate_space(ui);
+    let resp = ui.interact(area.rect, ui.id().with(("banco_riga", i)), egui::Sense::click());
+    prep.frame.fill = if selected { t.soft } else if resp.hovered() { t.hover } else { Color32::TRANSPARENT };
+    prep.paint(ui);
+    if selected {
+        ui.painter().rect_filled(egui::Rect::from_min_size(resp.rect.min, egui::vec2(4.0, resp.rect.height())), 0, t.main);
+    }
+    ui.painter().hline(resp.rect.x_range(), resp.rect.bottom() - 0.5, Stroke::new(1.0_f32, theme::RULE));
+    resp
+}
+
+/// Riquadro della riga scelta: descrizione, quantità, prezzo, sconto, IVA e variante.
+fn line_editor(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, vats: &[VatCode]) {
+    let Some(i) = st.sel.filter(|i| *i < st.cart.len()) else { return };
+    let t = theme::tint();
+    let product = st.cart[i].product_id.and_then(|id| cx.store.product(id).ok().flatten());
+    let sale_wh = cx.store.resolve_warehouse(&rt_config(cx.store).warehouse).ok();
+    let refund = st.refund;
+    let mut remove = false;
+    let mut close = false;
+    egui::Frame::new().fill(theme::SURFACE).stroke(Stroke::new(1.0_f32, theme::mix(t.tint, t.main, 0.55))).corner_radius(8).inner_margin(egui::Margin::symmetric(12, 8)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        let l = &mut st.cart[i];
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(icon::PENCIL_SIMPLE).size(16.0).color(t.main));
+            // spazio per i due pulsanti a icona (36 ciascuno) e le loro spaziature
+            let sp = ui.spacing().item_spacing.x;
+            ui.add(egui::TextEdit::singleline(&mut l.description).desired_width(ui.available_width() - 72.0 - 3.0 * sp));
+            if theme::icon_button(ui, icon::TRASH, "Togli la riga dallo scontrino").clicked() {
+                remove = true;
+            }
+            if theme::icon_button(ui, icon::X, "Chiudi").clicked() {
+                close = true;
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("Quantità");
+            let step = |ui: &mut egui::Ui, ic: &str| {
+                ui.scope(|ui| {
+                    theme::tool_visuals(ui);
+                    ui.add(egui::Button::new(RichText::new(ic).size(16.0)).min_size(egui::vec2(34.0, 30.0)))
+                })
+                .inner
+                .clicked()
+            };
+            if step(ui, icon::MINUS) && l.qty > Decimal::ONE {
+                l.qty -= Decimal::ONE;
+            }
+            widgets::dec_field(ui, ("pq", i), &mut l.qty, 56.0, 3);
+            if step(ui, icon::PLUS) {
+                l.qty += Decimal::ONE;
+            }
+            ui.add_space(8.0);
+            ui.label("Prezzo €");
+            widgets::dec_field(ui, ("pp", i), &mut l.unit_price, 80.0, 2);
+        });
+        ui.horizontal(|ui| {
+            ui.label("Sconto %");
+            ui.add(egui::TextEdit::singleline(&mut l.discounts).desired_width(50.0));
+            ui.add_space(8.0);
+            ui.label("IVA");
+            widgets::vat_combo(ui, ("pv", i), &mut l.vat, vats, 70.0);
+        });
+        if product.as_ref().is_some_and(|p| !p.variants.is_empty() || p.tracking != Tracking::None) {
+            ui.horizontal(|ui| {
+                super::tracking::cell(ui, cx.store, product.as_ref(), l, i + 1000, refund, sale_wh.as_deref());
+            });
+        }
+    });
+    ui.add_space(8.0);
+    if remove {
+        st.cart.remove(i);
+        st.sel = None;
+    } else if close {
+        st.sel = None;
+    }
 }
 
 fn sales(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
@@ -886,16 +1415,23 @@ fn summary(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
 pub fn show(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
     poll_emission(ui, cx, st);
     windows(ui, cx, st);
-    ui.horizontal(|ui| {
-        super::title(ui, "Vendita al banco");
-        ui.add_space(20.0);
-        ui.selectable_value(&mut st.tab, Tab::Till, "\u{ED80} Cassa");
-        ui.selectable_value(&mut st.tab, Tab::Sales, "\u{E3EC} Vendite");
-        ui.selectable_value(&mut st.tab, Tab::Summary, "\u{E150} Corrispettivi");
-        let cfg = rt_config(cx.store);
+    // la barra del titolo occupa tutta la riga: schede e registratore stanno dentro, a destra
+    // (prima erano accodate dopo la barra e finivano fuori dalla finestra)
+    let full = ui.available_rect_before_wrap();
+    let cfg = rt_config(cx.store);
+    theme::title_row(ui, &[], "Vendita al banco", None, |ui| {
         ui.label(RichText::new(format!("Registratore: {}", cfg.driver_label())).small().color(if matches!(cfg.driver, Driver::Simulator { .. }) { ORANGE } else { GRAY }));
+        ui.add_space(16.0);
+        for (tab, label) in [(Tab::Summary, "\u{E150}  Corrispettivi"), (Tab::Sales, "\u{E3EC}  Vendite"), (Tab::Till, "\u{ED80}  Cassa")] {
+            ui.selectable_value(&mut st.tab, tab, RichText::new(label).family(theme::medium_family()));
+        }
     });
-    ui.separator();
+    // la barra del titolo sborda dei margini: il contenuto resta nello spazio della schermata
+    let mut rect = ui.available_rect_before_wrap();
+    rect.max.x = rect.max.x.min(full.max.x);
+    rect.min.x = rect.min.x.max(full.min.x);
+    let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::top_down(egui::Align::Min)));
+    let ui = &mut ui;
     match st.tab {
         Tab::Till => till(ui, cx, st),
         Tab::Sales => sales(ui, cx, st),
@@ -1100,6 +1636,127 @@ mod tests {
     use super::*;
     use openfatt_core::dec;
 
+    fn texts(shapes: &[egui::epaint::Shape], out: &mut Vec<(String, egui::Rect)>) {
+        for s in shapes {
+            match s {
+                egui::epaint::Shape::Text(t) => out.push((t.galley.text().to_string(), t.galley.rect.translate(t.pos.to_vec2()))),
+                egui::epaint::Shape::Vec(v) => texts(v, out),
+                _ => {}
+            }
+        }
+    }
+
+    /// Cassa disegnata senza finestra: si legge cosa c'è a video e si clicca davvero.
+    struct Till {
+        store: openfatt_store::Store,
+        st: State,
+        msgs: super::super::Msgs,
+        ctx: egui::Context,
+        shown: Vec<(String, egui::Rect)>,
+    }
+
+    impl Till {
+        const W: f32 = 1280.0;
+        fn new() -> Self {
+            let store = openfatt_store::Store::open_in_memory().unwrap();
+            crate::demo::populate(&store).unwrap();
+            let ctx = egui::Context::default();
+            theme::install(&ctx);
+            Till { store, st: State::default(), msgs: Default::default(), ctx, shown: Vec::new() }
+        }
+        fn frame(&mut self, events: Vec<egui::Event>) {
+            let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(Self::W, 800.0))), events, ..Default::default() };
+            let (store, st, msgs) = (&self.store, &mut self.st, &mut self.msgs);
+            let mut nav = Vec::new();
+            let out = self.ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| show(ui, &mut Ctx { store, msgs, nav: &mut nav }, st));
+            });
+            let shapes: Vec<_> = out.shapes.into_iter().map(|c| c.shape).collect();
+            self.shown.clear();
+            texts(&shapes, &mut self.shown);
+        }
+        fn settle(&mut self) {
+            self.frame(vec![]);
+            self.frame(vec![]);
+        }
+        fn find(&self, text: &str) -> egui::Rect {
+            // prima il testo identico, poi quello che lo contiene; fra più copie la più a sinistra (il catalogo)
+            let pick = |exact: bool| self.shown.iter().filter(|(s, _)| if exact { s.trim() == text } else { s.contains(text) }).map(|(_, r)| *r).min_by(|a, b| a.min.x.total_cmp(&b.min.x));
+            pick(true).or_else(|| pick(false)).unwrap_or_else(|| panic!("manca «{}»", text))
+        }
+        fn click(&mut self, text: &str) {
+            self.settle();
+            let p = self.find(text).center();
+            let btn = |pressed| egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+            self.frame(vec![egui::Event::PointerMoved(p)]);
+            self.frame(vec![btn(true)]);
+            self.frame(vec![btn(false)]);
+            self.settle();
+        }
+    }
+
+    #[test]
+    fn cassa_a_tasselli_tocca_paga_chiudi() {
+        // cassa avviata (tre righe, tastierino aperto, riga scelta)
+        let mut t = Till::new();
+        t.st = State::demo(&t.store);
+        t.settle();
+        // schede, catalogo e conto stanno tutti dentro la finestra
+        // tutto dentro la finestra; sotto la barra del titolo anche dentro il margine di 8 della
+        // schermata (un elemento troppo largo allargherebbe il conto e taglierebbe i bordi a destra)
+        for (s, r) in &t.shown {
+            let limit = if r.min.y < 40.0 { Till::W } else { Till::W - 8.0 - 6.0 };
+            assert!(r.max.x <= limit + 0.5, "«{}» esce a destra: {:?}", s, r);
+        }
+        assert!(t.shown.iter().any(|(s, _)| s.contains("Corrispettivi")));
+
+        // vendita nuova
+        t.st = State::default();
+        t.settle();
+        assert!(t.shown.iter().any(|(s, _)| s.contains("Scontrino vuoto")));
+
+        // si tocca un articolo: entra nello scontrino, due tocchi = 2 pezzi
+        t.click("Colla vinilica 1 kg");
+        t.click("Colla vinilica 1 kg");
+        assert_eq!(t.st.cart.len(), 1);
+        assert_eq!(t.st.cart[0].qty, Decimal::from(2));
+        assert!(t.shown.iter().any(|(s, _)| s.contains("€ 15,86")));
+
+        // tastierino: 3 poi «Quantità» sulla riga scelta
+        t.click("Tastierino");
+        t.click("3");
+        t.click("Quantità");
+        assert_eq!(t.st.cart[0].qty, Decimal::from(3));
+
+        // banconota da 50: si somma ai contanti senza toccare l'elettronico (pagamenti misti)
+        t.st.electronic = Decimal::from(10);
+        t.click("50 €");
+        assert_eq!(t.st.electronic, Decimal::from(10));
+        assert_eq!(t.st.cash_given, Decimal::from(50));
+        t.st.electronic = Decimal::ZERO;
+        t.settle();
+        // il resto è 50 - 3 x 7,93
+        assert!(t.shown.iter().any(|(s, _)| s.contains("€ 26,21")), "{:?}", t.shown.iter().map(|x| &x.0).collect::<Vec<_>>());
+        let today = chrono::Local::now().date_naive();
+        let before = t.store.retail_sales(today, today).unwrap().len();
+        t.click("Chiudi vendita");
+        assert_eq!(t.store.retail_sales(today, today).unwrap().len(), before + 1);
+        assert!(t.st.cart.is_empty());
+        assert!(t.shown.iter().any(|(s, _)| s.contains("Scontrino vuoto")));
+
+        // registratore manuale: chiede gli estremi del documento, si rimanda
+        t.click("Più tardi");
+        // articolo con varianti: la riga entra, ma si chiude solo dopo aver scelto la variante
+        t.click("Maglia da lavoro");
+        t.click("Contanti esatti");
+        assert!(t.shown.iter().any(|(s, _)| s.contains("Scegliere la variante")));
+        t.click("Chiudi vendita");
+        assert_eq!(t.store.retail_sales(today, today).unwrap().len(), before + 1);
+        t.st.cart[0].variant = "M/Blu".into();
+        t.click("Chiudi vendita");
+        assert_eq!(t.store.retail_sales(today, today).unwrap().len(), before + 2);
+    }
+
     #[test]
     fn sale_to_register_end_to_end() {
         let s = openfatt_store::Store::open_in_memory().unwrap();
@@ -1145,45 +1802,4 @@ mod tests {
         assert_eq!(done.retail.unwrap().rt_status, RtStatus::Simulated);
         let _ = std::fs::remove_dir_all(dir);
     }
-}
-
-/// Tastiera per schermi touch: categorie in alto, un tasto grande per articolo.
-fn touch_keys(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, vats: &[VatCode]) {
-    let id = ui.make_persistent_id("touch_cat");
-    let mut cat: String = ui.data_mut(|d| d.get_temp(id)).unwrap_or_default();
-    let products: Vec<Product> = cx.store.products_page("", false, 2000).unwrap_or_default().into_iter().filter(|p| p.price > Decimal::ZERO).collect();
-    let mut cats: Vec<String> = products.iter().map(|p| p.category.split('>').next().unwrap_or("").trim().to_string()).filter(|c| !c.is_empty()).collect();
-    cats.sort();
-    cats.dedup();
-    if cat.is_empty() {
-        cat = cats.first().cloned().unwrap_or_default();
-    }
-    ui.horizontal_wrapped(|ui| {
-        for c in &cats {
-            let sel = *c == cat;
-            if ui.add(egui::Button::new(RichText::new(c).size(16.0)).selected(sel).min_size(egui::vec2(96.0, 40.0))).clicked() {
-                cat = c.clone();
-            }
-        }
-    });
-    egui::ScrollArea::vertical().id_salt("touch_keys").max_height(230.0).show(ui, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            for p in products.iter().filter(|p| cats.is_empty() || p.category.split('>').next().unwrap_or("").trim() == cat).take(60) {
-                let (g, _) = gross_price(p, vats);
-                let label = format!("{}\n€ {}", super::widgets::truncate(&p.description, 22), eur(g));
-                if ui.add(egui::Button::new(RichText::new(label).size(15.0)).min_size(egui::vec2(132.0, 64.0)).wrap()).clicked() {
-                    if p.variants.is_empty() {
-                        pin_product(st, cx.msgs, p);
-                        add_product(st, p, vats);
-                        if st.party.is_some() {
-                            reprice_cart(cx.store, st);
-                        }
-                    } else {
-                        cx.msgs.warn("Articolo con varianti: leggere il codice a barre della variante");
-                    }
-                }
-            }
-        });
-    });
-    ui.data_mut(|d| d.insert_temp(id, cat));
 }
