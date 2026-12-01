@@ -4,6 +4,10 @@
 
 Scritto in Rust, applicazione desktop nativa per Windows. Licenza **AGPL-3.0-or-later**.
 
+openFatt è gratuito e open source. Se ti è utile, puoi sostenerne lo sviluppo con una donazione su Ko-fi:
+
+[![ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/P4P02BM5IS)
+
 > Stato: versione 0.1, in sviluppo. Tutte le funzioni hanno test automatici e i file fiscali sono validati con gli schemi ufficiali, ma il programma **non è ancora stato usato in produzione** (vedi «Cosa non è ancora verificato»). Prima di usarlo per dati veri, provarlo su un archivio dimostrativo e tenere le copie di sicurezza.
 
 ![Scrivania](design/risultato/1-scrivania.png)
