@@ -695,6 +695,11 @@ pub fn status_bar(ui: &mut Ui, store: Option<&Store>, pec_busy: Option<&str>, pe
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.label(small(&format!("openFatt {}", env!("CARGO_PKG_VERSION"))));
+            // sostegno allo sviluppo: sempre visibile, discreto
+            let kofi = RichText::new(format!("{} Sostieni openFatt", icon::HEART)).size(12.0).color(Color32::from_rgb(0xd9, 0x3f, 0x5c));
+            if ui.add(egui::Label::new(kofi).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(format!("openFatt è gratuito: se ti è utile puoi sostenerne lo sviluppo con una donazione su Ko-fi ({})", crate::services::KOFI_URL)).clicked() {
+                crate::services::open_kofi();
+            }
             // esito dell'ultimo comando: nella barra di stato, lontano dai pulsanti
             if let Some(m) = msg {
                 super::Msgs::status_pill(ui, m);

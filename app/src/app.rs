@@ -811,6 +811,9 @@ impl OpenFattApp {
                         ui.spacing_mut().item_spacing.y = 2.0;
                         ui.label(theme::bold("openFatt").size(28.0));
                         ui.label(theme::muted("Fatturazione, fatture elettroniche, magazzino e vendita al banco. Software libero.").size(15.0));
+                        if ui.add(egui::Label::new(egui::RichText::new(format!("{}  Sostieni lo sviluppo su Ko-fi", theme::icon::HEART)).size(13.0).color(egui::Color32::from_rgb(0xd9, 0x3f, 0x5c))).sense(egui::Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(services::KOFI_URL).clicked() {
+                            services::open_kofi();
+                        }
                     });
                 });
                 ui.add_space(28.0);

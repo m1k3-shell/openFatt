@@ -63,3 +63,19 @@ Provando la 0.1.17 sul PC dopo l'aggiornamento automatico sono emerse due cose, 
 - **Pulsanti sulle barre chiare**: nella barra delle righe selezionate degli elenchi i pulsanti si distinguevano poco dallo sfondo. Ora hanno il fondo bianco e un bordo più deciso nel colore della sezione, in tutto il programma.
 
 Test automatici: 283. Collaudo e validazione XSD superati.
+
+## Preventivo, acconto e saldo come li usa il cliente; link Ko-fi (0.1.19)
+
+Nota del cliente: preventivo «maglia» da € 20, fattura d'acconto da € 5, poi fattura di saldo (una fattura normale) che riprende il preventivo e detrae l'acconto.
+
+| Voce | Stato | Cosa c'è |
+|---|---|---|
+| *Includi documenti* nella fattura d'acconto | completato | Prima, creando la fattura d'acconto da *Nuovo* o da Opzioni, il pulsante spariva. Ora c'è: propone i preventivi e gli ordini del cliente; si sceglie quello su cui è l'acconto e si scrive l'importo (in euro o in percentuale). La riga diventa «Acconto su preventivo n. … del …», divisa per aliquota IVA come nel preventivo. |
+| Saldo con preventivo e acconto | completato | Nella fattura di saldo *Includi documenti* mostra **sia il preventivo sia la fattura d'acconto**; accanto all'acconto c'è scritto su quale preventivo è stato fatto e quanto resta da detrarre. Includendo il preventivo il documento riporta: <br>• «Rif. Preventivo n. … del …»; <br>• le righe del preventivo (maglia € 20); <br>• «Acconto rif. fattura n. … del …» a −€ 5 con la stessa IVA. <br>Il totale netto è già 15 + IVA, e poi si aggiungono le altre righe. |
+| Solo l'acconto selezionato | completato | Se si seleziona soltanto la fattura d'acconto, compare un messaggio di errore: è un acconto sul preventivo, quindi va selezionato il preventivo, che porta con sé l'acconto. Selezionando entrambi, l'acconto si detrae una volta sola. |
+| Link Ko-fi nel programma | completato | «♥ Sostieni openFatt» in fondo a destra nella barra di stato, un pulsante uguale in Opzioni e un link nella schermata di benvenuto. Aprono https://ko-fi.com/P4P02BM5IS nel browser. |
+
+**Verifiche**:
+- 284 test automatici, tutti superati. Il nuovo test rifà il percorso del cliente: preventivo 20, acconto 5, solo acconto → errore, saldo a 15 di imponibile e 3,30 di IVA, preventivo con acconto → stesso risultato.
+- Collaudo completo superato e 11 fatture elettroniche valide contro lo schema.
+- Catture controllate a vista: *Includi documenti* nella fattura d'acconto (preventivo da € 24,40 e campo per l'importo); *Includi documenti* nel saldo (DDT, preventivo e acconto con «da detrarre: € 5,00»); barra di stato con «Sostieni openFatt».

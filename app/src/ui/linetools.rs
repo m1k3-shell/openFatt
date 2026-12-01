@@ -48,6 +48,10 @@ pub struct IncludeState {
     loaded: bool,
     list: Vec<openfatt_store::Includable>,
     checked: Vec<bool>,
+    /// Fattura d'acconto: preventivo scelto, importo e se è una percentuale.
+    chosen: Option<usize>,
+    amount: String,
+    percent: bool,
 }
 
 /// Dialogo delle fatture d'acconto da detrarre.
@@ -187,9 +191,13 @@ impl Tools {
     /// collegate a quelle di origine e gli acconti detratti.
     fn include_dialog(&mut self, ctx: &egui::Context, store: &Store, doc: &mut Document, msgs: &mut Msgs) -> bool {
         let Some(st) = &mut self.include else { return false };
+        let acconto = doc.kind == DocKind::DownPaymentInvoice;
         if !st.loaded {
             st.list = store.includable_documents(doc).unwrap_or_default();
             st.checked = vec![true; st.list.len()];
+            // fattura d'acconto: un solo preventivo, proposto se è l'unico
+            st.chosen = if st.list.len() == 1 { Some(0) } else { None };
+            st.percent = false;
             st.loaded = true;
         }
         let mut close = false;
@@ -197,10 +205,28 @@ impl Tools {
         let mut show_all = false;
         let who = if doc.kind.is_purchase() { "fornitore" } else { "cliente" };
         egui::Window::new(format!("{}  Includi documenti", icon::FILE_PLUS)).collapsible(false).default_width(620.0).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
-            ui.label(RichText::new(format!("Documenti di {} ancora da riprendere in {}: le righe restano collegate al documento di origine, che risulta evaso; le fatture d'acconto si detraggono.", doc.party.display_name(), doc.kind.label().to_lowercase())).color(GRAY));
+            if acconto {
+                ui.label(RichText::new(format!("Preventivi e ordini di {}: si sceglie quello su cui è l'acconto e se ne indica l'importo. La riga sarà \"Acconto su preventivo n. ... del ...\"; nella fattura di saldo, scegliendo il preventivo, l'acconto si detrae da solo.", doc.party.display_name())).color(GRAY));
+            } else {
+                ui.label(RichText::new(format!("Documenti di {} ancora da riprendere in {}: le righe restano collegate al documento di origine, che risulta evaso; le fatture d'acconto si detraggono. Per un acconto su un preventivo si sceglie il preventivo, che porta con sé l'acconto.", doc.party.display_name(), doc.kind.label().to_lowercase())).color(GRAY));
+            }
             ui.add_space(6.0);
             if st.list.is_empty() {
-                ui.label(theme::medium(format!("Nessun documento in sospeso per questo {}.", who)));
+                ui.label(theme::medium(if acconto { format!("Nessun preventivo o ordine aperto per questo {}.", who) } else { format!("Nessun documento in sospeso per questo {}.", who) }));
+            } else if acconto {
+                for (i, x) in st.list.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.radio_value(&mut st.chosen, Some(i), theme::medium(x.title()));
+                        ui.label(format!("€ {}", eur(x.total)));
+                    });
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label("Acconto");
+                    ui.add(egui::TextEdit::singleline(&mut st.amount).desired_width(90.0).hint_text("es. 5"));
+                    ui.radio_value(&mut st.percent, false, "€ (imponibile)");
+                    ui.radio_value(&mut st.percent, true, "%");
+                });
             } else {
                 ui.horizontal(|ui| {
                     if ui.small_button("Tutti").clicked() {
@@ -216,6 +242,7 @@ impl Tools {
                             ui.checkbox(&mut st.checked[i], theme::medium(x.title()));
                             ui.label(format!("€ {}", eur(x.total)));
                             let what = match x.down_payment {
+                                Some(r) if !x.note.is_empty() => format!("{}, da detrarre: € {}", x.note, eur(r)),
                                 Some(r) => format!("acconto da detrarre: € {}", eur(r)),
                                 None if x.partial => format!("{} righe ancora da riprendere (evaso in parte)", x.open_lines),
                                 None => format!("{} righe da riprendere", x.open_lines),
@@ -228,6 +255,25 @@ impl Tools {
             }
             ui.add_space(8.0);
             ui.horizontal(|ui| {
+                if acconto {
+                    let amount = parse_dec(&st.amount).filter(|v| *v > Decimal::ZERO);
+                    if theme::primary_enabled(ui, st.chosen.is_some() && amount.is_some(), icon::HAND_COINS, "Crea l'acconto").clicked() {
+                        if let (Some(i), Some(v)) = (st.chosen, amount) {
+                            match store.fill_down_payment(doc, st.list[i].id, v, st.percent) {
+                                Ok(()) => {
+                                    msgs.ok(format!("Acconto su {}", st.list[i].title()));
+                                    changed = true;
+                                    close = true;
+                                }
+                                Err(e) => msgs.err(e.to_string()),
+                            }
+                        }
+                    }
+                    if theme::button(ui, icon::X, "Chiudi").clicked() {
+                        close = true;
+                    }
+                    return;
+                }
                 let ids: Vec<i64> = st.list.iter().zip(st.checked.iter()).filter(|(_, c)| **c).map(|(x, _)| x.id).collect();
                 if theme::primary_enabled(ui, !ids.is_empty(), icon::FILE_PLUS, &format!("Includi ({})", ids.len())).clicked() {
                     match store.include_documents(doc, &ids) {
