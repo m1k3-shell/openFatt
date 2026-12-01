@@ -32,6 +32,8 @@ pub struct Tools {
     pub percent: Option<(String, String)>,
     pub recurring: Option<Recurrence>,
     pub attachments: Option<Attachments>,
+    /// Note fissate al documento.
+    pub pin_notes: Option<super::pinned::NotesDialog>,
     /// Nota di credito: scelta della fattura da stornare (e delle righe).
     pub credit: Option<CopyState>,
     /// Fattura di saldo: fatture d'acconto da detrarre.
@@ -86,6 +88,11 @@ impl Tools {
         if let Some(a) = &mut self.attachments {
             if !a.show(ctx, store, msgs) {
                 self.attachments = None;
+            }
+        }
+        if let Some(n) = &mut self.pin_notes {
+            if !n.show(ctx, store, msgs) {
+                self.pin_notes = None;
             }
         }
         if changed {

@@ -100,6 +100,8 @@ pub struct OpenFattApp {
     badges: ui::shell::Badges,
     search: ui::shell::Search,
     composer: ui::mail::Composer,
+    /// Avvisi delle note fissate.
+    pins: ui::pinned::Alerts,
     labels: ui::print::LabelDialog,
     mail_tx: Sender<MailJobResult>,
     mail_rx: Receiver<MailJobResult>,
@@ -157,6 +159,7 @@ impl OpenFattApp {
             badges: Default::default(),
             search: Default::default(),
             composer: Default::default(),
+            pins: Default::default(),
             labels: Default::default(),
             mail_tx,
             mail_rx,
@@ -294,6 +297,21 @@ impl OpenFattApp {
                     "utenti" => {
                         app.settings = ui::settings::State::on_users_tab();
                         Some(Screen::Settings)
+                    }
+                    // un soggetto o un articolo preciso (collaudi delle note fissate)
+                    x if x.starts_with("note-cliente:") => {
+                        if let Ok(id) = x.trim_start_matches("note-cliente:").parse::<i64>() {
+                            let name = app.store.as_ref().and_then(|s| s.party(id).ok().flatten()).map(|p| p.display_name()).unwrap_or_default();
+                            app.parties.open_pin_notes(id, &name);
+                        }
+                        Some(Screen::Parties(PartyRole::Customer))
+                    }
+                    x if x.starts_with("cliente:") || x.starts_with("articolo:") => {
+                        let (what, id) = x.split_once(':').unwrap_or_default();
+                        if let Ok(id) = id.parse::<i64>() {
+                            app.nav.push(if what == "cliente" { Nav::FindParty(PartyRole::Customer, id, String::new()) } else { Nav::FindProduct(id, String::new()) });
+                        }
+                        None
                     }
                     x if x.starts_with("doc:") => {
                         if let Ok(id) = x.trim_start_matches("doc:").parse::<i64>() {
@@ -445,6 +463,7 @@ impl OpenFattApp {
 
     /// Chiude l'archivio aperto: copia di sicurezza del giorno e fine della sessione.
     fn close_store(&mut self) {
+        self.pins.clear();
         // scrivania e aspetto modificati negli ultimi istanti
         if let Some(s) = self.store.as_ref().filter(|_| !self.needs_login) {
             self.home.flush(s);
@@ -493,6 +512,7 @@ impl OpenFattApp {
     }
 
     fn reset_states(&mut self) {
+        self.pins.clear();
         self.home = Default::default();
         self.parties = Default::default();
         self.products = Default::default();
@@ -649,6 +669,7 @@ impl OpenFattApp {
                                     Ok(None) => {}
                                     Err(e) => self.msgs.err(e.to_string()),
                                 }
+                                self.msgs.pin("document", id, ed.doc.title());
                                 self.editor = Some(ed);
                                 self.screen = Screen::Editor;
                             }
@@ -1100,6 +1121,11 @@ impl eframe::App for OpenFattApp {
         }
         self.handle_nav();
         self.msgs.show(ctx);
+        let pins = std::mem::take(&mut self.msgs.pins);
+        if let Some(store) = self.store.as_ref().filter(|_| !self.needs_login) {
+            self.pins.push(pins);
+            self.pins.show(ctx, store, &mut self.msgs);
+        }
 
         // scorciatoie
         if self.store.is_some() {

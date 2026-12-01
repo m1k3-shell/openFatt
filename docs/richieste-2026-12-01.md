@@ -79,3 +79,20 @@ Nota del cliente: preventivo «maglia» da € 20, fattura d'acconto da € 5, p
 - 284 test automatici, tutti superati. Il nuovo test rifà il percorso del cliente: preventivo 20, acconto 5, solo acconto → errore, saldo a 15 di imponibile e 3,30 di IVA, preventivo con acconto → stesso risultato.
 - Collaudo completo superato e 11 fatture elettroniche valide contro lo schema.
 - Catture controllate a vista: *Includi documenti* nella fattura d'acconto (preventivo da € 24,40 e campo per l'importo); *Includi documenti* nel saldo (DDT, preventivo e acconto con «da detrarre: € 5,00»); barra di stato con «Sostieni openFatt».
+
+## Note fissate
+
+Richiesta: fissare una nota a un fornitore, cliente, articolo o documento. La nota deve comparire ben visibile ogni volta che lo si apre, con la scelta fra «Ok, visionato» e «Continua segnalazione».
+
+| Voce | Stato | Cosa c'è |
+|---|---|---|
+| Scrivere la nota | completato | C'è un pulsante **Nota fissata** accanto ad *Allegati* nella scheda di clienti e fornitori, degli articoli e nella barra di ogni documento. Quando ci sono note attive il pulsante diventa giallo e mostra quante sono. Nella finestra si scrive la nota e la si può correggere, riattivare o eliminare. Le note già viste restano in grigio, con chi le ha viste e quando. |
+| L'avviso | completato | Al centro dello schermo compare un foglietto giallo con il fondo scurito, che porta il nome della cosa e il testo di ogni nota attiva. Ogni nota ha i suoi due pulsanti. Finché non si risponde, il resto del programma non riceve clic. <br>• **Ok, visionato**: la nota non compare più, per nessun utente, ma resta nell'elenco. <br>• **Continua segnalazione**: l'avviso si chiude e la nota ricompare la volta dopo. |
+| Quando compare | completato | L'avviso compare: <br>• scegliendo il cliente o fornitore nell'elenco, o aprendolo dalla ricerca generale; <br>• scegliendo l'articolo nell'elenco; <br>• aprendo un documento; <br>• scegliendo quel cliente in un documento; <br>• aggiungendo quell'articolo alle righe (da *Prodotti* o con il codice a barre), una volta per documento. <br>Non ricompare quando la scheda si ricarica da sola dopo un salvataggio. |
+| Archivio | completato | Le note stanno in una tabella propria, quindi si possono aggiungere anche ai documenti già emessi. Eliminando un soggetto, un articolo o un documento si eliminano anche le sue note. Il nuovo archivio di inizio anno tiene quelle di soggetti e articoli. |
+
+**Verifiche**:
+- 286 test automatici, tutti superati. I nuovi provano due cose: <br>• nell'archivio la nota resta attiva finché non è visionata, si riattiva, si corregge e sparisce con il soggetto o il documento eliminato, senza mescolarsi fra cose diverse con lo stesso numero; <br>• sull'interfaccia, premendo davvero i pulsanti, «Ok, visionato» spegne la nota e «Continua segnalazione» la lascia attiva e la fa ricomparire. 
+- Il test sull'interfaccia ha trovato un difetto, ora corretto: il suggerimento che compariva passando sopra i pulsanti dell'avviso prendeva il clic.
+- Collaudo completo superato.
+- Catture controllate a vista: avviso con due note sul cliente, avviso sull'articolo e sul documento, finestra delle note con una nota attiva e una visionata, pulsanti nelle barre.

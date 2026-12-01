@@ -29,6 +29,9 @@ pub struct State {
     panel_gen: u64,
     panel_tab: u8,
     related: Option<Related>,
+    /// Note fissate: finestra aperta e ultimo soggetto di cui si è mostrato l'avviso.
+    pin_notes: Option<super::pinned::NotesDialog>,
+    pin_seen: Option<i64>,
 }
 
 /// Finestra dei documenti e dei pagamenti collegati a un cliente o fornitore.
@@ -45,7 +48,7 @@ struct Related {
 
 impl Default for State {
     fn default() -> Self {
-        State { new_rule: None, search: String::new(), selected: None, editing: None, confirm_delete: None, show_inactive: false, grid: Grid::new("soggetti"), data: Default::default(), bulk: None, attachments: None, panel: None, panel_dirty: false, panel_gen: 0, panel_tab: 0, related: None }
+        State { new_rule: None, search: String::new(), selected: None, editing: None, confirm_delete: None, show_inactive: false, grid: Grid::new("soggetti"), data: Default::default(), bulk: None, attachments: None, panel: None, panel_dirty: false, panel_gen: 0, panel_tab: 0, related: None, pin_notes: None, pin_seen: None }
     }
 }
 
@@ -67,6 +70,15 @@ impl State {
         self.editing = None;
         self.panel = None;
         self.panel_dirty = false;
+        // aperto dalla ricerca: le note fissate si mostrano di nuovo
+        self.pin_seen = None;
+    }
+
+    /// Collaudi: apre la finestra delle note fissate del soggetto, senza l'avviso.
+    pub fn open_pin_notes(&mut self, id: i64, title: &str) {
+        self.focus(id, "");
+        self.pin_seen = Some(id);
+        self.pin_notes = Some(super::pinned::NotesDialog::new("party", id, title));
     }
 }
 
@@ -254,6 +266,11 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, role: PartyRole) {
     if let Some(a) = &mut st.attachments {
         if !a.show(ui.ctx(), cx.store, cx.msgs) {
             st.attachments = None;
+        }
+    }
+    if let Some(n) = &mut st.pin_notes {
+        if !n.show(ui.ctx(), cx.store, cx.msgs) {
+            st.pin_notes = None;
         }
     }
     if let Some(id) = st.confirm_delete {
@@ -463,6 +480,13 @@ fn side_panel(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, role: PartyRole) 
         st.panel_dirty = false;
     }
     st.panel_gen = gen;
+    // note fissate: si mostrano quando si sceglie un soggetto, non a ogni ricaricamento
+    if !new_unsaved && wanted != st.pin_seen {
+        st.pin_seen = wanted;
+        if let Some(p) = &st.panel {
+            cx.msgs.pin("party", p.id, p.display_name());
+        }
+    }
     let Some(mut p) = st.panel.take() else {
         ui.centered_and_justified(|ui| {
             ui.label(theme::muted(if role == PartyRole::Supplier { "Seleziona un fornitore dall'elenco" } else { "Seleziona un cliente dall'elenco" }));
@@ -479,6 +503,9 @@ fn side_panel(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, role: PartyRole) 
                 let n = cx.store.attachments("party", p.id).map(|a| a.len()).unwrap_or(0);
                 if theme::button(ui, icon::PAPERCLIP, &if n > 0 { format!("Allegati ({})", n) } else { "Allegati...".to_string() }).clicked() {
                     st.attachments = Some(super::linetools::Attachments::new("party", p.id, p.display_name()));
+                }
+                if super::pinned::button(ui, cx.store, "party", p.id) {
+                    st.pin_notes = Some(super::pinned::NotesDialog::new("party", p.id, p.display_name()));
                 }
                 egui::menu::menu_custom_button(ui, theme::button_widget(icon::PLUS, "Nuovo Doc."), |ui| {
                     let kinds: &[DocKind] = if role == PartyRole::Supplier {

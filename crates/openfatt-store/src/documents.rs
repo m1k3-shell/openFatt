@@ -853,6 +853,7 @@ impl Store {
         self.conn().execute("DELETE FROM einvoices WHERE document_id = ?1 AND direction = 'OUT' AND status IN ('DA_INVIARE')", [id])?;
         self.conn().execute("UPDATE einvoices SET document_id = NULL WHERE document_id = ?1", [id])?;
         self.conn().execute("DELETE FROM documents WHERE id = ?1", [id])?;
+        self.drop_pinned_notes("document", id)?;
         self.audit("document", id, "delete", &doc.title())?;
         tx.commit()?;
         Ok(())

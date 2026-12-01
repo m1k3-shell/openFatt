@@ -144,6 +144,7 @@ impl Store {
             )));
         }
         self.conn().execute("DELETE FROM parties WHERE id = ?1", [id])?;
+        self.drop_pinned_notes("party", id)?;
         self.audit("party", id, "delete", "")?;
         Ok(())
     }

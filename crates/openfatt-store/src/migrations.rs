@@ -454,6 +454,21 @@ pub(crate) const MIGRATIONS: &[&str] = &[
         cash_entry_id INTEGER REFERENCES cash_entries(id) ON DELETE SET NULL
     );
     "#,
+    // note fissate su soggetti, articoli e documenti
+    r#"
+    CREATE TABLE pinned_notes(
+        id INTEGER PRIMARY KEY,
+        entity TEXT NOT NULL,
+        entity_id INTEGER NOT NULL,
+        text TEXT NOT NULL,
+        active INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL,
+        created_by TEXT NOT NULL DEFAULT '',
+        seen_at TEXT NOT NULL DEFAULT '',
+        seen_by TEXT NOT NULL DEFAULT ''
+    );
+    CREATE INDEX ix_pinned_notes ON pinned_notes(entity, entity_id);
+    "#,
 ];
 
 pub fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
