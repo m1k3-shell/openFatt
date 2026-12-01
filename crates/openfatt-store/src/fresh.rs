@@ -110,6 +110,7 @@ impl Store {
             }
             fresh.conn().execute("UPDATE card_moves SET document_id = NULL", [])?;
             fresh.conn().execute("DELETE FROM attachments WHERE entity = 'document'", [])?;
+            fresh.conn().execute("DELETE FROM pinned_notes WHERE entity = 'document'", [])?;
             tx.commit()?;
         }
         let mut report = FreshReport { open_dues, ..Default::default() };

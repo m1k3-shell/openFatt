@@ -21,6 +21,7 @@ pub mod linetools;
 pub mod ledger;
 pub mod mail;
 pub mod parties;
+pub mod pinned;
 pub mod payments;
 pub mod pricelists;
 pub mod print;
@@ -66,9 +67,17 @@ pub struct Msgs {
     pub list: Vec<Msg>,
     /// messaggio lungo da mostrare in una finestra (es. elenco errori)
     pub dialog: Option<(String, String)>,
+    /// Cose appena aperte di cui mostrare le note fissate.
+    pub pins: Vec<pinned::PinRequest>,
 }
 
 impl Msgs {
+    /// Chiede di mostrare le note fissate di un soggetto, articolo o documento appena aperto.
+    pub fn pin(&mut self, entity: &'static str, id: i64, title: impl Into<String>) {
+        if id > 0 {
+            self.pins.push(pinned::PinRequest { entity, id, title: title.into() });
+        }
+    }
     pub fn ok(&mut self, t: impl Into<String>) {
         self.list.push(Msg { kind: MsgKind::Ok, text: t.into(), at: Instant::now() });
     }

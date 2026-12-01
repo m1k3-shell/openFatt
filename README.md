@@ -53,6 +53,7 @@ openFatt è gratuito e open source. Se ti è utile, puoi sostenerne lo sviluppo 
 - **Documenti ricorrenti** (canoni, abbonamenti) con il periodo nelle descrizioni.
 - **Valuta estera** con cambio e controvalore in euro; agenti e provvigioni per documento, articolo o categoria.
 - Allegati ai documenti, anche acquisiti con lo scanner.
+- **Note fissate** su clienti, fornitori, articoli e documenti (pulsante *Nota fissata* accanto ad *Allegati*). La nota compare ben visibile al centro dello schermo ogni volta che si apre la scheda o il documento, quando si sceglie quel cliente in un documento o si aggiunge quell'articolo alle righe. Con «Ok, visionato» non compare più (resta nell'elenco con chi l'ha vista e quando, e si può riattivare); con «Continua segnalazione» ricompare la volta dopo.
 
 **Fattura elettronica**
 - FatturaPA 1.2.3 con oltre 40 controlli preventivi (codici di errore dello SdI), invio e ricezione via PEC, notifiche e stati, fatture passive (anche `.p7m`), PDF leggibile, firma digitale CAdES-BES con smart card, token o file `.pfx`.
@@ -221,7 +222,7 @@ Al primo avvio si crea un archivio vuoto oppure un **archivio dimostrativo** con
 
 ## Verifiche
 
-- **284 test automatici** (`cargo test --workspace`), tra cui gli esempi numerici dell'Elenco controlli SdI, la rilettura degli esempi ufficiali FatturaPA e delle notifiche SdI, il percorso completo sull'archivio dimostrativo, il ciclo SdI simulato con le notifiche ufficiali di esempio (scarto, mancata consegna, rifiuto della PA), la riconciliazione da estratti conto camt.053 sintetici.
+- **286 test automatici** (`cargo test --workspace`), tra cui gli esempi numerici dell'Elenco controlli SdI, la rilettura degli esempi ufficiali FatturaPA e delle notifiche SdI, il percorso completo sull'archivio dimostrativo, il ciclo SdI simulato con le notifiche ufficiali di esempio (scarto, mancata consegna, rifiuto della PA), la riconciliazione da estratti conto camt.053 sintetici.
 - **Collaudo completo** (`cargo test -p openfatt collaudo -- --nocapture`): percorre tutte le funzioni (righe speciali, valuta, dichiarazione d'intento, NSO, produzione, distinte bancarie, LIPE, agenti, statistiche, ricorrenti, carte, negozio online, utenti e blocchi, fine anno, conservazione, interscambio, copie di sicurezza) e salva i file prodotti in `target/collaudo` con un rapporto.
 - I file prodotti sono **validi contro gli schemi ufficiali**: fatture elettroniche (`tools/valida-xsd.ps1`, schema VFPR12 1.2.3), bonifici e SDD CBI (`tools/valida-cbi.ps1`), Comunicazione LIPE (`tools/valida-lipe.ps1`).
 - Codici a barre riletti con un decodificatore indipendente (ZXing); firme verificate con il validatore di .NET.

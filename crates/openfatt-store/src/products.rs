@@ -334,6 +334,7 @@ impl Store {
             return Err(StoreError::Invalid("L'articolo ha movimenti o righe di documento: si può solo disattivare".into()));
         }
         self.conn().execute("DELETE FROM products WHERE id = ?1", [id])?;
+        self.drop_pinned_notes("product", id)?;
         self.audit("product", id, "delete", "")?;
         Ok(())
     }
