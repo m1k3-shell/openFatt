@@ -36,6 +36,18 @@ pub struct Tools {
     pub credit: Option<CopyState>,
     /// Fattura di saldo: fatture d'acconto da detrarre.
     pub down: Option<DownState>,
+    /// Documenti in sospeso del cliente da includere (preventivi, ordini, DDT, acconti).
+    pub include: Option<IncludeState>,
+    /// Fattura d'acconto da un preventivo o un ordine: importo e se è una percentuale.
+    pub down_payment: Option<(String, bool)>,
+}
+
+/// Dialogo "Includi documenti": documenti in sospeso del soggetto, con la spunta.
+#[derive(Default)]
+pub struct IncludeState {
+    loaded: bool,
+    list: Vec<openfatt_store::Includable>,
+    checked: Vec<bool>,
 }
 
 /// Dialogo delle fatture d'acconto da detrarre.
@@ -59,6 +71,7 @@ impl Tools {
         let mut changed = false;
         changed |= self.reverse_line_dialog(ctx, doc, msgs);
         changed |= self.target_total_dialog(ctx, doc, msgs);
+        changed |= self.include_dialog(ctx, store, doc, msgs);
         changed |= self.copy_dialog(ctx, store, doc, msgs);
         changed |= self.credit_dialog(ctx, store, doc, msgs);
         changed |= self.down_dialog(ctx, store, doc, msgs);
@@ -170,6 +183,80 @@ impl Tools {
         changed
     }
 
+    /// Documenti in sospeso del cliente o fornitore: si spuntano e si includono, con le righe
+    /// collegate a quelle di origine e gli acconti detratti.
+    fn include_dialog(&mut self, ctx: &egui::Context, store: &Store, doc: &mut Document, msgs: &mut Msgs) -> bool {
+        let Some(st) = &mut self.include else { return false };
+        if !st.loaded {
+            st.list = store.includable_documents(doc).unwrap_or_default();
+            st.checked = vec![true; st.list.len()];
+            st.loaded = true;
+        }
+        let mut close = false;
+        let mut changed = false;
+        let mut show_all = false;
+        let who = if doc.kind.is_purchase() { "fornitore" } else { "cliente" };
+        egui::Window::new(format!("{}  Includi documenti", icon::FILE_PLUS)).collapsible(false).default_width(620.0).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+            ui.label(RichText::new(format!("Documenti di {} ancora da riprendere in {}: le righe restano collegate al documento di origine, che risulta evaso; le fatture d'acconto si detraggono.", doc.party.display_name(), doc.kind.label().to_lowercase())).color(GRAY));
+            ui.add_space(6.0);
+            if st.list.is_empty() {
+                ui.label(theme::medium(format!("Nessun documento in sospeso per questo {}.", who)));
+            } else {
+                ui.horizontal(|ui| {
+                    if ui.small_button("Tutti").clicked() {
+                        st.checked.iter_mut().for_each(|c| *c = true);
+                    }
+                    if ui.small_button("Nessuno").clicked() {
+                        st.checked.iter_mut().for_each(|c| *c = false);
+                    }
+                });
+                egui::ScrollArea::vertical().id_salt("include_docs").max_height(360.0).show(ui, |ui| {
+                    egui::Grid::new("include_grid").num_columns(3).striped(true).spacing([14.0, 6.0]).show(ui, |ui| {
+                        for (i, x) in st.list.iter().enumerate() {
+                            ui.checkbox(&mut st.checked[i], theme::medium(x.title()));
+                            ui.label(format!("€ {}", eur(x.total)));
+                            let what = match x.down_payment {
+                                Some(r) => format!("acconto da detrarre: € {}", eur(r)),
+                                None if x.partial => format!("{} righe ancora da riprendere (evaso in parte)", x.open_lines),
+                                None => format!("{} righe da riprendere", x.open_lines),
+                            };
+                            ui.label(RichText::new(what).color(GRAY));
+                            ui.end_row();
+                        }
+                    });
+                });
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let ids: Vec<i64> = st.list.iter().zip(st.checked.iter()).filter(|(_, c)| **c).map(|(x, _)| x.id).collect();
+                if theme::primary_enabled(ui, !ids.is_empty(), icon::FILE_PLUS, &format!("Includi ({})", ids.len())).clicked() {
+                    match store.include_documents(doc, &ids) {
+                        Ok(rep) => {
+                            msgs.ok(rep.text());
+                            changed = true;
+                            close = true;
+                        }
+                        Err(e) => msgs.err(e.to_string()),
+                    }
+                }
+                if theme::button(ui, icon::MAGNIFYING_GLASS, "Cerca in tutti i documenti...").on_hover_text("Copia righe da qualsiasi documento dell'archivio").clicked() {
+                    show_all = true;
+                    close = true;
+                }
+                if theme::button(ui, icon::X, "Chiudi").clicked() {
+                    close = true;
+                }
+            });
+        });
+        if close {
+            self.include = None;
+        }
+        if show_all {
+            self.copy = Some(Default::default());
+        }
+        changed
+    }
+
     fn copy_dialog(&mut self, ctx: &egui::Context, store: &Store, doc: &mut Document, msgs: &mut Msgs) -> bool {
         let Some(cs) = &mut self.copy else { return false };
         let mut close = false;
@@ -248,7 +335,21 @@ impl Tools {
                         }
                     }
                 } else if !close && theme::button_enabled(ui, cs.doc.is_some() && n > 0, icon::COPY, &format!("Copia {} righe", n)).clicked() {
-                    if let Some(src) = &cs.doc {
+                    // documento che questo può evadere (preventivo, ordine, DDT, arrivo dello
+                    // stesso soggetto): le righe restano collegate, come con "Includi documenti",
+                    // così non si scarica due volte e l'origine risulta evasa
+                    let linkable = cs.doc.as_ref().filter(|s| openfatt_store::source_kinds(doc.kind).contains(&s.kind) && (doc.party_id.is_none() || s.party_id == doc.party_id));
+                    if let Some(src) = linkable {
+                        let idx: Vec<usize> = cs.checked.iter().enumerate().filter(|(_, c)| **c).map(|(i, _)| i).collect();
+                        match store.include_lines(doc, src.id, &idx) {
+                            Ok(k) => {
+                                msgs.ok(format!("{} righe riprese da {}, collegate al documento di origine", k, src.title()));
+                                changed = true;
+                                close = true;
+                            }
+                            Err(e) => msgs.err(e.to_string()),
+                        }
+                    } else if let Some(src) = &cs.doc {
                         let purchase_to_sale = src.kind.is_purchase() != doc.kind.is_purchase();
                         for (l, _) in src.lines.iter().zip(cs.checked.iter()).filter(|(_, c)| **c) {
                             let mut c = openfatt_store::copy_line(l);

@@ -6,6 +6,7 @@ use rust_decimal::Decimal;
 use sha2::{Digest, Sha256};
 
 use openfatt_core::model::{DocKind, DocStatus, Document};
+use openfatt_core::money::round2;
 use openfatt_fatturapa::notify::{Notification, NotificationKind};
 use openfatt_fatturapa::FatturaElettronica;
 
@@ -436,6 +437,12 @@ impl Store {
                     }
                 }
             }
+            // merce già entrata con l'arrivo dello stesso DDT: le righe si collegano all'arrivo
+            // e non caricano di nuovo il magazzino
+            let notes = self.link_goods_receipts(&mut doc, &f.bodies[bi], supplier.id)?;
+            if !notes.is_empty() {
+                doc.internal_notes = notes.join("\n");
+            }
             let dues = std::mem::take(&mut doc.due_dates);
             doc.status = DocStatus::Draft;
             let saved = self.save_document(&doc)?;
@@ -463,6 +470,111 @@ impl Store {
         self.audit("einvoice", einvoice_id, "register", &format!("{:?}", ids))?;
         tx.commit()?;
         Ok(ids)
+    }
+
+    /// Collega le righe della fattura del fornitore agli arrivi merce già registrati per i
+    /// DDT che cita (DatiDDT): stesso fornitore, stesso numero (nel campo "N. DDT fornitore"
+    /// dell'arrivo) e data vicina. Per ogni DDT valgono le righe indicate in
+    /// RiferimentoNumeroLinea (tutte se non ce ne sono); una riga si collega a una riga
+    /// dell'arrivo con lo stesso articolo e quantità ancora da fatturare. Restituisce le note
+    /// per il documento: arrivi collegati, o arrivi aperti del fornitore non citati.
+    pub(crate) fn link_goods_receipts(&self, doc: &mut Document, body: &openfatt_fatturapa::model::Body, supplier_id: i64) -> Result<Vec<String>> {
+        use openfatt_core::model::DocKind;
+        // "DDT 77", "N. 0077", "77": stesso numero
+        let norm = |s: &str| {
+            let t: String = s.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_ascii_uppercase();
+            let mut t = t.as_str();
+            for p in ["DDT", "NR", "N"] {
+                if let Some(rest) = t.strip_prefix(p) {
+                    if rest.starts_with(|c: char| c.is_ascii_digit()) {
+                        t = rest;
+                        break;
+                    }
+                }
+            }
+            t.trim_start_matches('0').to_string()
+        };
+        let f = crate::DocFilter { kinds: vec![DocKind::GoodsReceipt], party_id: Some(supplier_id), status: Some(DocStatus::Issued), ..Default::default() };
+        let receipts: Vec<Document> = self.documents(&f)?.into_iter().filter_map(|s| self.document(s.id).ok()).collect();
+        let mut notes = Vec::new();
+        let mut linked: Vec<i64> = Vec::new();
+        for ddt in &body.dati_generali.ddt {
+            let n = norm(&ddt.numero_ddt);
+            // stesso numero; fra più arrivi con quel numero si sceglie quello con la data più vicina
+            let Some(r) = receipts.iter().filter(|r| !n.is_empty() && norm(&r.external_number) == n && r.date.signed_duration_since(ddt.data_ddt).num_days().abs() <= 15).min_by_key(|r| r.date.signed_duration_since(ddt.data_ddt).num_days().abs()) else { continue };
+            let wanted: Vec<usize> = if ddt.riferimento_numero_linea.is_empty() {
+                (0..doc.lines.len()).collect()
+            } else {
+                body.linee.iter().enumerate().filter(|(_, l)| ddt.riferimento_numero_linea.contains(&l.numero_linea)).map(|(i, _)| i).collect()
+            };
+            let mut hits = 0;
+            for i in wanted {
+                let Some(pid) = doc.lines.get(i).and_then(|l| l.product_id) else { continue };
+                if doc.lines[i].source_line_id.is_some() {
+                    continue;
+                }
+                // riga dell'arrivo con lo stesso articolo e quantità ancora da fatturare
+                let mut target = None;
+                for rl in r.lines.iter().filter(|rl| rl.kind == openfatt_core::model::LineKind::Item && rl.product_id == Some(pid)) {
+                    let residual = rl.qty - self.fulfilled_qty(rl.id)? - doc.lines.iter().filter(|x| x.source_line_id == Some(rl.id)).map(|x| x.qty).sum::<Decimal>();
+                    if residual > Decimal::ZERO {
+                        target = Some((rl.id, residual));
+                        break;
+                    }
+                }
+                let Some((line_id, residual)) = target else { continue };
+                let qty = doc.lines[i].qty;
+                if qty > residual {
+                    // arrivata solo una parte: la parte arrivata si collega all'arrivo, il resto
+                    // carica il magazzino; gli importi restano quelli della fattura
+                    let unit = doc.lines[i].unit_price;
+                    let whole = round2(qty * unit);
+                    let part = round2(residual * unit);
+                    let mut rest = doc.lines[i].clone();
+                    rest.qty = qty - residual;
+                    rest.unit_price = openfatt_core::money::round_dp((whole - part) / rest.qty, 8);
+                    doc.lines[i].qty = residual;
+                    doc.lines.push(rest);
+                    notes.push(format!("{}: la fattura riporta {} ma con il DDT {} ne erano arrivati {}; la differenza carica il magazzino ora.", doc.lines[i].description, qty.normalize(), ddt.numero_ddt, residual.normalize()));
+                }
+                doc.lines[i].source_doc_id = Some(r.id);
+                doc.lines[i].source_line_id = Some(line_id);
+                hits += 1;
+            }
+            if hits > 0 && !linked.contains(&r.id) {
+                linked.push(r.id);
+                notes.push(format!("Merce già caricata con l'arrivo n. {} del {} (DDT {} del {}): righe collegate, il magazzino non si carica di nuovo.", r.number_label(), r.date.format("%d/%m/%Y"), ddt.numero_ddt, ddt.data_ddt.format("%d/%m/%Y")));
+            }
+        }
+        // arrivi del fornitore con merce non ancora fatturata e non citati: non si indovina,
+        // si avvisa
+        if doc.lines.iter().any(|l| l.product_id.is_some() && l.source_line_id.is_none()) {
+            let mut open = Vec::new();
+            for r in receipts.iter().filter(|r| !linked.contains(&r.id)) {
+                let mut pending = false;
+                for rl in r.lines.iter().filter(|rl| rl.kind == openfatt_core::model::LineKind::Item && rl.product_id.is_some()) {
+                    if self.fulfilled_qty(rl.id)? < rl.qty {
+                        pending = true;
+                        break;
+                    }
+                }
+                if pending {
+                    open.push(format!("n. {} del {}", r.number_label(), r.date.format("%d/%m/%Y")));
+                }
+            }
+            if !open.is_empty() {
+                notes.push(format!("Attenzione: ci sono arrivi merce del fornitore non ancora fatturati ({}) e la fattura non cita i loro DDT. Se è la stessa merce, la giacenza va corretta: annullare la fattura registrata e crearla dagli arrivi.", open.join(", ")));
+            }
+        }
+        // fattura già registrata a mano dagli arrivi (stesso numero e data): si avvisa
+        let dup = crate::DocFilter { kinds: vec![DocKind::PurchaseInvoice], party_id: Some(supplier_id), ..Default::default() };
+        for s in self.documents(&dup)? {
+            if s.status != DocStatus::Cancelled && s.date == doc.date && norm(&s.external_number) == norm(&doc.external_number) && !doc.external_number.trim().is_empty() {
+                notes.push(format!("Attenzione: la fattura n. {} del {} di questo fornitore è già registrata (protocollo {}): controllare che non sia un doppione.", doc.external_number, doc.date.format("%d/%m/%Y"), s.number_label));
+                break;
+            }
+        }
+        Ok(notes)
     }
 
     /// Associa la versione firmata (.p7m) a una fattura da inviare. Il contenuto firmato

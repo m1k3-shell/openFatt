@@ -480,7 +480,7 @@ impl Editor {
             if theme::ghost(ui, true, icon::PRINTER, "Stampa").on_hover_text("Anteprima di stampa in PDF").clicked() {
                 self.open_pdf(cx);
             }
-            egui::menu::menu_custom_button(ui, egui::Button::new(format!("{}  Etichette", icon::TAG)).frame(false).min_size(egui::vec2(0.0, 27.0)), |ui| {
+            theme::tool_menu(ui, icon::TAG, "Etichette", |ui| {
                 if ui.button("Etichette degli articoli...").clicked() {
                     ui.close_menu();
                     cx.nav.push(Nav::Labels(crate::printing::document_items(cx.store, &self.doc)));
@@ -502,8 +502,38 @@ impl Editor {
             if !purchase && self.doc.kind.is_fiscal() && !locked && theme::ghost(ui, true, icon::PERCENT, "Rit. acconto").clicked() {
                 self.tab = DocTab::Payment;
             }
-            if can_save && theme::ghost(ui, true, icon::COPY, "Includi doc.").on_hover_text("Copia le righe da un altro documento").clicked() {
-                self.tools.copy = Some(Default::default());
+            // solo per i documenti che possono riprendere preventivi, ordini, DDT, arrivi o acconti
+            let can_include = !openfatt_store::source_kinds(self.doc.kind).is_empty() || openfatt_store::can_deduct_down_payments(self.doc.kind);
+            if can_save && can_include && !self.doc.kind.is_internal() {
+                // documenti in sospeso del cliente o fornitore: il numero si vede sul pulsante
+                let linked = self.doc.lines.iter().filter(|l| l.source_doc_id.is_some()).count();
+                let key = (self.doc.party_id, self.doc.kind, self.doc.id, linked, self.doc.lines.len());
+                let n = if self.doc.party_id.is_some() {
+                    let doc = &self.doc;
+                    *super::memo(ui.ctx(), "includable_count", cx.store.generation(), key, || cx.store.includable_documents(doc).map(|l| l.len()).unwrap_or(0)).0
+                } else {
+                    0
+                };
+                let who = if purchase { "fornitore" } else { "cliente" };
+                let r = if self.doc.party_id.is_none() {
+                    theme::button_enabled(ui, false, icon::FILE_PLUS, "Includi documenti").on_disabled_hover_text(format!("Scegliere prima il {}", who))
+                } else if n > 0 {
+                    theme::primary(ui, icon::FILE_PLUS, &format!("Includi documenti ({})", n)).on_hover_text(format!("{} documenti del {} ancora da riprendere: preventivi, ordini, DDT o acconti da detrarre", n, who))
+                } else {
+                    theme::button(ui, icon::FILE_PLUS, "Includi documenti").on_hover_text(format!("Nessun documento in sospeso per questo {}: si può cercare in tutto l'archivio", who))
+                };
+                if r.clicked() {
+                    self.tools.include = Some(Default::default());
+                }
+            }
+            if saved && matches!(self.doc.kind, DocKind::Quote | DocKind::CustomerOrder) && self.doc.status != DocStatus::Cancelled && theme::button(ui, icon::HAND_COINS, "Fattura d'acconto...").on_hover_text("Fattura d'acconto su questo documento, con il riferimento: si detrae poi nella fattura di saldo").clicked() {
+                self.tools.down_payment = Some(("30".into(), true));
+            }
+            if saved && matches!(self.doc.kind, DocKind::SupplierOrder | DocKind::SupplierQuote) && self.doc.status != DocStatus::Cancelled && !self.fulfillment.0 && theme::primary(ui, icon::PACKAGE, "Arrivo merce").on_hover_text("La merce è arrivata con il DDT del fornitore: crea l'arrivo merce, che carica il magazzino subito, senza aspettare la fattura").clicked() {
+                if let Some(d) = cx.msgs.check(cx.store.transform(&[self.doc.id], DocKind::GoodsReceipt), "") {
+                    cx.msgs.ok("Nuovo arrivo merce: indicare il numero del DDT del fornitore ed emetterlo per caricare il magazzino");
+                    cx.nav.push(Nav::OpenDocument(d.id));
+                }
             }
             if can_save && !openfatt_store::creditable_kinds(self.doc.kind).is_empty() && theme::ghost(ui, true, icon::ARROW_U_UP_LEFT, "Storna fattura...").on_hover_text("Sceglie la fattura da stornare: viene citata nella nota (anche nella fattura elettronica) con le righe da stornare").clicked() {
                 self.tools.credit = Some(Default::default());
@@ -514,12 +544,12 @@ impl Editor {
             if saved && self.doc.status != DocStatus::Cancelled {
                 let targets = self.doc.kind.transform_targets();
                 if self.doc.kind.has_order_state() && !self.fulfillment.0 {
-                    egui::menu::menu_custom_button(ui, egui::Button::new(theme::bold(format!("{}  Concludi ordine", icon::CHECK_CIRCLE))).frame(false).min_size(egui::vec2(0.0, 27.0)), |ui| {
+                    theme::tool_menu(ui, icon::CHECK_CIRCLE, "Concludi ordine", |ui| {
                         for t in targets {
                             if ui.button(t.label()).clicked() {
                                 ui.close_menu();
                                 if let Some(d) = cx.msgs.check(cx.store.transform(&[self.doc.id], *t), "") {
-                                    cx.msgs.ok(format!("Nuovo documento: {}", t.label()));
+                                    cx.msgs.ok(transform_message(&d, *t));
                                     cx.nav.push(Nav::OpenDocument(d.id));
                                 }
                             }
@@ -540,7 +570,7 @@ impl Editor {
                         };
                         if theme::ghost(ui, true, icon::ARROW_RIGHT, label).clicked() {
                             if let Some(d) = cx.msgs.check(cx.store.transform(&[self.doc.id], *t), "") {
-                                cx.msgs.ok(format!("Nuovo documento: {}", t.label()));
+                                cx.msgs.ok(transform_message(&d, *t));
                                 cx.nav.push(Nav::OpenDocument(d.id));
                             }
                         }
@@ -550,7 +580,7 @@ impl Editor {
             if can_fe && !self.dirty && theme::primary(ui, icon::FILE_ARROW_UP, "Fattura elettr.").on_hover_text("Genera la fattura elettronica").clicked() {
                 self.generate_fe(cx);
             }
-            egui::menu::menu_custom_button(ui, egui::Button::new(format!("{}  Altro", icon::DOTS_THREE)).frame(false).min_size(egui::vec2(0.0, 27.0)), |ui| {
+            theme::tool_menu(ui, icon::DOTS_THREE, "Altro", |ui| {
                 if !purchase && self.doc.id != 0 && !self.dirty && self.doc.status != DocStatus::Cancelled && ui.button(format!("{}  Invia per email...", icon::ENVELOPE_SIMPLE)).clicked() {
                     ui.close_menu();
                     match crate::mailer::for_document(cx.store, &self.doc) {
@@ -789,7 +819,8 @@ impl Editor {
             }
             if self.doc.kind.is_purchase() {
                 stack(ui, 116.0, |ui| {
-                    cap(ui, "N. doc. fornitore");
+                    // nell'arrivo merce è il DDT: serve a collegare poi la fattura del fornitore
+                    cap(ui, if self.doc.kind == DocKind::GoodsReceipt { "N. DDT fornitore" } else { "N. doc. fornitore" });
                     changed |= ui.add(egui::TextEdit::singleline(&mut self.doc.external_number).desired_width(110.0)).changed();
                 });
             }
@@ -1513,7 +1544,7 @@ impl Editor {
                 self.doc.lines.push(DocLine { kind: LineKind::Text, ..Default::default() });
                 changed = true;
             }
-            egui::menu::menu_custom_button(ui, egui::Button::new(format!("{}  Utilità", icon::WRENCH)).frame(false).min_size(egui::vec2(0.0, 27.0)), |ui| {
+            theme::tool_menu(ui, icon::WRENCH, "Utilità", |ui| {
                 if !self.doc.kind.is_internal() {
                     if ui.button(format!("{}  Subtotale", icon::LIST_PLUS)).clicked() {
                         ui.close_menu();
@@ -1537,7 +1568,7 @@ impl Editor {
                 }
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                egui::menu::menu_custom_button(ui, egui::Button::new(RichText::new("Colonne...").color(ui.visuals().hyperlink_color)).frame(false), |ui| {
+                theme::tool_menu(ui, icon::COLUMNS, "Colonne", |ui| {
                     let before = self.cols;
                     let mut c = !self.cols.hide_cost;
                     let mut n = !self.cols.hide_net;
@@ -2048,6 +2079,48 @@ impl Editor {
 
     /// Finestre di incasso e storico; quando i pagamenti cambiano si aggiornano le scadenze
     /// mostrate dal documento.
+    /// Fattura d'acconto su questo preventivo o ordine: percentuale o importo dell'imponibile.
+    fn down_payment_window(&mut self, ctx: &egui::Context, cx: &mut Ctx) {
+        let Some((value, percent)) = self.tools.down_payment.as_mut() else { return };
+        let mut close = false;
+        let base = calc::compute(&self.doc).map(|t| t.taxable).unwrap_or_default();
+        egui::Window::new(format!("{}  Fattura d'acconto", icon::HAND_COINS)).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+            ui.label(RichText::new(format!("Acconto su {} n. {} del {} (imponibile € {}). La riga sarà \"Acconto su {} n. {} del {}\", divisa per aliquota; nella fattura di saldo l'acconto si detrae da solo.", self.doc.kind.label().to_lowercase(), self.doc.number_label(), self.doc.date.format("%d/%m/%Y"), eur(base), self.doc.kind.label().to_lowercase(), self.doc.number_label(), self.doc.date.format("%d/%m/%Y"))).color(GRAY));
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.radio_value(percent, true, "Percentuale");
+                ui.radio_value(percent, false, "Importo (imponibile)");
+            });
+            let parsed = openfatt_core::money::parse_dec(value);
+            ui.horizontal(|ui| {
+                ui.add(egui::TextEdit::singleline(value).desired_width(90.0));
+                ui.label(if *percent { "%" } else { "€" });
+                if let Some(v) = parsed {
+                    let amount = if *percent { openfatt_core::money::round2(base * v / Decimal::ONE_HUNDRED) } else { v };
+                    ui.label(RichText::new(format!("= € {} di imponibile", eur(amount))).color(GRAY));
+                }
+            });
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if theme::primary_enabled(ui, parsed.is_some_and(|v| v > Decimal::ZERO), icon::CHECK, "Crea la fattura d'acconto").clicked() {
+                    if let Some(v) = parsed {
+                        if let Some(d) = cx.msgs.check(cx.store.down_payment_from(self.doc.id, v, *percent), "") {
+                            cx.msgs.ok(format!("Nuova fattura d'acconto su {} {}", self.doc.kind.label().to_lowercase(), self.doc.number_label()));
+                            cx.nav.push(Nav::OpenDocument(d.id));
+                            close = true;
+                        }
+                    }
+                }
+                if theme::button(ui, icon::X, "Annulla").clicked() {
+                    close = true;
+                }
+            });
+        });
+        if close {
+            self.tools.down_payment = None;
+        }
+    }
+
     fn payment_windows(&mut self, ctx: &egui::Context, cx: &mut Ctx) {
         let before = cx.store.generation();
         if let Some(c) = &mut self.pay_comp {
@@ -2277,6 +2350,7 @@ impl Editor {
             }
         }
         self.payment_windows(ui.ctx(), cx);
+        self.down_payment_window(ui.ctx(), cx);
         self.title_bar(ui, cx);
         if let super::linetools::LineAction::Changed = self.tools.show(ui.ctx(), cx.store, cx.msgs, &mut self.doc) {
             self.dirty = true;
@@ -2473,5 +2547,15 @@ mod tests {
         e.doc.prices_include_vat = true;
         e.reprice_all(&s);
         assert_eq!(e.doc.lines[0].unit_price, dec!(47.58));
+    }
+}
+
+/// Messaggio dopo una trasformazione: tipo del nuovo documento e acconti detratti da soli.
+fn transform_message(d: &Document, t: DocKind) -> String {
+    let deducted: Vec<String> = d.related.iter().filter(|r| r.kind == "FATTURA").filter(|r| d.lines.iter().any(|l| openfatt_store::deducted_down_payment(l).is_some() && l.description.contains(&r.number))).map(|r| r.number.clone()).collect();
+    if deducted.is_empty() {
+        format!("Nuovo documento: {}", t.label())
+    } else {
+        format!("Nuovo documento: {}, con detratti gli acconti {}", t.label(), deducted.join(", "))
     }
 }

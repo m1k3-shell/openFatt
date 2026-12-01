@@ -258,7 +258,7 @@ impl OpenFattApp {
                         None
                     }
                     // un documento preciso (collaudi): "documento:<id>", "incasso:<id>", "acconto:<id>"
-                    x if x.starts_with("documento:") || x.starts_with("incasso:") || x.starts_with("acconto:") => {
+                    x if x.starts_with("documento:") || x.starts_with("incasso:") || x.starts_with("acconto:") || x.starts_with("includi:") || x.starts_with("fattura-acconto:") => {
                         let (what, id) = x.split_once(':').unwrap_or_default();
                         if let Ok(id) = id.parse::<i64>() {
                             app.nav.push(match what {
@@ -266,6 +266,12 @@ impl OpenFattApp {
                                 "acconto" => Nav::DocumentPayment(id, false),
                                 _ => Nav::OpenDocument(id),
                             });
+                            if what == "includi" {
+                                app.nav.push(Nav::EditorInclude);
+                            }
+                            if what == "fattura-acconto" {
+                                app.nav.push(Nav::EditorDownPayment);
+                            }
                         }
                         None
                     }
@@ -764,6 +770,16 @@ impl OpenFattApp {
                 Nav::DocumentPayment(id, full) => {
                     self.nav.push(Nav::OpenDocument(id));
                     self.nav.push(Nav::EditorPayment(full));
+                }
+                Nav::EditorInclude => {
+                    if let Some(e) = &mut self.editor {
+                        e.tools.include = Some(Default::default());
+                    }
+                }
+                Nav::EditorDownPayment => {
+                    if let Some(e) = &mut self.editor {
+                        e.tools.down_payment = Some(("30".into(), true));
+                    }
                 }
                 Nav::EditorPayment(full) => {
                     if let (Some(store), Some(e)) = (&self.store, &mut self.editor) {

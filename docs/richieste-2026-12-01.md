@@ -1,0 +1,57 @@
+# Richieste del 01/12/2026: flusso documentale e carico di magazzino
+
+Segnalazioni dei clienti sulla 0.1.14, più la richiesta di rendere ben visibili i pulsanti funzionali di ogni sezione. Le modifiche portano il programma alla **0.1.17**.
+
+Ogni voce ha uno di questi stati:
+- **già presente**: c'era già prima di queste richieste;
+- **completato**: c'era in parte, ora è finito;
+- **nuovo**: fatto da zero;
+- **corretto**: era un difetto, ora è risolto.
+
+## 1. «Includi documento» (preventivi e acconti)
+
+| Voce | Stato | Cosa c'è |
+|---|---|---|
+| Mostrare solo i documenti in sospeso del cliente | nuovo | La finestra **Includi documenti** elenca solo i documenti del cliente (o fornitore) del documento aperto che hanno ancora righe da riprendere: <br>• preventivi, ordini, DDT e arrivi, anche evasi in parte, con il numero di righe residue; <br>• per le fatture, anche gli acconti ancora da detrarre. <br>Esclusi: documenti di altri soggetti, annullati, già ripresi, ordini chiusi a mano, DDT non ancora emessi o in conto visione, riparazione, reso. Si possono spuntare più documenti insieme. *Cerca in tutti i documenti...* resta per copiare righe da qualunque documento dell'archivio. |
+| Pulsante visibile con contatore | nuovo | Il pulsante diventa **Includi documenti (2)** e prende il colore pieno della sezione quando ci sono documenti da includere. Senza cliente è disattivato e lo spiega. Compare solo dove serve: fatture, DDT, ordini, arrivi e fatture d'acquisto, non nei preventivi. |
+| Acconto dal preventivo con il riferimento | nuovo | Nel preventivo (o nell'ordine) **Fattura d'acconto...** chiede la percentuale o l'importo e crea la fattura d'acconto con la riga «Acconto su preventivo n. 84 del 15/11/2026», non più la descrizione delle righe. <br>Se il preventivo ha più aliquote l'acconto si divide in proporzione e la somma torna esatta. Ritenuta, cassa, pagamento e agente sono quelli del preventivo. |
+| Fattura di saldo: acconti e preventivo proposti | nuovo | Tre strade, che arrivano allo stesso risultato: <br>• **dal preventivo** → *Fattura*: si riprende il lavoro e gli acconti emessi su quel preventivo si detraggono da soli; <br>• **dalla fattura d'acconto** → *Fattura di saldo*: si detrae l'acconto e si riprende il lavoro del preventivo ancora da fatturare, con gli altri suoi acconti; <br>• **in una fattura già aperta** → *Includi documenti*: preventivo e acconti sono proposti, e scegliendo il preventivo i suoi acconti si detraggono. <br>Il messaggio dice quali acconti sono stati detratti. |
+| Righe incluse collegate al documento di origine | corretto | Prima «Includi doc.» copiava le righe senza collegarle. Così includere un DDT in una fattura **scaricava il magazzino una seconda volta**, il DDT restava «da fatturare» e la fattura non riportava i DatiDDT. Ora le righe restano collegate, come nella trasformazione: <br>• il documento di origine risulta evaso; <br>• la merce non si scarica due volte; <br>• una fattura fatta di soli DDT diventa differita (TD24). <br>Lo stesso vale per *Cerca in tutti i documenti...* quando il documento scelto si può evadere. |
+
+## 2. Carico di magazzino dal DDT del fornitore
+
+| Voce | Stato | Cosa c'è |
+|---|---|---|
+| Caricare la merce quando arriva, senza aspettare la fattura | già presente, ora più visibile | L'**Arrivo merce** carica il magazzino all'emissione, e la fattura d'acquisto creata dagli arrivi non carica di nuovo. Ora si trova meglio: <br>• nell'ordine e nel preventivo del fornitore c'è il pulsante **Arrivo merce**, in evidenza, che crea l'arrivo con le quantità ancora da ricevere; <br>• nell'arrivo il campo del numero si chiama **N. DDT fornitore**. <br>I preventivi e gli ordini dei clienti non muovono il magazzino in entrata, quindi non c'è un «carico da preventivo cliente». |
+| La fattura elettronica del fornitore non ricarica la merce già entrata | corretto | Era il motivo concreto per aspettare la fattura: registrando la fattura elettronica arrivata via PEC, il programma **caricava di nuovo** gli articoli già entrati con l'arrivo merce, e la giacenza raddoppiava. Ora: <br>• se la fattura cita il DDT (DatiDDT, obbligatori nelle fatture differite), le sue righe si collegano all'arrivo con lo stesso numero di DDT, la stessa data (±15 giorni) e lo stesso articolo, e la merce non si carica una seconda volta. Il numero si riconosce anche scritto in modo diverso («DDT 77», «N. 0077», «77»); <br>• se con quel DDT era arrivata solo una parte (es. 60 arrivati, 100 fatturati), la parte arrivata si collega all'arrivo e la differenza carica il magazzino. Gli importi restano quelli della fattura del fornitore; <br>• una nota interna sulla fattura dice a quale arrivo è stata collegata; <br>• se la fattura non cita i DDT ma ci sono arrivi aperti dello stesso fornitore, il programma non tira a indovinare: carica e avvisa nella nota interna; <br>• se la stessa fattura del fornitore risulta già registrata a mano, la nota avvisa del possibile doppione. |
+
+## 3. Pulsanti funzionali ben visibili
+
+| Voce | Stato | Cosa c'è |
+|---|---|---|
+| Pulsanti d'azione di ogni sezione | completato | Le azioni secondarie erano solo testo, visibile come pulsante solo passandoci sopra con il mouse. Ora sono **pulsanti con fondo chiaro e bordo nel colore della sezione**, in tutto il programma: <br>• le azioni del documento (Stampa, Allegati, Rit. acconto, Detrai acconti, Storna, trasformazioni); <br>• le azioni sulle righe selezionate degli elenchi; <br>• le barre degli strumenti. <br>I menu a tendina (Etichette, Concludi ordine, Altro, Utilità, Colonne) hanno lo stesso aspetto e la freccia. Negli elenchi *Excel* diventa **Esporta in Excel**. L'azione principale di ogni schermata (Nuova fattura, Emetti) resta piena. |
+
+## Verifiche
+
+**Test automatici**: 282, tutti superati. I nuovi provano:
+- elenco dei sospesi: esclusi altri clienti, documenti annullati, conclusi, già ripresi e DDT non emessi; ordine evaso in parte segnalato;
+- un DDT incluso in fattura e poi emesso scarica il magazzino una sola volta, e la fattura riporta i DatiDDT;
+- acconto del 30% su un preventivo a due aliquote (300 + 150 di imponibile, 81 di IVA);
+- saldo nei tre percorsi, sempre a 1.050 di imponibile;
+- fattura elettronica del fornitore con DatiDDT dopo l'arrivo: giacenza invariata; senza DatiDDT: carico e avviso;
+- arrivo parziale (60 arrivati, 100 fatturati, DDT scritto «DDT 77» e «0077»): giacenza finale 100, imponibile invariato;
+- preventivo a prezzi IVA compresa incluso in una fattura a prezzi netti: stesso imponibile; documento in altra valuta rifiutato.
+
+**Prova di carico**: con 1.500 DDT già fatturati dello stesso cliente, i documenti in sospeso si calcolano in circa 40 millisecondi. Il contatore si ricalcola solo quando l'archivio cambia.
+
+**Collaudo completo** superato, con acconto e saldo. Tutte le 11 fatture elettroniche prodotte, compresi l'acconto TD02 e il saldo con DatiFattureCollegate, sono valide contro lo schema FatturaPA 1.2.3.
+
+**Catture dello schermo** controllate a vista:
+- barra del documento con «Includi documenti (1)» in evidenza;
+- finestra Includi documenti con il solo DDT ancora da fatturare;
+- barra del preventivo con «Fattura d'acconto...»;
+- finestra della fattura d'acconto, con l'anteprima dell'importo;
+- fattura d'acquisto con i pulsanti nel colore della sezione;
+- barre dell'elenco fatture, del banco, della prima nota, del magazzino e dell'IVA.
+
+**Non verificato a vista**: il pulsante «Arrivo merce» sull'ordine fornitore, perché l'archivio dimostrativo non ha ordini fornitori aperti. Il percorso ordine → arrivo → carico è coperto dai test.

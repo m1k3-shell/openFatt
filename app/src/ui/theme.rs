@@ -525,14 +525,32 @@ pub fn button_enabled(ui: &mut Ui, enabled: bool, icon: &str, text: &str) -> Res
     ui.add_enabled(enabled, button_widget(icon, text))
 }
 
-/// Pulsante senza cornice (barre di selezione, azioni secondarie).
+/// Colori dei pulsanti d'azione secondari: fondo chiaro nel colore della sezione e bordo
+/// sottile, così si riconoscono come pulsanti anche senza passarci sopra con il mouse.
+pub fn tool_visuals(ui: &mut Ui) {
+    let tn = tint();
+    let border = Stroke::new(1.0_f32, mix(tn.tint, tn.main, 0.35));
+    let w = &mut ui.visuals_mut().widgets;
+    for (st, fill, stroke) in [
+        (&mut w.inactive, mix(tn.tint, Color32::WHITE, 0.35), border),
+        (&mut w.hovered, tn.soft, Stroke::new(1.0_f32, mix(tn.soft, tn.main, 0.55))),
+        (&mut w.active, mix(tn.soft, tn.main, 0.15), Stroke::new(1.0_f32, tn.main)),
+        (&mut w.open, mix(tn.soft, tn.main, 0.15), Stroke::new(1.0_f32, tn.main)),
+    ] {
+        st.weak_bg_fill = fill;
+        st.bg_fill = fill;
+        st.bg_stroke = stroke;
+        st.expansion = 0.0;
+    }
+}
+
+/// Pulsante d'azione secondario (barre di selezione, azioni del documento e degli elenchi).
 pub fn ghost(ui: &mut Ui, enabled: bool, icon: &str, text: &str) -> Response {
     ghost_colored(ui, enabled, icon, text, INK)
 }
 pub fn ghost_colored(ui: &mut Ui, enabled: bool, icon: &str, text: &str, color: Color32) -> Response {
     ui.scope(|ui| {
-        let tn = tint();
-        flat_visuals(ui, Color32::TRANSPARENT, tn.soft, mix(tn.soft, tn.main, 0.15));
+        tool_visuals(ui);
         if enabled && color == INK {
             return ui.add(egui::Button::new(colored_label(icon, text, INK)).min_size(Vec2::new(0.0, 30.0)));
         }
@@ -541,6 +559,16 @@ pub fn ghost_colored(ui: &mut Ui, enabled: bool, icon: &str, text: &str, color: 
         ui.add_enabled(enabled, egui::Button::new(t).min_size(Vec2::new(0.0, 30.0)))
     })
     .inner
+}
+
+/// Menu a tendina con l'aspetto dei pulsanti d'azione secondari (Etichette, Altro, Utilità...).
+pub fn tool_menu(ui: &mut Ui, icon: &str, text: &str, add_contents: impl FnOnce(&mut Ui)) {
+    ui.scope(|ui| {
+        tool_visuals(ui);
+        let mut j = colored_label(icon, text, INK);
+        j.append(&format!("  {}", egui_phosphor::regular::CARET_DOWN), 0.0, egui::TextFormat { font_id: FontId::new(11.0, medium_family()), color: MUTED, ..Default::default() });
+        egui::menu::menu_custom_button(ui, egui::Button::new(j).min_size(Vec2::new(0.0, 30.0)), add_contents);
+    });
 }
 
 /// Pulsante con la sola icona e il suggerimento al passaggio del mouse.

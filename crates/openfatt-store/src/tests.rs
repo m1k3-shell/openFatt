@@ -1117,3 +1117,242 @@ fn regime_del_margine_metodo_analitico() {
     assert_eq!(r.margin, dec!(1220));
     assert_eq!(r.tax, dec!(220.00));
 }
+
+#[test]
+fn includi_documenti_solo_i_sospesi_del_cliente() {
+    let (s, c, p, v) = setup();
+    let other = s.save_party(&Party { name: "Altro Cliente".into(), vat_number: "06363391001".into(), ..Default::default() }).unwrap();
+    s.add_manual_stock_move(&StockMove { product_id: p.id, qty: dec!(20), reason: "Carico iniziale".into(), date: d(2026, 1, 1), ..Default::default() }).unwrap();
+    // preventivo del cliente, ancora tutto da fatturare
+    let q = new_doc(&s, DocKind::Quote, &c, d(2026, 3, 1), vec![line(&p, dec!(2), &v)]);
+    // ordine evaso solo in parte con un DDT
+    let ord = s.issue_document(new_doc(&s, DocKind::CustomerOrder, &c, d(2026, 3, 2), vec![line(&p, dec!(10), &v)]).id).unwrap();
+    let mut ddt = s.transform(&[ord.id], DocKind::DeliveryNote).unwrap();
+    ddt.lines[0].qty = dec!(4);
+    let ddt = s.issue_document(s.save_document(&ddt).unwrap().id).unwrap();
+    // preventivo concluso a mano, preventivo annullato, DDT non emesso, preventivo di un altro cliente
+    let mut done = new_doc(&s, DocKind::CustomerOrder, &c, d(2026, 3, 3), vec![line(&p, dec!(1), &v)]);
+    done.order_status = OrderStatus::Concluded;
+    s.save_document(&done).unwrap();
+    let canc = new_doc(&s, DocKind::Quote, &c, d(2026, 3, 4), vec![line(&p, dec!(1), &v)]);
+    s.cancel_document(canc.id).unwrap();
+    new_doc(&s, DocKind::DeliveryNote, &c, d(2026, 3, 5), vec![line(&p, dec!(1), &v)]);
+    new_doc(&s, DocKind::Quote, &other, d(2026, 3, 6), vec![line(&p, dec!(1), &v)]);
+
+    let mut inv = Document::new(DocKind::Invoice);
+    inv.date = d(2026, 3, 31);
+    inv.party_id = Some(c.id);
+    let list = s.includable_documents(&inv).unwrap();
+    let ids: Vec<i64> = list.iter().map(|x| x.id).collect();
+    assert_eq!(ids, vec![q.id, ord.id, ddt.id], "{:?}", list);
+    assert!(list.iter().find(|x| x.id == ord.id).unwrap().partial, "ordine evaso in parte");
+    // senza cliente non si propone nulla
+    assert!(s.includable_documents(&Document::new(DocKind::Invoice)).unwrap().is_empty());
+    // un DDT non si include in un preventivo
+    let mut q2 = Document::new(DocKind::Quote);
+    q2.party_id = Some(c.id);
+    assert!(s.includable_documents(&q2).unwrap().is_empty());
+
+    // inclusione del DDT: righe collegate, fattura differita, nessun secondo scarico
+    let stock_before = s.stock_of(p.id).unwrap();
+    let rep = s.include_documents(&mut inv, &[ddt.id]).unwrap();
+    assert_eq!(rep.lines, 1);
+    assert_eq!(inv.fe_type, "TD24");
+    assert!(inv.lines.iter().any(|l| l.kind == LineKind::Item && l.source_doc_id == Some(ddt.id) && l.source_line_id.is_some()));
+    // il DDT ora è già nel documento: non si propone più
+    assert!(!s.includable_documents(&inv).unwrap().iter().any(|x| x.id == ddt.id));
+    let inv = s.issue_document(s.save_document(&inv).unwrap().id).unwrap();
+    assert_eq!(s.stock_of(p.id).unwrap(), stock_before, "la merce del DDT è già scaricata");
+    assert_eq!(s.ddt_sources(&inv).unwrap().len(), 1);
+    // includere di nuovo lo stesso DDT altrove: niente da riprendere
+    let mut inv2 = Document::new(DocKind::Invoice);
+    inv2.party_id = Some(c.id);
+    assert!(s.include_documents(&mut inv2, &[ddt.id]).is_err());
+    // il documento di un altro cliente non si include
+    let theirs = s.documents(&DocFilter { party_id: Some(other.id), ..Default::default() }).unwrap();
+    assert!(s.include_documents(&mut inv2, &[theirs[0].id]).is_err());
+}
+
+#[test]
+fn acconto_su_preventivo_e_fattura_di_saldo() {
+    let (s, c, p, v22) = setup();
+    let v10 = VatRef::from_code(&s.vat_codes().unwrap().into_iter().find(|v| v.code == "10").unwrap());
+    // preventivo con due aliquote: 1.000 al 22% e 500 al 10%
+    let q = new_doc(&s, DocKind::Quote, &c, d(2026, 11, 15), vec![
+        DocLine { description: "Costruzione semiasse".into(), qty: dec!(1), unit_price: dec!(1000), vat: v22.clone(), ..Default::default() },
+        DocLine { product_id: Some(p.id), description: "Montaggio".into(), qty: dec!(1), unit_price: dec!(500), vat: v10.clone(), ..Default::default() },
+    ]);
+    // acconto del 30%: 450, diviso 300 + 150, con il riferimento al preventivo
+    let dp = s.down_payment_from(q.id, dec!(30), true).unwrap();
+    assert_eq!(dp.kind, DocKind::DownPaymentInvoice);
+    assert_eq!(dp.down_payment_of, Some(q.id));
+    let items: Vec<&DocLine> = dp.lines.iter().filter(|l| l.kind == LineKind::Item).collect();
+    assert_eq!(items.len(), 2);
+    assert!(items.iter().all(|l| l.description.starts_with(&format!("Acconto su preventivo n. {} del 15/11/2026", q.number_label()))), "{:?}", items);
+    assert!(items.iter().all(|l| l.source_doc_id.is_none()), "la riga d'acconto non è una detrazione");
+    let t = openfatt_core::calc::compute(&dp).unwrap();
+    assert_eq!(t.taxable, dec!(450));
+    assert_eq!(t.tax, dec!(81)); // 300*22% + 150*10%
+    assert!(s.down_payment_from(q.id, dec!(2000), false).is_err(), "acconto oltre l'imponibile");
+    let dp = s.issue_document(dp.id).unwrap();
+    // il preventivo resta in sospeso; per una fattura è proposto anche l'acconto
+    let mut probe = Document::new(DocKind::Invoice);
+    probe.party_id = Some(c.id);
+    let sugg = s.includable_documents(&probe).unwrap();
+    assert!(sugg.iter().any(|x| x.id == q.id) && sugg.iter().any(|x| x.id == dp.id && x.down_payment == Some(dec!(450))), "{:?}", sugg);
+
+    // percorso 1: dal preventivo la fattura di saldo detrae da sola l'acconto
+    let saldo = s.transform(&[q.id], DocKind::Invoice).unwrap();
+    let t = openfatt_core::calc::compute(&saldo).unwrap();
+    assert_eq!(t.taxable, dec!(1050), "1.500 di lavoro meno 450 di acconto");
+    assert!(saldo.related.iter().any(|r| r.kind == "FATTURA" && r.number == dp.number_label()));
+    s.delete_document(saldo.id).unwrap();
+
+    // percorso 2: dall'acconto la fattura di saldo riprende il lavoro del preventivo
+    let saldo = s.transform(&[dp.id], DocKind::Invoice).unwrap();
+    let t = openfatt_core::calc::compute(&saldo).unwrap();
+    assert_eq!(t.taxable, dec!(1050));
+    assert!(saldo.lines.iter().any(|l| l.source_doc_id == Some(q.id) && l.source_line_id.is_some()));
+    s.delete_document(saldo.id).unwrap();
+
+    // percorso 3: in una fattura nuova "Includi documenti" con il preventivo detrae l'acconto
+    let mut inv = Document::new(DocKind::Invoice);
+    inv.party_id = Some(c.id);
+    let rep = s.include_documents(&mut inv, &[q.id]).unwrap();
+    assert_eq!(rep.lines, 2);
+    assert_eq!(rep.deducted, vec![dp.number_label()]);
+    assert_eq!(openfatt_core::calc::compute(&inv).unwrap().taxable, dec!(1050));
+    let inv = s.issue_document(s.save_document(&inv).unwrap().id).unwrap();
+    // tutto fatturato e detratto: non resta nulla in sospeso
+    let mut probe = Document::new(DocKind::Invoice);
+    probe.party_id = Some(c.id);
+    assert!(s.includable_documents(&probe).unwrap().is_empty(), "{:?}", s.includable_documents(&probe).unwrap());
+    let _ = inv;
+}
+
+/// Fattura elettronica di un fornitore verso di noi, con i DDT citati.
+fn supplier_invoice(code: &str, qty: rust_decimal::Decimal, number: &str, ddt: Option<(&str, NaiveDate)>) -> (openfatt_fatturapa::FatturaElettronica, Vec<u8>) {
+    let supplier = Company { name: "Fornitore Spa".into(), vat_country: "IT".into(), vat_number: "06363391001".into(), regime_fiscale: "RF01".into(), address: "Via F".into(), civic: "1".into(), zip: "20100".into(), city: "Milano".into(), province: "MI".into(), country: "IT".into(), ..Default::default() };
+    let mut doc = Document::new(DocKind::Invoice);
+    doc.number = Some(number.parse().unwrap());
+    doc.status = DocStatus::Issued;
+    doc.date = d(2026, 11, 30);
+    doc.party = Party { name: "Noi Srl".into(), vat_number: "12345678903".into(), address: "Via N".into(), zip: "38122".into(), city: "Trento".into(), province: "TN".into(), sdi_code: "ABCDEFG".into(), ..Default::default() };
+    let v = VatRef { vat_id: None, rate: dec!(22), natura: None, legal_ref: String::new(), split: false };
+    doc.lines.push(DocLine { code: code.into(), description: "Viti".into(), qty, unit_price: dec!(2), vat: v, ..Default::default() });
+    let t = openfatt_core::calc::compute(&doc).unwrap();
+    let refs = ddt.map(|(n, dt)| vec![openfatt_fatturapa::DdtRef { number: n.into(), date: Some(dt), line_indexes: vec![0] }]).unwrap_or_default();
+    let g = openfatt_fatturapa::generate(&supplier, &doc, &t, &openfatt_fatturapa::BuildOptions { progressivo: format!("F{}", number), ddt_refs: refs, ..Default::default() }).unwrap();
+    assert!(g.is_sendable(), "{:?}", g.issues);
+    (g.fattura, g.xml.into_bytes())
+}
+
+#[test]
+fn fattura_del_fornitore_non_ricarica_la_merce_del_ddt() {
+    let s = Store::open_in_memory().unwrap();
+    let sup = s.save_party(&Party { name: "Fornitore Spa".into(), vat_number: "06363391001".into(), role: PartyRole::Supplier, ..Default::default() }).unwrap();
+    let v = VatRef::from_code(&s.vat_codes().unwrap().into_iter().find(|v| v.code == "22").unwrap());
+    let p = s.save_product(&Product { code: "VITI8".into(), description: "Viti M8".into(), manage_stock: true, ..Default::default() }).unwrap();
+    // la merce arriva con il DDT 77 del 20/11: arrivo merce emesso, magazzino carico subito
+    let mut arr = Document::new(DocKind::GoodsReceipt);
+    arr.date = d(2026, 11, 21);
+    arr.party_id = Some(sup.id);
+    arr.external_number = "77".into();
+    arr.lines.push(DocLine { product_id: Some(p.id), code: p.code.clone(), description: "Viti M8".into(), qty: dec!(100), unit_price: dec!(2), vat: v.clone(), ..Default::default() });
+    let arr = s.issue_document(s.save_document(&arr).unwrap().id).unwrap();
+    assert_eq!(s.stock_of(p.id).unwrap(), dec!(100));
+    // a fine mese arriva la fattura elettronica che cita il DDT 77 del 20/11
+    let (f, xml) = supplier_invoice("VITI8", dec!(100), "501", Some(("0077", d(2026, 11, 20))));
+    let id = s.import_incoming("IT06363391001_F501.xml", &xml, None, &f, "9").unwrap().unwrap();
+    let docs = s.register_incoming(id).unwrap();
+    assert_eq!(s.stock_of(p.id).unwrap(), dec!(100), "la merce non si carica due volte");
+    let inv = s.document(docs[0]).unwrap();
+    assert_eq!(inv.lines[0].source_doc_id, Some(arr.id));
+    assert!(inv.internal_notes.contains("già caricata con l'arrivo"), "{}", inv.internal_notes);
+    // l'arrivo risulta fatturato: non si propone più
+    let mut probe = Document::new(DocKind::PurchaseInvoice);
+    probe.party_id = Some(sup.id);
+    assert!(s.includable_documents(&probe).unwrap().is_empty());
+
+    // altra merce arrivata (DDT 80) e fattura che NON cita il DDT: carica e avvisa
+    let mut arr2 = Document::new(DocKind::GoodsReceipt);
+    arr2.date = d(2026, 11, 25);
+    arr2.party_id = Some(sup.id);
+    arr2.external_number = "80".into();
+    arr2.lines.push(DocLine { product_id: Some(p.id), code: p.code.clone(), description: "Viti M8".into(), qty: dec!(10), unit_price: dec!(2), vat: v, ..Default::default() });
+    s.issue_document(s.save_document(&arr2).unwrap().id).unwrap();
+    let (f, xml) = supplier_invoice("VITI8", dec!(10), "502", None);
+    let id = s.import_incoming("IT06363391001_F502.xml", &xml, None, &f, "10").unwrap().unwrap();
+    let inv = s.document(s.register_incoming(id).unwrap()[0]).unwrap();
+    assert!(inv.internal_notes.contains("arrivi merce del fornitore non ancora fatturati"), "{}", inv.internal_notes);
+    assert_eq!(s.stock_of(p.id).unwrap(), dec!(120), "senza DDT citato non si indovina: carica e avvisa");
+}
+
+#[test]
+fn fattura_del_fornitore_con_arrivo_parziale() {
+    let s = Store::open_in_memory().unwrap();
+    let sup = s.save_party(&Party { name: "Fornitore Spa".into(), vat_number: "06363391001".into(), role: PartyRole::Supplier, ..Default::default() }).unwrap();
+    let v = VatRef::from_code(&s.vat_codes().unwrap().into_iter().find(|v| v.code == "22").unwrap());
+    let p = s.save_product(&Product { code: "VITI8".into(), description: "Viti M8".into(), manage_stock: true, ..Default::default() }).unwrap();
+    // con il DDT 77 ne sono arrivate 60 (numero scritto "DDT 77" nell'arrivo)
+    let mut arr = Document::new(DocKind::GoodsReceipt);
+    arr.date = d(2026, 11, 21);
+    arr.party_id = Some(sup.id);
+    arr.external_number = "DDT 77".into();
+    arr.lines.push(DocLine { product_id: Some(p.id), code: p.code.clone(), description: "Viti M8".into(), qty: dec!(60), unit_price: dec!(2), vat: v, ..Default::default() });
+    s.issue_document(s.save_document(&arr).unwrap().id).unwrap();
+    // la fattura ne riporta 100 citando il DDT 0077
+    let (f, xml) = supplier_invoice("VITI8", dec!(100), "601", Some(("0077", d(2026, 11, 20))));
+    let id = s.import_incoming("IT06363391001_F601.xml", &xml, None, &f, "11").unwrap().unwrap();
+    let inv = s.document(s.register_incoming(id).unwrap()[0]).unwrap();
+    assert_eq!(s.stock_of(p.id).unwrap(), dec!(100), "60 dall'arrivo e 40 dalla fattura");
+    // importi invariati rispetto alla fattura del fornitore
+    let t = openfatt_core::calc::compute(&inv).unwrap();
+    assert_eq!(t.taxable, dec!(200));
+    assert_eq!(inv.lines.iter().filter(|l| l.kind == LineKind::Item).count(), 2);
+    assert!(inv.internal_notes.contains("ne erano arrivati 60"), "{}", inv.internal_notes);
+}
+
+#[test]
+fn preventivo_iva_compresa_in_fattura_a_prezzi_netti() {
+    let (s, c, _p, v) = setup();
+    let mut q = Document::new(DocKind::Quote);
+    q.party_id = Some(c.id);
+    q.prices_include_vat = true;
+    q.lines.push(DocLine { description: "Lavoro".into(), qty: dec!(1), unit_price: dec!(122), vat: v.clone(), ..Default::default() });
+    let q = s.save_document(&q).unwrap();
+    let mut inv = Document::new(DocKind::Invoice);
+    inv.party_id = Some(c.id);
+    s.include_documents(&mut inv, &[q.id]).unwrap();
+    let t = openfatt_core::calc::compute(&inv).unwrap();
+    assert_eq!((t.taxable, t.total), (dec!(100), dec!(122)), "stesso imponibile del preventivo");
+    // valuta diversa: rifiutato
+    let mut usd = Document::new(DocKind::Invoice);
+    usd.party_id = Some(c.id);
+    usd.currency = "USD".into();
+    usd.exchange_rate = dec!(1.1);
+    assert!(s.include_documents(&mut usd, &[q.id]).is_err());
+}
+
+/// Tempo dei documenti in sospeso con molti DDT già fatturati (prova di carico, a mano:
+/// cargo test --release -p openfatt-store -- --ignored carico_includi --nocapture).
+#[test]
+#[ignore]
+fn carico_includi_documenti() {
+    let (s, c, p, v) = setup();
+    let mut ids = Vec::new();
+    for i in 0..1500u32 {
+        let ddt = new_doc(&s, DocKind::DeliveryNote, &c, d(2026, 1, 1) + chrono::Duration::days((i / 10) as i64), vec![line(&p, dec!(1), &v), line(&p, dec!(2), &v)]);
+        ids.push(s.issue_document(ddt.id).unwrap().id);
+    }
+    for chunk in ids.chunks(50) {
+        let inv = s.transform(chunk, DocKind::Invoice).unwrap();
+        s.save_document(&inv).unwrap();
+    }
+    let mut inv = Document::new(DocKind::Invoice);
+    inv.party_id = Some(c.id);
+    let t = std::time::Instant::now();
+    let n = s.includable_documents(&inv).unwrap().len();
+    println!("documenti in sospeso: {} in {:?}", n, t.elapsed());
+    assert_eq!(n, 0);
+}
