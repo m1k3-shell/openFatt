@@ -147,6 +147,31 @@ impl Store {
         Ok(ids)
     }
 
+    /// I documenti indicati e quelli da cui derivano, risalendo le righe collegate (fattura
+    /// ← DDT ← ordine ← preventivo), fino a quattro passaggi.
+    pub(crate) fn with_ancestors(&self, ids: &[i64]) -> Result<Vec<i64>> {
+        let mut all: Vec<i64> = ids.to_vec();
+        let mut frontier: Vec<i64> = ids.to_vec();
+        let mut st = self.conn().prepare_cached("SELECT DISTINCT source_doc_id FROM doc_lines WHERE document_id = ?1 AND source_line_id IS NOT NULL AND source_doc_id IS NOT NULL")?;
+        for _ in 0..4 {
+            let mut next = Vec::new();
+            for id in &frontier {
+                let parents: Vec<i64> = st.query_map([id], |r| r.get(0))?.collect::<std::result::Result<_, _>>()?;
+                for p in parents {
+                    if !all.contains(&p) {
+                        all.push(p);
+                        next.push(p);
+                    }
+                }
+            }
+            if next.is_empty() {
+                break;
+            }
+            frontier = next;
+        }
+        Ok(all)
+    }
+
     /// Acconti ancora da detrarre (emessi, con residuo) fra quelli indicati.
     fn still_open(&self, d: &Document, ids: &[i64]) -> Result<Vec<i64>> {
         let Some(party) = d.party_id else { return Ok(Vec::new()) };
@@ -258,10 +283,14 @@ impl Store {
                     }
                 }
             }
+            // acconti emessi su questo documento o su quelli da cui deriva (DDT ← ordine ←
+            // preventivo): si detraggono anche fatturando il DDT
             if can_deduct_down_payments(d.kind) {
-                for dp in self.down_payments_of(s.id)? {
-                    if !deduct.contains(&dp) {
-                        deduct.push(dp);
+                for origin in self.with_ancestors(&[s.id])? {
+                    for dp in self.down_payments_of(origin)? {
+                        if !deduct.contains(&dp) {
+                            deduct.push(dp);
+                        }
                     }
                 }
             }
@@ -437,8 +466,12 @@ impl Store {
             return Ok(());
         }
         let mut ids = Vec::new();
-        for o in origins {
-            ids.extend(self.down_payments_of(*o)?);
+        for o in self.with_ancestors(origins)? {
+            for dp in self.down_payments_of(o)? {
+                if !ids.contains(&dp) {
+                    ids.push(dp);
+                }
+            }
         }
         let open = self.still_open(d, &ids)?;
         if !open.is_empty() {

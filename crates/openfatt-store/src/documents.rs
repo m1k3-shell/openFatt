@@ -1009,11 +1009,10 @@ impl Store {
         if d.lines.iter().all(|l| l.kind == LineKind::Text) {
             return Err(StoreError::Invalid("Tutte le righe risultano già evase".into()));
         }
-        // fattura da preventivi o ordini su cui sono stati emessi acconti: si detraggono
-        let origins: Vec<i64> = sources.iter().filter(|s| matches!(s.kind, DocKind::Quote | DocKind::CustomerOrder)).map(|s| s.id).collect();
-        if !origins.is_empty() {
-            self.deduct_linked_down_payments(&mut d, &origins)?;
-        }
+        // acconti emessi sui documenti di partenza o su quelli da cui derivano (anche fatturando
+        // un DDT nato da un ordine o da un preventivo con l'acconto): si detraggono
+        let origins: Vec<i64> = sources.iter().map(|s| s.id).collect();
+        self.deduct_linked_down_payments(&mut d, &origins)?;
         if target == DocKind::SelfInvoice {
             self.prepare_self_invoice(&mut d, &sources)?;
         }

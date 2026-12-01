@@ -55,3 +55,11 @@ Ogni voce ha uno di questi stati:
 - barre dell'elenco fatture, del banco, della prima nota, del magazzino e dell'IVA.
 
 **Non verificato a vista**: il pulsante «Arrivo merce» sull'ordine fornitore, perché l'archivio dimostrativo non ha ordini fornitori aperti. Il percorso ordine → arrivo → carico è coperto dai test.
+
+## Correzioni dopo la prova sul PC (0.1.18)
+
+Provando la 0.1.17 sul PC dopo l'aggiornamento automatico sono emerse due cose, ora sistemate:
+- **Acconto lungo la catena dei documenti**: se il preventivo aveva l'acconto e poi diventava ordine e DDT, la fattura fatta dal DDT non detraeva l'acconto da sola (lo proponeva solo fra i documenti da includere). Ora il programma risale la catena delle righe collegate (fattura ← DDT ← ordine ← preventivo) e detrae gli acconti emessi su qualunque documento di partenza, sia trasformando sia con *Includi documenti*.
+- **Pulsanti sulle barre chiare**: nella barra delle righe selezionate degli elenchi i pulsanti si distinguevano poco dallo sfondo. Ora hanno il fondo bianco e un bordo più deciso nel colore della sezione, in tutto il programma.
+
+Test automatici: 283. Collaudo e validazione XSD superati.
