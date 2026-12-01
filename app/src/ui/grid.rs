@@ -714,7 +714,7 @@ impl Grid {
                 }
             });
         }
-        if theme::button(ui, icon::MICROSOFT_EXCEL_LOGO, "Excel").on_hover_text("Esporta in Excel l'elenco così come lo vedi (colonne, ordine e filtro)").clicked() {
+        if theme::button(ui, icon::MICROSOFT_EXCEL_LOGO, "Esporta in Excel").on_hover_text("Esporta in Excel l'elenco così come lo vedi (colonne, ordine e filtro)").clicked() {
             let file = format!("{}.xlsx", title.replace(['/', '\\', ':'], "-"));
             if let Some(p) = rfd::FileDialog::new().add_filter("Excel", &["xlsx"]).set_file_name(&file).save_file() {
                 let vis: Vec<usize> = self.ordered(cols).into_iter().filter(|i| self.visible(&cols[*i])).collect();

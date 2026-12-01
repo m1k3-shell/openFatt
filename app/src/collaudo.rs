@@ -152,6 +152,28 @@ fn collaudo_completo() {
     assert!(xml.contains("<CodiceCommessaConvenzione>#B9BGAQ#</CodiceCommessaConvenzione>"), "{}", xml);
     r.file("fe", &e.file_name, &e.xml);
     r.ok("NSO", "ordine UBL importato, evaso in fattura con la tripletta in DatiOrdineAcquisto");
+    // ------------------------------------------------------------- novità del 01/12/2026
+    // acconto su preventivo con due aliquote e fattura di saldo che lo detrae da sola
+    let v10 = s.vat_codes().unwrap().into_iter().find(|v| v.code == "10").unwrap();
+    let mut q = Document::new(DocKind::Quote);
+    q.party_id = Some(rossi.id);
+    q.lines.push(DocLine { description: "Costruzione semiasse".into(), qty: dec!(1), unit_price: dec!(1000), vat: VatRef::from_code(&v22), ..Default::default() });
+    q.lines.push(DocLine { description: "Montaggio".into(), qty: dec!(1), unit_price: dec!(500), vat: VatRef::from_code(&v10), ..Default::default() });
+    let q = s.save_document(&q).unwrap();
+    let dp = s.issue_document(s.down_payment_from(q.id, dec!(30), true).unwrap().id).unwrap();
+    let (e, issues) = crate::services::create_einvoice(&s, dp.id).unwrap();
+    assert!(!openfatt_fatturapa::has_errors(&issues), "{:?}", issues);
+    let xml = String::from_utf8(e.xml.clone()).unwrap();
+    assert!(xml.contains("<TipoDocumento>TD02</TipoDocumento>") && xml.contains("Acconto su preventivo n."), "{}", xml);
+    r.file("fe", &e.file_name, &e.xml);
+    let saldo = s.issue_document(s.transform(&[q.id], DocKind::Invoice).unwrap().id).unwrap();
+    assert_eq!(openfatt_core::calc::compute(&saldo).unwrap().taxable, dec!(1050));
+    let (e, issues) = crate::services::create_einvoice(&s, saldo.id).unwrap();
+    assert!(!openfatt_fatturapa::has_errors(&issues), "{:?}", issues);
+    let xml = String::from_utf8(e.xml.clone()).unwrap();
+    assert!(xml.contains("<DatiFattureCollegate>"), "{}", xml);
+    r.file("fe", &e.file_name, &e.xml);
+    r.ok("Documenti", "acconto del 30% su preventivo (due aliquote) e fattura di saldo dal preventivo con l'acconto detratto da solo");
     // ------------------------------------------------------------- novità del 28/11/2026
     // agente di commercio: ritenuta 23% sul 50% e contributo Enasarco entro il massimale
     let mut ag = Document::new(DocKind::Invoice);

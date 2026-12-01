@@ -584,7 +584,7 @@ impl Store {
         Ok(())
     }
 
-    fn kind_of(&self, doc_id: i64) -> Result<Option<DocKind>> {
+    pub(crate) fn kind_of(&self, doc_id: i64) -> Result<Option<DocKind>> {
         let k: Option<String> = self.conn().query_row("SELECT kind FROM documents WHERE id = ?1", [doc_id], |r| r.get(0)).optional()?;
         Ok(k.and_then(|k| DocKind::from_code(&k)))
     }
@@ -874,6 +874,8 @@ impl Store {
         // la copia non è la fattura di quello scontrino
         d.from_receipt = None;
         d.from_receipt_id = None;
+        // nemmeno l'acconto di quel preventivo
+        d.down_payment_of = None;
         for l in d.lines.iter_mut() {
             l.id = 0;
             l.source_line_id = None;
@@ -993,41 +995,24 @@ impl Store {
             }
             return self.save_document(&d);
         }
-        // fattura di saldo dalle fatture d'acconto: si detraggono, le righe del lavoro si
-        // aggiungono a mano (o con Includi doc.)
+        // fattura di saldo dalle fatture d'acconto: si detraggono; se erano su un preventivo o
+        // un ordine, si riprende anche il lavoro ancora da fatturare e si detraggono tutti i
+        // suoi acconti aperti
         if sources.iter().all(|s| s.kind == DocKind::DownPaymentInvoice) {
-            let ids: Vec<i64> = sources.iter().map(|s| s.id).collect();
-            self.deduct_down_payments(&mut d, &ids)?;
+            self.settle_down_payments(&mut d, &sources)?;
             return self.save_document(&d);
         }
         for s in &sources {
-            if sources.len() > 1 || s.kind == DocKind::DeliveryNote || s.kind == DocKind::GoodsReceipt {
-                d.lines.push(DocLine {
-                    kind: LineKind::Text,
-                    description: format!("Rif. {} n. {} del {}", s.kind.label(), s.number_label(), s.date.format("%d/%m/%Y")),
-                    source_doc_id: Some(s.id),
-                    ..Default::default()
-                });
-            }
-            for l in &s.lines {
-                let mut nl = l.clone();
-                nl.id = 0;
-                nl.source_doc_id = Some(s.id);
-                nl.source_line_id = if l.kind == LineKind::Item { Some(l.id) } else { None };
-                if l.kind == LineKind::Item && !credit {
-                    let residual = l.qty - self.fulfilled_qty(l.id)? - l.arrived_qty;
-                    if residual <= Decimal::ZERO {
-                        continue;
-                    }
-                    nl.qty = residual;
-                }
-                nl.arrived_qty = Decimal::ZERO;
-                nl.not_incoming = false;
-                d.lines.push(nl);
-            }
+            let with_ref = sources.len() > 1 || s.kind == DocKind::DeliveryNote || s.kind == DocKind::GoodsReceipt;
+            self.append_source_lines(&mut d, s, with_ref)?;
         }
         if d.lines.iter().all(|l| l.kind == LineKind::Text) {
             return Err(StoreError::Invalid("Tutte le righe risultano già evase".into()));
+        }
+        // fattura da preventivi o ordini su cui sono stati emessi acconti: si detraggono
+        let origins: Vec<i64> = sources.iter().filter(|s| matches!(s.kind, DocKind::Quote | DocKind::CustomerOrder)).map(|s| s.id).collect();
+        if !origins.is_empty() {
+            self.deduct_linked_down_payments(&mut d, &origins)?;
         }
         if target == DocKind::SelfInvoice {
             self.prepare_self_invoice(&mut d, &sources)?;

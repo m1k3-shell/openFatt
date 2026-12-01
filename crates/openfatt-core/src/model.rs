@@ -1557,6 +1557,9 @@ pub struct Document {
     /// dello scontrino (vanno in AltriDatiGestionali) e documento di vendita al banco.
     pub from_receipt: Option<RetailRef>,
     pub from_receipt_id: Option<Id>,
+    /// Fattura d'acconto emessa su un preventivo o un ordine: il documento di partenza, per
+    /// proporre l'acconto nella fattura di saldo e il lavoro nell'acconto.
+    pub down_payment_of: Option<Id>,
     /// Commessa interna (lavoro, cantiere, progetto): raggruppa ricavi e costi nelle
     /// statistiche. Non va in fattura (per la PA c'è il codice commessa dei riferimenti).
     pub project: String,
@@ -1611,6 +1614,7 @@ impl Default for Document {
             expected_date: None,
             from_receipt: None,
             from_receipt_id: None,
+            down_payment_of: None,
             project: String::new(),
             created_at: None,
             updated_at: None,

@@ -296,6 +296,10 @@ pub enum Nav {
     DocumentPayment(i64, bool),
     /// Finestra di incasso del documento aperto.
     EditorPayment(bool),
+    /// Apre nel documento aperto la finestra "Includi documenti" (collaudi).
+    EditorInclude,
+    /// Apre nel preventivo aperto la finestra "Fattura d'acconto" (collaudi).
+    EditorDownPayment,
     /// Animazioni dell'interfaccia accese o spente (preferenza della postazione).
     Motion(bool),
     /// Elenco dei DDT con la finestra della fatturazione differita aperta.
