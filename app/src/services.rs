@@ -158,6 +158,14 @@ pub fn temp_file(name: &str, data: &[u8]) -> Result<PathBuf, String> {
     Ok(p)
 }
 
+/// Pagina Ko-fi per sostenere lo sviluppo di openFatt.
+pub const KOFI_URL: &str = "https://ko-fi.com/P4P02BM5IS";
+
+/// Apre la pagina Ko-fi nel browser predefinito.
+pub fn open_kofi() {
+    open_path(Path::new(KOFI_URL));
+}
+
 /// Apre un file (o un indirizzo web) con il programma predefinito di Windows.
 ///
 /// Si usa direttamente ShellExecute: passare dal prompt dei comandi (`cmd /C start`) era

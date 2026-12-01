@@ -4,7 +4,7 @@
 
 Scritto in Rust, applicazione desktop nativa per Windows. Licenza **AGPL-3.0-or-later**.
 
-openFatt è gratuito e open source. Se ti è utile, puoi sostenerne lo sviluppo con una donazione su Ko-fi:
+openFatt è gratuito e open source. Se ti è utile, puoi sostenerne lo sviluppo con una donazione su Ko-fi (il collegamento c'è anche nel programma: «Sostieni openFatt» in basso e in Opzioni):
 
 [![ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/P4P02BM5IS)
 
@@ -40,6 +40,10 @@ openFatt è gratuito e open source. Se ti è utile, puoi sostenerne lo sviluppo 
   - dall'acconto (*Fattura di saldo*): si riprende anche il lavoro del preventivo ancora da fatturare.
 
   *Includi documenti* sul preventivo fa lo stesso in una fattura già aperta.
+
+  L'acconto si può fare anche partendo da una nuova fattura d'acconto: *Includi documenti* propone i preventivi e gli ordini del cliente, si sceglie quello giusto e si scrive l'importo.
+
+  Nella fattura di saldo *Includi documenti* propone il preventivo e i suoi acconti. Si sceglie il preventivo, che porta con sé l'acconto: la fattura avrà «Rif. Preventivo n. … del …», le righe del lavoro e «Acconto rif. fattura n. … del …» in negativo. Scegliendo solo l'acconto di un preventivo ancora da fatturare, il programma avvisa di scegliere il preventivo.
 - **Fatture d'acconto e saldo**: nella fattura di saldo *Detrai acconti...* spunta una o più fatture d'acconto del cliente: per ognuna il riferimento alla fattura d'acconto e una riga con l'imponibile in negativo per aliquota (con ritenuta e cassa come nell'acconto). Si propone solo quanto resta da detrarre; annullando il saldo l'acconto torna disponibile. Dall'elenco delle fatture d'acconto si crea direttamente la *Fattura di saldo*. Nelle statistiche il saldo conta per l'intero lavoro; le provvigioni dell'agente maturano sulla fattura d'acconto e sul saldo si toglie quella già riconosciuta, con la stessa aliquota.
 - **Scontrino → fattura**: dall'elenco delle vendite al banco *Fattura* crea la fattura con le stesse righe e la stessa data, gli estremi del documento commerciale in AltriDatiGestionali (`N.DOC.COMM`, FAQ AdE n. 45 del 21/12/2018), senza secondo scarico né nuove scadenze; la vendita esce dai corrispettivi del giorno, così l'IVA si conta una volta.
 - **Commessa interna** sui documenti di vendita e di acquisto: in *Statistiche* ricavi, costi e margine per commessa.
@@ -217,7 +221,7 @@ Al primo avvio si crea un archivio vuoto oppure un **archivio dimostrativo** con
 
 ## Verifiche
 
-- **283 test automatici** (`cargo test --workspace`), tra cui gli esempi numerici dell'Elenco controlli SdI, la rilettura degli esempi ufficiali FatturaPA e delle notifiche SdI, il percorso completo sull'archivio dimostrativo, il ciclo SdI simulato con le notifiche ufficiali di esempio (scarto, mancata consegna, rifiuto della PA), la riconciliazione da estratti conto camt.053 sintetici.
+- **284 test automatici** (`cargo test --workspace`), tra cui gli esempi numerici dell'Elenco controlli SdI, la rilettura degli esempi ufficiali FatturaPA e delle notifiche SdI, il percorso completo sull'archivio dimostrativo, il ciclo SdI simulato con le notifiche ufficiali di esempio (scarto, mancata consegna, rifiuto della PA), la riconciliazione da estratti conto camt.053 sintetici.
 - **Collaudo completo** (`cargo test -p openfatt collaudo -- --nocapture`): percorre tutte le funzioni (righe speciali, valuta, dichiarazione d'intento, NSO, produzione, distinte bancarie, LIPE, agenti, statistiche, ricorrenti, carte, negozio online, utenti e blocchi, fine anno, conservazione, interscambio, copie di sicurezza) e salva i file prodotti in `target/collaudo` con un rapporto.
 - I file prodotti sono **validi contro gli schemi ufficiali**: fatture elettroniche (`tools/valida-xsd.ps1`, schema VFPR12 1.2.3), bonifici e SDD CBI (`tools/valida-cbi.ps1`), Comunicazione LIPE (`tools/valida-lipe.ps1`).
 - Codici a barre riletti con un decodificatore indipendente (ZXing); firme verificate con il validatore di .NET.

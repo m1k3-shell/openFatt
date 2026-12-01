@@ -69,6 +69,9 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
         ui.selectable_value(&mut st.tab, Tab::Carriers, "Vettori");
         ui.selectable_value(&mut st.tab, Tab::Users, "Dati, utenti e postazioni");
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if super::theme::button(ui, super::theme::icon::HEART, "Sostieni openFatt").on_hover_text(format!("openFatt è gratuito: se ti è utile puoi sostenerne lo sviluppo con una donazione su Ko-fi ({})", services::KOFI_URL)).clicked() {
+                services::open_kofi();
+            }
             if super::theme::button(ui, super::theme::icon::PALETTE, "Aspetto...").on_hover_text("Colori delle sezioni, barra delle sezioni e finestre").clicked() {
                 cx.nav.push(Nav::Appearance);
             }
