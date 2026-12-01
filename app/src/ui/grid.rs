@@ -310,6 +310,8 @@ struct Cached {
 pub struct Events {
     /// Doppio clic (o Invio) su una riga.
     pub opened: Option<i64>,
+    /// Clic su una riga (anche su quella già selezionata).
+    pub clicked: Option<i64>,
 }
 
 impl Grid {
@@ -968,6 +970,7 @@ impl Grid {
             self.anchor = Some(k);
         }
         if let Some((k, m)) = click {
+            ev.clicked = Some(k);
             if self.keep_selection {
                 self.anchor = Some(k);
             } else if m.shift {
