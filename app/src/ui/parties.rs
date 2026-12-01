@@ -74,6 +74,11 @@ impl State {
         self.pin_seen = None;
     }
 
+    /// Tornando alla schermata le note fissate ancora attive si mostrano di nuovo.
+    pub fn rearm_pins(&mut self) {
+        self.pin_seen = None;
+    }
+
     /// Collaudi: apre la finestra delle note fissate del soggetto, senza l'avviso.
     pub fn open_pin_notes(&mut self, id: i64, title: &str) {
         self.focus(id, "");
@@ -372,6 +377,10 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, role: PartyRole) {
         st.selected = st.grid.single().or(if st.panel.as_ref().map(|p| p.id == 0).unwrap_or(false) { None } else { st.selected.filter(|id| st.grid.selected.contains(id)) });
         if let Some(id) = ev.opened {
             st.editing = list.iter().find(|p| p.id == id).cloned();
+        }
+        // un clic sulla riga, anche già scelta, rimostra le note fissate ancora attive
+        if ev.clicked.is_some() {
+            st.pin_seen = None;
         }
     });
 

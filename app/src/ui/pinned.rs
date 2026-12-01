@@ -257,27 +257,40 @@ mod tests {
         None
     }
 
-    struct Ui1 {
+    /// Interfaccia senza finestra: si disegna, si legge cosa c'è e si clicca davvero.
+    struct Headless {
         ctx: egui::Context,
         shapes: Vec<Shape>,
     }
 
-    impl Ui1 {
-        fn frame(&mut self, events: Vec<Event>, alerts: &mut Alerts, store: &Store, msgs: &mut Msgs) {
+    impl Headless {
+        fn new() -> Self {
+            let ctx = egui::Context::default();
+            theme::install(&ctx);
+            Headless { ctx, shapes: Vec::new() }
+        }
+        fn frame(&mut self, events: Vec<Event>, draw: &mut dyn FnMut(&egui::Context)) {
             let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0))), events, ..Default::default() };
-            let out = self.ctx.run(raw, |ctx| alerts.show(ctx, store, msgs));
+            let out = self.ctx.run(raw, |ctx| draw(ctx));
             self.shapes = out.shapes.into_iter().map(|c| c.shape).collect();
         }
-        fn click(&mut self, text: &str, alerts: &mut Alerts, store: &Store, msgs: &mut Msgs) {
-            // la finestra si ridimensiona e si ricentra: si lascia assestare prima di misurare
-            self.frame(vec![], alerts, store, msgs);
-            self.frame(vec![], alerts, store, msgs);
-            let p = find_text(&self.shapes, text).unwrap_or_else(|| panic!("manca il pulsante {}", text));
+        fn settle(&mut self, draw: &mut dyn FnMut(&egui::Context)) {
+            // le finestre si ridimensionano e si ricentrano: si lasciano assestare
+            self.frame(vec![], draw);
+            self.frame(vec![], draw);
+        }
+        fn click(&mut self, text: &str, draw: &mut dyn FnMut(&egui::Context)) {
+            self.settle(draw);
+            let p = find_text(&self.shapes, text).unwrap_or_else(|| panic!("manca {}", text));
             let btn = |pressed| Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
-            self.frame(vec![Event::PointerMoved(p)], alerts, store, msgs);
-            self.frame(vec![btn(true)], alerts, store, msgs);
-            self.frame(vec![btn(false)], alerts, store, msgs);
-            self.frame(vec![], alerts, store, msgs);
+            self.frame(vec![Event::PointerMoved(p)], draw);
+            self.frame(vec![btn(true)], draw);
+            self.frame(vec![btn(false)], draw);
+            self.settle(draw);
+        }
+        fn type_text(&mut self, text: &str, draw: &mut dyn FnMut(&egui::Context)) {
+            self.frame(vec![Event::Text(text.into())], draw);
+            self.settle(draw);
         }
         fn shows(&self, text: &str) -> bool {
             find_text(&self.shapes, text).is_some()
@@ -293,32 +306,57 @@ mod tests {
         let req = || PinRequest { entity: "party", id: c.id, title: "Rossi".into() };
         let mut alerts = Alerts::default();
         let mut msgs = Msgs::default();
-        let mut ui = Ui1 { ctx: egui::Context::default(), shapes: Vec::new() };
-        theme::install(&ui.ctx);
+        let mut ui = Headless::new();
 
         // la stessa cosa richiesta due volte compare una volta sola
         alerts.push(vec![req(), req()]);
-        ui.frame(vec![], &mut alerts, &store, &mut msgs);
-        ui.frame(vec![], &mut alerts, &store, &mut msgs);
+        ui.settle(&mut |x| alerts.show(x, &store, &mut msgs));
         assert!(ui.shows("2 note fissate") && ui.shows("Pagamento solo anticipato") && ui.shows("Nuova sede a Milano"));
 
         // «Ok, visionato» sulla prima: si spegne nell'archivio, la seconda resta a video
-        ui.click("Ok, visionato", &mut alerts, &store, &mut msgs);
+        ui.click("Ok, visionato", &mut |x| alerts.show(x, &store, &mut msgs));
         let act = store.active_pinned_notes("party", c.id).unwrap();
         assert_eq!(act.len(), 1);
         assert!(act.iter().all(|n| n.id != n1));
         assert!(!ui.shows("Pagamento solo anticipato") && ui.shows("Nuova sede a Milano"));
 
         // «Continua segnalazione»: l'avviso si chiude ma la nota resta attiva
-        ui.click("Continua segnalazione", &mut alerts, &store, &mut msgs);
+        ui.click("Continua segnalazione", &mut |x| alerts.show(x, &store, &mut msgs));
         assert!(!ui.shows("Nuova sede a Milano"));
         assert_eq!(store.active_pinned_count("party", c.id).unwrap(), 1);
 
         // alla prossima apertura ricompare solo quella
         alerts.push(vec![req()]);
-        ui.frame(vec![], &mut alerts, &store, &mut msgs);
-        ui.frame(vec![], &mut alerts, &store, &mut msgs);
+        ui.settle(&mut |x| alerts.show(x, &store, &mut msgs));
         assert!(ui.shows("Nuova sede a Milano") && !ui.shows("Pagamento solo anticipato"));
     }
-}
 
+    #[test]
+    fn finestra_scrivi_visiona_riattiva() {
+        let store = Store::open_in_memory().unwrap();
+        let p = store.save_product(&openfatt_core::model::Product { code: "MAGLIA".into(), description: "Maglia".into(), ..Default::default() }).unwrap();
+        let mut dialog = NotesDialog::new("product", p.id, "Maglia");
+        let mut msgs = Msgs::default();
+        let mut ui = Headless::new();
+        let mut open = true;
+
+        // si scrive nel riquadro e si fissa la nota
+        ui.click("es. Pagamento solo anticipato", &mut |x| open &= dialog.show(x, &store, &mut msgs));
+        ui.type_text("Taglie piccole esaurite", &mut |x| open &= dialog.show(x, &store, &mut msgs));
+        ui.click("Fissa la nota", &mut |x| open &= dialog.show(x, &store, &mut msgs));
+        let notes = store.pinned_notes("product", p.id).unwrap();
+        assert_eq!(notes.len(), 1, "{:?}", msgs.list.iter().map(|m| m.text.clone()).collect::<Vec<_>>());
+        assert!(notes[0].active && notes[0].text == "Taglie piccole esaurite");
+        assert!(ui.shows("Taglie piccole esaurite"));
+
+        ui.click("Segna visionata", &mut |x| open &= dialog.show(x, &store, &mut msgs));
+        assert!(!store.pinned_notes("product", p.id).unwrap()[0].active);
+        assert!(ui.shows("Visionata il"));
+
+        ui.click("Riattiva", &mut |x| open &= dialog.show(x, &store, &mut msgs));
+        assert!(store.pinned_notes("product", p.id).unwrap()[0].active);
+
+        ui.click("Chiudi", &mut |x| open &= dialog.show(x, &store, &mut msgs));
+        assert!(!open);
+    }
+}

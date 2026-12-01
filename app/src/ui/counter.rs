@@ -47,6 +47,8 @@ pub struct State {
     card_code: String,
     gift_use: Decimal,
     touch: bool,
+    /// Articoli di cui si sono già mostrate le note fissate in questa vendita.
+    pins_shown: std::collections::HashSet<i64>,
 }
 
 impl Default for State {
@@ -56,6 +58,7 @@ impl Default for State {
             sales_grid: Grid::new("banco-vendite"),
             tab: Tab::Till,
             cart: Vec::new(),
+            pins_shown: Default::default(),
             code: String::new(),
             party: None,
             customer_tax_code: String::new(),
@@ -98,6 +101,16 @@ pub fn rt_config(store: &openfatt_store::Store) -> RtConfig {
 fn gross_price(p: &Product, vats: &[VatCode]) -> (Decimal, VatRef) {
     let v = p.vat_id.and_then(|id| vats.iter().find(|v| v.id == id)).map(VatRef::from_code).unwrap_or(VatRef { vat_id: None, rate: Decimal::from(22), natura: None, legal_ref: String::new(), split: false });
     (round2(p.price * (Decimal::ONE + v.rate / Decimal::ONE_HUNDRED)), v)
+}
+
+/// Note fissate dell'articolo, la prima volta che entra nella vendita.
+fn pin_product(st: &mut State, msgs: &mut super::Msgs, p: &Product) {
+    if st.cart.is_empty() {
+        st.pins_shown.clear();
+    }
+    if st.pins_shown.insert(p.id) {
+        msgs.pin("product", p.id, format!("{} {}", p.code, p.description).trim().to_string());
+    }
 }
 
 fn add_product(st: &mut State, p: &Product, vats: &[VatCode]) {
@@ -396,12 +409,14 @@ fn till(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
                 match cx.store.find_scanned(&code) {
                     Ok(Some(hit)) if hit.distinct_line() => {
                         // etichetta della bilancia o GS1-128: una riga per lettura
+                        pin_product(st, cx.msgs, &hit.product);
                         add_scanned(st, &hit, qty, &vats);
                         if st.party.is_some() {
                             reprice_cart(cx.store, st);
                         }
                     }
                     Ok(Some(hit)) => {
+                        pin_product(st, cx.msgs, &hit.product);
                         add_product_variant(st, &hit.product, &hit.variant, &vats);
                         if st.party.is_some() {
                             reprice_cart(cx.store, st);
@@ -434,6 +449,7 @@ fn till(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
             });
             ui.data_mut(|d| d.insert_temp(search_id, search));
             if let Some(p) = picked {
+                pin_product(st, cx.msgs, &p);
                 add_product(st, &p, &vats);
                 if st.party.is_some() {
                     reprice_cart(cx.store, st);
@@ -584,6 +600,9 @@ fn till(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
                     if let Some(p) = widgets::party_picker(ui, cx.store, "pos_party", &current, Some(PartyRole::Customer), 200.0) {
                         if st.customer_tax_code.is_empty() {
                             st.customer_tax_code = if p.tax_code.is_empty() { p.vat_number.clone() } else { p.tax_code.clone() };
+                        }
+                        if st.party.as_ref().map(|x| x.id) != Some(p.id) {
+                            cx.msgs.pin("party", p.id, p.display_name());
                         }
                         st.party = Some(p);
                         reprice_cart(cx.store, st);
@@ -1154,6 +1173,7 @@ fn touch_keys(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, vats: &[VatCode])
                 let label = format!("{}\n€ {}", super::widgets::truncate(&p.description, 22), eur(g));
                 if ui.add(egui::Button::new(RichText::new(label).size(15.0)).min_size(egui::vec2(132.0, 64.0)).wrap()).clicked() {
                     if p.variants.is_empty() {
+                        pin_product(st, cx.msgs, p);
                         add_product(st, p, vats);
                         if st.party.is_some() {
                             reprice_cart(cx.store, st);

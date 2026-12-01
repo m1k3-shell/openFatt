@@ -641,6 +641,13 @@ impl OpenFattApp {
                             continue;
                         }
                     }
+                    if s != self.screen {
+                        match s {
+                            Screen::Parties(_) => self.parties.rearm_pins(),
+                            Screen::Products => self.products.rearm_pins(),
+                            _ => {}
+                        }
+                    }
                     self.screen = s;
                 }
                 Nav::OpenDocument(id) => {

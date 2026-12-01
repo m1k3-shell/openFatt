@@ -82,6 +82,11 @@ impl State {
         // aperto dalla ricerca: le note fissate si mostrano di nuovo
         self.pin_seen = None;
     }
+
+    /// Tornando alla schermata le note fissate ancora attive si mostrano di nuovo.
+    pub fn rearm_pins(&mut self) {
+        self.pin_seen = None;
+    }
 }
 
 /// Ricalcola i prezzi dei listini dell'articolo (quelli inseriti a mano restano).
@@ -1082,6 +1087,10 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
         st.selected = st.grid.single().or(if st.panel.as_ref().map(|p| p.id == 0).unwrap_or(false) { None } else { st.selected.filter(|id| st.grid.selected.contains(id)) });
         if let Some(id) = ev.opened {
             st.editing = list.iter().find(|p| p.id == id).cloned();
+        }
+        // un clic sulla riga, anche già scelta, rimostra le note fissate ancora attive
+        if ev.clicked.is_some() {
+            st.pin_seen = None;
         }
     });
 
