@@ -1378,3 +1378,78 @@ fn acconto_sul_preventivo_detratto_fatturando_il_ddt() {
     assert_eq!(rep.deducted, vec![dp.number_label()]);
     assert_eq!(openfatt_core::calc::compute(&inv).unwrap().taxable, dec!(800));
 }
+
+/// Il flusso descritto dal cliente: preventivo "maglia" da 20 €, fattura d'acconto da 5 €
+/// fatta da "Includi documenti", fattura di saldo che riprende il preventivo e detrae l'acconto.
+#[test]
+fn flusso_cliente_preventivo_acconto_saldo() {
+    let (s, c, _p, v) = setup();
+    let q = s.issue_document(new_doc(&s, DocKind::Quote, &c, d(2026, 11, 15), vec![DocLine { description: "maglia".into(), qty: dec!(1), unit_price: dec!(20), vat: v.clone(), ..Default::default() }]).id).unwrap();
+    // fattura d'acconto nuova: "Includi documenti" propone il preventivo
+    let mut dp = Document::new(DocKind::DownPaymentInvoice);
+    dp.date = d(2026, 11, 16);
+    dp.party_id = Some(c.id);
+    let offers = s.includable_documents(&dp).unwrap();
+    assert_eq!(offers.iter().map(|x| x.id).collect::<Vec<_>>(), vec![q.id]);
+    s.fill_down_payment(&mut dp, q.id, dec!(5), false).unwrap();
+    assert_eq!(dp.down_payment_of, Some(q.id));
+    assert_eq!(dp.lines[0].description, format!("Acconto su preventivo n. {} del 15/11/2026", q.number_label()));
+    assert!(s.fill_down_payment(&mut dp, q.id, dec!(5), false).is_err(), "una sola volta");
+    assert!(s.includable_documents(&dp).unwrap().is_empty(), "già collegata al preventivo");
+    let dp = s.issue_document(s.save_document(&dp).unwrap().id).unwrap();
+
+    // fattura di saldo: proposti sia il preventivo sia l'acconto, con il suo preventivo
+    let mut inv = Document::new(DocKind::Invoice);
+    inv.date = d(2026, 11, 30);
+    inv.party_id = Some(c.id);
+    let offers = s.includable_documents(&inv).unwrap();
+    assert_eq!(offers.iter().map(|x| x.id).collect::<Vec<_>>(), vec![q.id, dp.id]);
+    assert!(offers[1].note.starts_with("acconto su preventivo n."), "{}", offers[1].note);
+    // solo l'acconto: errore, va scelto il preventivo
+    let err = s.include_documents(&mut inv.clone(), &[dp.id]).unwrap_err().to_string();
+    assert!(err.contains("selezionare il preventivo"), "{}", err);
+    // il preventivo porta con sé l'acconto: Rif. preventivo, maglia 20, acconto -5 = 15 + IVA
+    let rep = s.include_documents(&mut inv, &[q.id]).unwrap();
+    assert_eq!(rep.deducted, vec![dp.number_label()]);
+    let texts: Vec<String> = inv.lines.iter().map(|l| l.description.clone()).collect();
+    assert_eq!(texts, vec![
+        format!("Rif. Preventivo n. {} del 15/11/2026", q.number_label()),
+        "maglia".to_string(),
+        format!("Acconto rif. fattura n. {} del 16/11/2026", dp.number_label()),
+    ]);
+    let t = openfatt_core::calc::compute(&inv).unwrap();
+    assert_eq!((t.taxable, t.tax), (dec!(15), dec!(3.30)));
+    // scegliendo entrambi va bene lo stesso, senza detrarre due volte
+    let mut inv2 = Document::new(DocKind::Invoice);
+    inv2.party_id = Some(c.id);
+    s.include_documents(&mut inv2, &[q.id, dp.id]).unwrap();
+    assert_eq!(openfatt_core::calc::compute(&inv2).unwrap().taxable, dec!(15));
+}
+
+/// Prepara su un archivio dimostrativo esistente lo scenario del cliente per le catture
+/// dello schermo: OPENFATT_SCENARIO=percorso.gadb cargo test -p openfatt-store -- --ignored scenario_catture
+#[test]
+#[ignore]
+fn scenario_catture() {
+    let Ok(path) = std::env::var("OPENFATT_SCENARIO") else { return };
+    let s = Store::open(std::path::Path::new(&path)).unwrap();
+    let c = s.parties(&PartyFilter::default()).unwrap().into_iter().find(|p| p.name.starts_with("Rossi")).unwrap();
+    let v = VatRef::from_code(&s.vat_codes().unwrap().into_iter().find(|v| v.code == "22").unwrap());
+    let today = chrono::Local::now().date_naive();
+    let mut q = Document::new(DocKind::Quote);
+    q.date = today;
+    q.party_id = Some(c.id);
+    q.lines.push(DocLine { description: "maglia".into(), qty: dec!(1), unit_price: dec!(20), vat: v.clone(), ..Default::default() });
+    let q = s.issue_document(s.save_document(&q).unwrap().id).unwrap();
+    let mut empty = Document::new(DocKind::DownPaymentInvoice);
+    empty.party_id = Some(c.id);
+    let empty = s.save_document(&empty).unwrap();
+    let mut dp = Document::new(DocKind::DownPaymentInvoice);
+    dp.party_id = Some(c.id);
+    s.fill_down_payment(&mut dp, q.id, dec!(5), false).unwrap();
+    let dp = s.issue_document(s.save_document(&dp).unwrap().id).unwrap();
+    let mut inv = Document::new(DocKind::Invoice);
+    inv.party_id = Some(c.id);
+    let inv = s.save_document(&inv).unwrap();
+    println!("SCENARIO preventivo={} acconto_vuoto={} acconto={} fattura={}", q.id, empty.id, dp.id, inv.id);
+}

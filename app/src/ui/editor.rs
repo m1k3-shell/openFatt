@@ -503,7 +503,7 @@ impl Editor {
                 self.tab = DocTab::Payment;
             }
             // solo per i documenti che possono riprendere preventivi, ordini, DDT, arrivi o acconti
-            let can_include = !openfatt_store::source_kinds(self.doc.kind).is_empty() || openfatt_store::can_deduct_down_payments(self.doc.kind);
+            let can_include = !openfatt_store::source_kinds(self.doc.kind).is_empty() || openfatt_store::can_deduct_down_payments(self.doc.kind) || self.doc.kind == DocKind::DownPaymentInvoice;
             if can_save && can_include && !self.doc.kind.is_internal() {
                 // documenti in sospeso del cliente o fornitore: il numero si vede sul pulsante
                 let linked = self.doc.lines.iter().filter(|l| l.source_doc_id.is_some()).count();

@@ -28,6 +28,8 @@ pub struct Includable {
     pub partial: bool,
     /// Fattura d'acconto: imponibile ancora da detrarre.
     pub down_payment: Option<Decimal>,
+    /// Per un acconto: il documento su cui è stato emesso ("acconto su preventivo n. 1 del ...").
+    pub note: String,
 }
 
 impl Includable {
@@ -183,7 +185,15 @@ impl Store {
     /// DDT e arrivi con righe non ancora riprese, e per le fatture gli acconti da detrarre.
     pub fn includable_documents(&self, d: &Document) -> Result<Vec<Includable>> {
         let Some(party) = d.party_id else { return Ok(Vec::new()) };
-        let kinds = source_kinds(d.kind);
+        // nella fattura d'acconto si sceglie il preventivo (o l'ordine) su cui è l'acconto
+        let kinds = if d.kind == DocKind::DownPaymentInvoice {
+            if d.down_payment_of.is_some() {
+                return Ok(Vec::new());
+            }
+            vec![DocKind::Quote, DocKind::CustomerOrder]
+        } else {
+            source_kinds(d.kind)
+        };
         let mut out = Vec::new();
         if !kinds.is_empty() {
             let f = DocFilter { kinds: kinds.clone(), party_id: Some(party), ..Default::default() };
@@ -215,7 +225,7 @@ impl Store {
                 if open_lines == 0 {
                     continue;
                 }
-                out.push(Includable { id: s.id, kind: s.kind, number_label: s.number_label.clone(), date: s.date, total: s.total, open_lines, partial, down_payment: None });
+                out.push(Includable { id: s.id, kind: s.kind, number_label: s.number_label.clone(), date: s.date, total: s.total, open_lines, partial, down_payment: None, note: String::new() });
             }
         }
         if can_deduct_down_payments(d.kind) {
@@ -223,7 +233,11 @@ impl Store {
                 if d.lines.iter().any(|l| crate::deducted_down_payment(l) == Some(dp.id)) {
                     continue;
                 }
-                out.push(Includable { id: dp.id, kind: DocKind::DownPaymentInvoice, number_label: dp.number_label.clone(), date: dp.date, total: dp.total, open_lines: 0, partial: !dp.deducted.is_zero(), down_payment: Some(dp.residual) });
+                let note = match self.document(dp.id)?.down_payment_of.and_then(|o| self.document(o).ok()) {
+                    Some(o) => format!("acconto su {}", origin_text(&o)),
+                    None => String::new(),
+                };
+                out.push(Includable { id: dp.id, kind: DocKind::DownPaymentInvoice, number_label: dp.number_label.clone(), date: dp.date, total: dp.total, open_lines: 0, partial: !dp.deducted.is_zero(), down_payment: Some(dp.residual), note });
             }
         }
         out.sort_by(|a, b| a.date.cmp(&b.date).then(a.id.cmp(&b.id)));
@@ -239,7 +253,6 @@ impl Store {
         sources.sort_by(|a, b| a.date.cmp(&b.date).then(a.number.cmp(&b.number)));
         let mut deduct: Vec<i64> = Vec::new();
         let kinds = source_kinds(d.kind);
-        let had_items = d.lines.iter().any(|l| l.kind == LineKind::Item);
         for s in &sources {
             if s.status == DocStatus::Cancelled {
                 return Err(StoreError::Invalid(format!("{} è annullato", s.title())));
@@ -260,7 +273,34 @@ impl Store {
                 if !can_deduct_down_payments(d.kind) {
                     return Err(StoreError::Invalid(format!("{} si detrae in una fattura di saldo", s.title())));
                 }
-                deduct.push(s.id);
+                // acconto su un preventivo (o ordine) ancora da fatturare: si sceglie il
+                // preventivo, che porta con sé il lavoro e l'acconto
+                if let Some(o) = s.down_payment_of.filter(|o| !ids.contains(o)) {
+                    if let Ok(origin) = self.document(o) {
+                        let mut pending = false;
+                        if origin.status != DocStatus::Cancelled && !(origin.order_status == OrderStatus::Concluded && origin.kind.has_order_state()) {
+                            for l in origin.lines.iter().filter(|l| l.kind == LineKind::Item && !l.qty.is_zero()) {
+                                if self.residual_for(l, d)? > Decimal::ZERO {
+                                    pending = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if pending {
+                            return Err(StoreError::Invalid(format!(
+                                "La fattura d'acconto n. {} del {} è un acconto su {}: selezionare il {}, che porta con sé il lavoro e l'acconto",
+                                s.number_label(),
+                                s.date.format("%d/%m/%Y"),
+                                origin_text(&origin),
+                                origin.kind.label().to_lowercase()
+                            )));
+                        }
+                    }
+                }
+                // già aggiunto dal suo preventivo, se scelti insieme
+                if !deduct.contains(&s.id) {
+                    deduct.push(s.id);
+                }
                 continue;
             }
             if !kinds.contains(&s.kind) {
@@ -272,8 +312,8 @@ impl Store {
             if matches!(s.kind, DocKind::DeliveryNote | DocKind::GoodsReceipt) && s.status != DocStatus::Issued {
                 return Err(StoreError::Invalid(format!("{} deve essere emesso", s.title())));
             }
-            let with_ref = sources.len() > 1 || had_items || matches!(s.kind, DocKind::DeliveryNote | DocKind::GoodsReceipt);
-            let n = self.append_source_lines(d, s, with_ref)?;
+            // sempre il riferimento al documento ripreso ("Rif. Preventivo n. 1 del ...")
+            let n = self.append_source_lines(d, s, true)?;
             if n > 0 {
                 rep.lines += n;
                 rep.documents.push(format!("{} {}", s.kind.label(), s.number_label()));
@@ -361,7 +401,29 @@ impl Store {
     /// documento, con la ritenuta e la cassa delle sue righe. `amount` è l'imponibile
     /// dell'acconto oppure, con `percent`, la percentuale dell'imponibile del documento.
     pub fn down_payment_from(&self, origin_id: i64, amount: Decimal, percent: bool) -> Result<Document> {
+        let mut d = Document::new(DocKind::DownPaymentInvoice);
+        self.fill_down_payment(&mut d, origin_id, amount, percent)?;
+        self.save_document(&d)
+    }
+
+    /// Completa una fattura d'acconto (anche già aperta, da "Includi documenti") con
+    /// l'acconto sul preventivo o sull'ordine indicato: collegamento, dati del cliente e
+    /// righe "Acconto su preventivo n. ... del ...".
+    pub fn fill_down_payment(&self, d: &mut Document, origin_id: i64, amount: Decimal, percent: bool) -> Result<()> {
+        if d.kind != DocKind::DownPaymentInvoice {
+            return Err(StoreError::Invalid(format!("L'acconto su un preventivo si fattura con una fattura d'acconto, non con {}", d.kind.label().to_lowercase())));
+        }
+        if let Some(prev) = d.down_payment_of {
+            if prev != origin_id {
+                let t = self.document(prev).map(|p| p.title()).unwrap_or_default();
+                return Err(StoreError::Invalid(format!("Questa fattura d'acconto è già su {}", t)));
+            }
+            return Err(StoreError::Invalid("Questa fattura d'acconto ha già le righe dell'acconto: modificare l'importo nella riga".into()));
+        }
         let s = self.document(origin_id)?;
+        if d.party_id.is_some() && s.party_id.is_some() && d.party_id != s.party_id {
+            return Err(StoreError::Invalid(format!("{} è intestato a {}", s.title(), s.party.display_name())));
+        }
         if !matches!(s.kind, DocKind::Quote | DocKind::CustomerOrder) {
             return Err(StoreError::Invalid(format!("L'acconto si fattura da un preventivo o da un ordine, non da {}", s.kind.label().to_lowercase())));
         }
@@ -391,7 +453,6 @@ impl Store {
         if total > base {
             return Err(StoreError::Invalid(format!("L'acconto di € {} supera l'imponibile del documento (€ {})", total, base)));
         }
-        let mut d = Document::new(DocKind::DownPaymentInvoice);
         d.party_id = s.party_id;
         d.party = s.party.clone();
         d.payment_id = s.payment_id;
@@ -427,7 +488,7 @@ impl Store {
             }
             d.lines.push(DocLine { kind: LineKind::Item, description, qty: Decimal::ONE, unit_price: unit, vat, withholding, pension_fund, ..Default::default() });
         }
-        self.save_document(&d)
+        Ok(())
     }
 
     /// Fattura di saldo da fatture d'acconto: si riprende il lavoro del preventivo o

@@ -456,7 +456,7 @@ impl Store {
 
     /// Detrae dalla fattura di saldo le fatture d'acconto indicate: riferimento alla fattura
     /// d'acconto (DatiFattureCollegate) e, per ogni aliquota, una riga con l'importo in
-    /// negativo ("Acconto fattura n. ... del ..."). Si detrae quanto resta di ogni acconto.
+    /// negativo ("Acconto rif. fattura n. ... del ..."). Si detrae quanto resta di ogni acconto.
     pub fn deduct_down_payments(&self, doc: &mut Document, ids: &[i64]) -> Result<()> {
         if !can_deduct_down_payments(doc.kind) {
             return Err(StoreError::Invalid(format!("Gli acconti si detraggono da una fattura, non da {}", doc.kind.label().to_lowercase())));
@@ -519,7 +519,7 @@ impl Store {
                     continue;
                 }
                 let unit = if doc.prices_include_vat { round2(amount + amount * vat.rate / Decimal::ONE_HUNDRED) } else { amount };
-                let mut description = format!("Acconto fattura n. {} del {}", number, date_s);
+                let mut description = format!("Acconto rif. fattura n. {} del {}", number, date_s);
                 if multi {
                     description.push_str(&if vat.rate.is_zero() { format!(" ({})", vat.natura.clone().unwrap_or_default()) } else { format!(" (IVA {}%)", vat.rate.normalize()) });
                 }
@@ -830,7 +830,7 @@ mod tests {
         let ded: Vec<&DocLine> = saldo.lines.iter().filter(|l| deducted_down_payment(l).is_some()).collect();
         assert_eq!(ded.len(), 2);
         assert_eq!(ded[0].unit_price, dec!(-1000));
-        assert_eq!(ded[0].description, format!("Acconto fattura n. {} del 01/09/2026", acc1.number_label()));
+        assert_eq!(ded[0].description, format!("Acconto rif. fattura n. {} del 01/09/2026", acc1.number_label()));
         assert!(s.deduct_down_payments(&mut saldo, &[acc1.id]).is_err());
         let saldo = s.save_document(&saldo).unwrap();
         let t = calc::compute(&saldo).unwrap();
