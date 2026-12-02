@@ -227,8 +227,9 @@ fn fresh_and_reports(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
                     st_reload(list, cx);
                 }
             });
-            if save {
-                cx.msgs.check(cx.store.set_scheduled_reports(list), "");
+            if save && cx.msgs.check(cx.store.set_scheduled_reports(list), "").is_some() {
+                // cartelle scelte su questo computer: autorizzate qui
+                crate::postazione::approve_report_folders(&list.iter().map(|r| r.folder.trim().to_string()).collect::<Vec<_>>());
             }
         });
     });

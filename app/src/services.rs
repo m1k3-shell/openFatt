@@ -284,6 +284,8 @@ pub struct InboundSummary {
     pub duplicates: usize,
     pub errors: Vec<String>,
     pub sdi_address_changed: Option<String>,
+    /// Messaggi con allegati da fattura che non arrivano dallo SdI: non acquisiti.
+    pub untrusted: Vec<String>,
 }
 
 impl InboundSummary {
@@ -297,6 +299,9 @@ impl InboundSummary {
         }
         if !self.errors.is_empty() {
             s.push_str(&format!(". {} errori:\n{}", self.errors.len(), self.errors.join("\n")));
+        }
+        if !self.untrusted.is_empty() {
+            s.push_str(&format!(". {} messaggi NON acquisiti perché non arrivano dallo SdI", self.untrusted.len()));
         }
         s
     }
@@ -337,10 +342,32 @@ pub fn import_file(store: &Store, file_name: &str, bytes: &[u8], sum: &mut Inbou
 
 /// Elabora i messaggi letti dalla casella PEC.
 pub fn process_inbound(store: &Store, msgs: Vec<InboundMessage>) -> InboundSummary {
+    process_inbound_in(store, msgs, &crate::config::documents_dir().join("Da controllare"))
+}
+
+/// Come `process_inbound`; i file dei messaggi non certificati dallo SdI vanno in `quarantine`.
+fn process_inbound_in(store: &Store, msgs: Vec<InboundMessage>, quarantine: &Path) -> InboundSummary {
     let mut sum = InboundSummary::default();
     let mut cfg = pec_config(store);
     for m in msgs {
         if store.mail_already_seen(&m.message_id).unwrap_or(false) {
+            continue;
+        }
+        if m.is_relevant() && !m.is_certified_from_sdi() {
+            // notifiche o fatture che non arrivano dallo SdI: chiunque abbia una PEC può
+            // mandarle. Non si acquisiscono da sole: i file restano in una cartella da
+            // controllare e, se legittimi, si importano a mano (Fatture elettr. > Importa)
+            let who = if m.certified_from.is_empty() { format!("{} (non certificato dal gestore PEC)", m.original_from) } else { m.certified_from.clone() };
+            let dir = quarantine;
+            let _ = std::fs::create_dir_all(dir);
+            for f in m.notifications.iter().chain(m.invoices.iter()) {
+                let p = dir.join(safe_name(&f.file_name));
+                if std::fs::write(&p, &f.content).is_ok() {
+                    mark_from_internet(&p);
+                }
+            }
+            sum.untrusted.push(format!("«{}» da {}: allegati salvati in {}", m.subject, who, dir.display()));
+            let _ = store.mark_mail_seen(&m.message_id, "non dallo SdI: da controllare");
             continue;
         }
         if m.is_from_sdi() && !m.is_pec_receipt {
@@ -361,7 +388,8 @@ pub fn process_inbound(store: &Store, msgs: Vec<InboundMessage>) -> InboundSumma
         let _ = store.mark_mail_seen(&m.message_id, outcome);
     }
     if sum.sdi_address_changed.is_some() {
-        let _ = store.set_setting("pec", &cfg);
+        // indirizzo comunicato dallo SdI stesso: lo aggiorna il programma
+        let _ = store.as_system(|| store.set_setting("pec", &cfg));
     }
     sum
 }
@@ -397,6 +425,35 @@ pub fn spawn_test(cfg: PecConfig, password: String, tx: std::sync::mpsc::Sender<
 #[cfg(test)]
 mod sicurezza {
     use super::*;
+
+    /// Una PEC qualunque con una finta ricevuta di consegna e una finta fattura: non si
+    /// acquisiscono; i file finiscono nella cartella da controllare. La stessa PEC certificata
+    /// dallo SdI invece sì.
+    #[test]
+    fn pec_non_dallo_sdi_in_quarantena() {
+        let store = Store::open_in_memory().unwrap();
+        let dir = std::env::temp_dir().join(format!("openfatt-quarantena-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let xml = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../specs/esempi/IT01234567890_FPR01.xml")).unwrap();
+        let msg = |certified: &str, id: &str| InboundMessage {
+            message_id: id.into(),
+            subject: "Invio File".into(),
+            original_from: "sdi23@pec.fatturapa.it".into(),
+            notifications: vec![],
+            invoices: vec![openfatt_pec::InboundFile { file_name: "IT01234567890_FPR01.xml".into(), content: xml.clone() }],
+            metadata: vec![],
+            is_pec_receipt: false,
+            certified_from: certified.into(),
+        };
+        let sum = process_inbound_in(&store, vec![msg("truffatore@pec.it", "<1@x>"), msg("", "<2@x>")], &dir);
+        assert_eq!(sum.invoices, 0);
+        assert_eq!(sum.untrusted.len(), 2);
+        assert!(store.einvoices(openfatt_store::Direction::In, "", None).unwrap().is_empty());
+        assert!(dir.join("IT01234567890_FPR01.xml").exists());
+        let sum = process_inbound_in(&store, vec![msg("sdi23@pec.fatturapa.it", "<3@x>")], &dir);
+        assert_eq!((sum.invoices, sum.untrusted.len()), (1, 0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn allegati_pericolosi_non_si_aprono() {

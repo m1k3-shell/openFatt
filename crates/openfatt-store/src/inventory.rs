@@ -112,6 +112,7 @@ impl Store {
 
     /// Crea una sessione di inventario con tutte le righe da contare.
     pub fn create_inventory(&self, date: NaiveDate, warehouse: &str, description: &str, category: Option<&str>) -> Result<i64> {
+        let _g = self.need(crate::Area::Stock)?;
         let wh = self.resolve_warehouse(warehouse)?;
         let open: Option<i64> = self
             .conn()
@@ -258,6 +259,7 @@ impl Store {
 
     /// Imposta la quantità contata (None = non contato) e la nota di una riga.
     pub fn set_inventory_count(&self, line_id: i64, counted: Option<Decimal>, note: Option<&str>) -> Result<()> {
+        let _g = self.need(crate::Area::Stock)?;
         let sid: i64 = self.conn().query_row("SELECT session_id FROM inventory_lines WHERE id = ?1", [line_id], |r| r.get(0))?;
         self.require_open(sid)?;
         if let Some(c) = counted {
@@ -274,6 +276,7 @@ impl Store {
 
     /// Aggiunge una riga (lotto o seriale trovato ma non registrato, variante nuova...).
     pub fn add_inventory_line(&self, session_id: i64, product_id: i64, variant: &str, lot: &str, expiry: Option<NaiveDate>, serial: &str, counted: Option<Decimal>) -> Result<i64> {
+        let _g = self.need(crate::Area::Stock)?;
         let s = self.require_open(session_id)?;
         let p = self.product(product_id)?.ok_or_else(|| StoreError::NotFound("articolo".into()))?;
         if !p.variants.is_empty() && !p.variants.contains(variant.trim()) {
@@ -343,6 +346,7 @@ impl Store {
     /// Applica i conteggi letti da un file. Le righe si ritrovano per ID, altrimenti per
     /// codice + variante + lotto + seriale; le combinazioni nuove di articoli esistenti si aggiungono.
     pub fn import_inventory_counts(&self, session_id: i64, rows: &[ga_core_count::CountRow]) -> Result<CountImport> {
+        let _g = self.need(crate::Area::Stock)?;
         self.require_open(session_id)?;
         let lines = self.inventory_lines(session_id)?;
         let mut res = CountImport::default();
@@ -421,6 +425,7 @@ impl Store {
     /// Chiude l'inventario registrando le rettifiche. Le righe non contate restano invariate,
     /// oppure si considerano a zero se `uncounted_as_zero`.
     pub fn close_inventory(&self, session_id: i64, uncounted_as_zero: bool) -> Result<InventoryApplied> {
+        let _g = self.need(crate::Area::Stock)?;
         let s = self.require_open(session_id)?;
         let lines = self.inventory_lines(session_id)?;
         let mut out = InventoryApplied::default();
@@ -480,6 +485,7 @@ impl Store {
 
     /// Riapre un inventario chiuso eliminando le sue rettifiche.
     pub fn reopen_inventory(&self, session_id: i64) -> Result<usize> {
+        let _g = self.need(crate::Area::Stock)?;
         let s = self.inventory_session(session_id)?;
         if s.status == InventoryStatus::Open {
             return Ok(0);
@@ -500,6 +506,7 @@ impl Store {
     }
 
     pub fn delete_inventory(&self, session_id: i64) -> Result<()> {
+        let _g = self.need(crate::Area::Stock)?;
         self.require_open(session_id)?;
         self.conn().execute("DELETE FROM inventory_sessions WHERE id = ?1", [session_id])?;
         self.audit("inventory", session_id, "delete", "")?;
@@ -508,6 +515,7 @@ impl Store {
 
     /// Aggiorna la giacenza teorica delle righe (se ci sono stati movimenti con data anteriore).
     pub fn refresh_inventory_expected(&self, session_id: i64) -> Result<usize> {
+        let _g = self.need(crate::Area::Stock)?;
         let s = self.require_open(session_id)?;
         let mut changed = 0;
         for l in self.inventory_lines(session_id)? {

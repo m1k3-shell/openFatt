@@ -114,6 +114,7 @@ impl Store {
     /// Crea un ordine a fornitore in bozza per ogni fornitore delle righe con quantità.
     /// Le righe senza fornitore si saltano (restituite a parte).
     pub fn create_reorder_orders(&self, lines: &[ReorderLine]) -> Result<(Vec<Document>, Vec<ReorderLine>)> {
+        let _g = self.need(crate::Area::Purchases)?;
         let vats = self.vat_codes()?;
         let mut by_supplier: BTreeMap<i64, Vec<&ReorderLine>> = BTreeMap::new();
         let mut skipped = Vec::new();

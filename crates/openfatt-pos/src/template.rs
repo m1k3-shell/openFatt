@@ -158,9 +158,32 @@ pub fn render(t: &Templates, r: &Receipt) -> String {
     s
 }
 
+/// Estensioni che Windows esegue: il file dei comandi non può averle (verrebbe eseguito con
+/// il testo dei modelli, scelto da chi può modificare l'archivio).
+const RUNNABLE: &[&str] = &["bat", "cmd", "com", "exe", "ps1", "psm1", "vbs", "vbe", "js", "jse", "wsf", "wsh", "hta", "lnk", "scr", "pif", "msi", "reg", "cpl", "url", "inf", "dll", "jar"];
+
+/// Il file dei comandi del driver a modelli è sicuro da scrivere?
+pub fn check_command_file(path: &str) -> Result<()> {
+    let lower = path.trim().replace('/', "\\").to_lowercase();
+    if lower.is_empty() {
+        return Err(RtError("Indicare il file dei comandi".into()));
+    }
+    // Windows ignora punti e spazi finali: "comandi.exe." è un .exe
+    let name = lower.trim_end_matches(['.', ' ']);
+    let ext = std::path::Path::new(name).extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_default();
+    if RUNNABLE.contains(&ext.as_str()) {
+        return Err(RtError(format!("Il file dei comandi non può essere di tipo .{}: Windows lo eseguirebbe", ext)));
+    }
+    if lower.contains("\\startup\\") || lower.contains("\\esecuzione automatica\\") || lower.contains("\\windows\\") {
+        return Err(RtError("Il file dei comandi non può stare nelle cartelle di sistema o di avvio automatico".into()));
+    }
+    Ok(())
+}
+
 fn send(transport: &Transport, body: &str, error_marker: &str) -> Result<String> {
     let resp = match transport {
         Transport::File { path, response, timeout_ms } => {
+            check_command_file(path)?;
             let p = std::path::Path::new(path);
             if let Some(dir) = p.parent() {
                 if !dir.as_os_str().is_empty() && !dir.exists() {
@@ -220,6 +243,33 @@ pub fn closure(transport: &Transport, t: &Templates) -> Result<String> {
     }
     let nl = if t.newline.is_empty() { "\r\n" } else { t.newline.as_str() };
     send(transport, &format!("{}{}", t.closure, nl), &t.error_marker).map(|r| format!("Chiusura giornaliera inviata. {}", r.trim()))
+}
+
+#[cfg(test)]
+mod tests_file_comandi {
+    use super::*;
+
+    #[test]
+    fn file_dei_comandi_pericolosi_rifiutati() {
+        for bad in [
+            r"C:\Users\x\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup\avvio.cmd",
+            r"C:\RT\comandi.bat",
+            r"C:\RT\comandi.ps1",
+            r"C:\RT\comandi.vbs",
+            r"C:\RT\comandi.CMD",
+            r"C:\RT\comandi.exe.",
+            r"C:\Users\x\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup\comandi.txt",
+            r"C:\Windows\System32\drivers\etc\hosts",
+            "",
+        ] {
+            assert!(check_command_file(bad).is_err(), "{}", bad);
+            let tr = Transport::File { path: bad.into(), response: String::new(), timeout_ms: 10 };
+            assert!(send(&tr, "x", "").is_err(), "{}", bad);
+        }
+        for ok in [r"C:\RT\scontrino.txt", r"\\cassa\rt\comandi.ini", "C:/RT/cmd.xml"] {
+            assert!(check_command_file(ok).is_ok(), "{}", ok);
+        }
+    }
 }
 
 #[cfg(test)]

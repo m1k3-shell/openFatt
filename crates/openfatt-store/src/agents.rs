@@ -93,6 +93,7 @@ impl Store {
     }
 
     pub fn save_agent(&self, a: &Agent) -> Result<Agent> {
+        let _g = self.need(crate::Area::Analysis)?;
         if a.name.trim().is_empty() {
             return Err(StoreError::Invalid("Indicare il nome dell'agente".into()));
         }
@@ -112,6 +113,7 @@ impl Store {
     }
 
     pub fn delete_agent(&self, id: i64) -> Result<()> {
+        let _g = self.need(crate::Area::Analysis)?;
         let used: i64 = self.conn().query_row("SELECT COUNT(*) FROM documents WHERE agent_id = ?1", [id], |r| r.get(0))?;
         if used > 0 {
             return Err(StoreError::Invalid(format!("L'agente è indicato su {} documenti: disattivarlo invece di eliminarlo", used)));
@@ -224,6 +226,7 @@ impl Store {
 
     /// Registra la liquidazione delle provvigioni maturate e non ancora liquidate.
     pub fn settle_commissions(&self, agent_id: i64, from: NaiveDate, to: NaiveDate, today: NaiveDate) -> Result<Settlement> {
+        let _g = self.need(crate::Area::Analysis)?;
         let rows: Vec<(i64, Decimal)> = self.commissions(agent_id, from, to, today)?.into_iter().map(|r| (r.document_id, r.to_settle())).filter(|(_, a)| !a.is_zero()).collect();
         if rows.is_empty() {
             return Err(StoreError::Invalid("Nessuna provvigione da liquidare nel periodo".into()));
@@ -256,6 +259,7 @@ impl Store {
     }
 
     pub fn delete_settlement(&self, id: i64) -> Result<()> {
+        let _g = self.need(crate::Area::Analysis)?;
         self.conn().execute("DELETE FROM commission_settlements WHERE id = ?1", [id])?;
         self.audit("commission", id, "delete", "")?;
         Ok(())

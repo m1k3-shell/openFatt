@@ -64,6 +64,7 @@ const CLEARED: [&str; 24] = [
 impl Store {
     /// Crea in `dest` un archivio pulito a partire da questo.
     pub fn create_fresh_archive(&self, dest: &Path, o: &FreshOptions) -> Result<FreshReport> {
+        let _g = self.need(crate::Area::Settings)?;
         if dest.exists() {
             return Err(StoreError::Invalid(format!("Il file {} esiste già", dest.display())));
         }

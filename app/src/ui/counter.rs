@@ -94,6 +94,12 @@ impl Default for State {
 }
 
 impl State {
+    /// Stato vuoto che porta con sé solo lo scontrino in invio al registratore e gli estremi
+    /// da inserire (cambio utente: questi lavori non vanno persi).
+    pub fn carry_over(&mut self) -> Self {
+        State { pending: self.pending.take(), manual: self.manual.take(), ..Default::default() }
+    }
+
     /// Stato con una scheda già aperta: "vendite" o "corrispettivi".
     pub fn on_tab(name: &str) -> Self {
         let tab = match name {
@@ -297,6 +303,13 @@ fn start_emission(cx: &mut Ctx, st: &mut State, doc: &Document) {
         st.manual = Some((doc.id, String::new(), String::new(), String::new()));
         return;
     }
+    // il collegamento al registratore viene dall'archivio condiviso: parte solo se autorizzato
+    // su questo computer (la vendita resta registrata, da emettere)
+    if let Err(e) = crate::postazione::driver_approved(&cfg.driver) {
+        let _ = cx.store.set_retail_outcome(doc.id, RtStatus::Failed, "", "", "", &e);
+        cx.msgs.err(format!("Registratore: {}. La vendita è registrata: emetterla da 'Vendite' dopo l'autorizzazione.", e));
+        return;
+    }
     let receipt = receipt_from(doc, &cfg);
     let (tx, rx) = channel();
     std::thread::spawn(move || {
@@ -314,7 +327,8 @@ fn poll_emission(ui: &egui::Ui, cx: &mut Ctx, st: &mut State) {
             match result {
                 Ok(o) => {
                     let status = if o.simulated { RtStatus::Simulated } else { RtStatus::Printed };
-                    let r = cx.store.set_retail_outcome(id, status, &o.serial, &o.z_number, &o.receipt_number, &o.message);
+                    // esito di un invio autorizzato quando è partito: si annota comunque
+                    let r = cx.store.as_system(|| cx.store.set_retail_outcome(id, status, &o.serial, &o.z_number, &o.receipt_number, &o.message));
                     if cx.msgs.check(r, "").is_some() {
                         if o.simulated {
                             cx.msgs.warn(format!("Simulazione: {} (nessun documento fiscale emesso)", o.message));
@@ -324,7 +338,7 @@ fn poll_emission(ui: &egui::Ui, cx: &mut Ctx, st: &mut State) {
                     }
                 }
                 Err(e) => {
-                    let _ = cx.store.set_retail_outcome(id, RtStatus::Failed, "", "", "", &e);
+                    let _ = cx.store.as_system(|| cx.store.set_retail_outcome(id, RtStatus::Failed, "", "", "", &e));
                     cx.msgs.err(format!("Registratore: {}. La vendita è registrata: riprovare da 'Vendite' o inserire gli estremi a mano.", e));
                 }
             }
@@ -1365,7 +1379,7 @@ fn summary(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
         }
         let cfg = rt_config(cx.store);
         if ui.button("\u{E3EC} Chiusura giornaliera del registratore").on_hover_text("Rapporto Z: il registratore trasmette i corrispettivi all'Agenzia delle Entrate").clicked() {
-            match openfatt_pos::daily_closure(&cfg) {
+            match crate::postazione::driver_approved(&cfg.driver).map_err(openfatt_pos::RtError).and_then(|_| openfatt_pos::daily_closure(&cfg)) {
                 Ok(m) => cx.msgs.ok(m),
                 Err(e) => cx.msgs.err(e.0),
             }
@@ -1626,8 +1640,55 @@ pub fn settings_tab(ui: &mut egui::Ui, cx: &mut Ctx, cfg: &mut RtConfig) {
         ui.add(egui::TextEdit::singleline(&mut cfg.electronic_account).desired_width(140.0));
         ui.end_row();
     });
+    ui.separator();
+    // autorizzazione su questo computer (vedi postazione.rs). L'esito si calcola solo quando
+    // cambia il collegamento salvato: l'impronta legge tutto l'eseguibile, e un percorso di
+    // rete irraggiungibile bloccherebbe la finestra a ogni ridisegno.
+    let saved: RtConfig = rt_config(cx.store);
+    if crate::postazione::driver_needs_approval(&saved.driver) || crate::postazione::driver_needs_approval(&cfg.driver) {
+        let key = serde_json::to_string(&saved.driver).unwrap_or_default();
+        let id = egui::Id::new("rt_autorizzazione");
+        let cached: Option<(String, bool, String)> = ui.data(|d| d.get_temp(id));
+        let (approved, shown) = match cached {
+            Some((k, ok, shown)) if k == key => (ok, shown),
+            _ => {
+                let ok = crate::postazione::driver_approved(&saved.driver).is_ok();
+                let shown = crate::postazione::driver_summary(&saved.driver).unwrap_or_default();
+                ui.data_mut(|d| d.insert_temp(id, (key.clone(), ok, shown.clone())));
+                (ok, shown)
+            }
+        };
+        let can = cx.store.logged_user().is_none_or(|u| u.can_write(openfatt_store::Area::Settings));
+        if saved.driver != cfg.driver {
+            ui.label(RichText::new("Modifiche non salvate: salvando, il collegamento viene autorizzato su questo computer.").color(ORANGE));
+        } else if approved {
+            ui.label(RichText::new(format!("{} Collegamento autorizzato su questo computer", super::theme::icon::SHIELD_CHECK)).color(GREEN));
+        } else {
+            ui.label(RichText::new(format!("{} Questo computer non ha ancora autorizzato il collegamento salvato nell'archivio. Controllare che sia quello atteso prima di autorizzarlo: un programma indicato qui viene avviato a ogni scontrino.", super::theme::icon::WARNING)).color(RED));
+            ui.label(RichText::new(&shown).monospace().small());
+            if ui.add_enabled(can, egui::Button::new(format!("{} Autorizza su questo computer", super::theme::icon::SHIELD_CHECK))).on_hover_text(&shown).clicked() {
+                crate::postazione::approve_driver(&saved.driver);
+                ui.data_mut(|d| d.remove::<(String, bool, String)>(id));
+                cx.msgs.ok("Collegamento al registratore autorizzato su questo computer");
+            }
+        }
+    }
+    if let openfatt_pos::Driver::Template { transport: openfatt_pos::template::Transport::File { path, .. }, .. } = &cfg.driver {
+        if let Err(e) = openfatt_pos::template::check_command_file(path) {
+            ui.label(RichText::new(e.0).color(RED));
+        }
+    }
     if ui.button("\u{E248} Salva").clicked() {
-        cx.msgs.check(cx.store.set_setting("rt", &*cfg), "Impostazioni del registratore salvate");
+        let ok = match &cfg.driver {
+            openfatt_pos::Driver::Template { transport: openfatt_pos::template::Transport::File { path, .. }, .. } => openfatt_pos::template::check_command_file(path).map_err(|e| cx.msgs.err(e.0)).is_ok(),
+            _ => true,
+        };
+        if ok && cx.msgs.check(cx.store.set_setting("rt", &*cfg), "Impostazioni del registratore salvate").is_some() {
+            // chi configura il collegamento su questo computer lo autorizza qui; le altre
+            // postazioni dovranno autorizzarlo ciascuna
+            crate::postazione::approve_driver(&cfg.driver);
+            ui.data_mut(|d| d.remove::<(String, bool, String)>(egui::Id::new("rt_autorizzazione")));
+        }
     }
 }
 

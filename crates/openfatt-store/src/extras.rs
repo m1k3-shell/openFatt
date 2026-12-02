@@ -195,6 +195,7 @@ impl Store {
     }
 
     pub fn save_recurrence(&self, r: &Recurrence) -> Result<Recurrence> {
+        let _g = self.need(crate::Area::Sales)?;
         if r.every_months == 0 || r.every_months > 24 {
             return Err(StoreError::Invalid("Periodicità non valida (da 1 a 24 mesi)".into()));
         }
@@ -224,6 +225,7 @@ impl Store {
     }
 
     pub fn delete_recurrence(&self, id: i64) -> Result<()> {
+        let _g = self.need(crate::Area::Sales)?;
         self.conn().execute("DELETE FROM recurring WHERE id = ?1", [id])?;
         self.audit("recurring", id, "delete", "")?;
         Ok(())
@@ -236,6 +238,7 @@ impl Store {
 
     /// Genera i documenti ricorrenti scaduti fino a oggi. Restituisce gli id creati.
     pub fn generate_recurring(&self, today: NaiveDate) -> Result<Vec<i64>> {
+        let _g = self.need(crate::Area::Sales)?;
         let mut created = Vec::new();
         for mut r in self.due_recurrences(today)? {
             let template = self.document(r.template_id)?;
@@ -324,7 +327,18 @@ impl Store {
     // Allegati e foto
     // ------------------------------------------------------------------
 
+    /// Area dei permessi di un allegato: quella del documento, altrimenti le anagrafiche.
+    fn attachment_area(&self, entity: &str, entity_id: i64) -> Result<crate::Area> {
+        if entity == "document" {
+            if let Ok(d) = self.document(entity_id) {
+                return Ok(crate::kind_area(d.kind));
+            }
+        }
+        Ok(crate::Area::Registry)
+    }
+
     pub fn add_attachment(&self, entity: &str, entity_id: i64, name: &str, content: &[u8]) -> Result<i64> {
+        let _g = self.need(self.attachment_area(entity, entity_id)?)?;
         if content.len() > MAX_ATTACHMENT {
             return Err(StoreError::Invalid(format!("File troppo grande ({} MB, massimo 20 MB)", content.len() / 1_048_576)));
         }
@@ -354,6 +368,7 @@ impl Store {
     }
 
     pub fn delete_attachment(&self, id: i64) -> Result<()> {
+        let _g = { let (e, eid): (String, i64) = self.conn().query_row("SELECT entity, entity_id FROM attachments WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?))).unwrap_or_default(); self.need(self.attachment_area(&e, eid)?)? };
         self.conn().execute("DELETE FROM attachments WHERE id = ?1", [id])?;
         self.audit("attachment", id, "delete", "")?;
         Ok(())
@@ -368,6 +383,7 @@ impl Store {
     }
 
     pub fn set_product_photo(&self, product_id: i64, name: &str, content: Option<&[u8]>) -> Result<()> {
+        let _g = self.need(crate::Area::Registry)?;
         let tx = self.begin()?;
         self.conn().execute("DELETE FROM attachments WHERE entity = 'product_photo' AND entity_id = ?1", [product_id])?;
         if let Some(c) = content {
@@ -384,6 +400,7 @@ impl Store {
     /// fornitore, descrizione, costo, IVA) e collega le righe agli articoli. Il codice
     /// interno dei nuovi articoli è il codice del fornitore, preceduto dal prefisso indicato.
     pub fn import_products_from_purchase(&self, doc_id: i64, prefix: &str, update_cost: bool) -> Result<ProductImport> {
+        let _g = self.need(crate::Area::Registry)?;
         let mut doc = self.document(doc_id)?;
         if !doc.kind.is_purchase() {
             return Err(StoreError::Invalid("Il documento non è un acquisto".into()));

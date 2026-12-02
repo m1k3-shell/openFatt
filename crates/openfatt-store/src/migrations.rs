@@ -486,6 +486,54 @@ pub fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// Trigger e viste dell'archivio: (tipo, nome, istruzione).
+fn schema_objects(c: &Connection) -> rusqlite::Result<Vec<(String, String, String)>> {
+    let mut st = c.prepare("SELECT type, name, COALESCE(sql, '') FROM sqlite_master WHERE type IN ('trigger', 'view') ORDER BY type, name")?;
+    let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+    rows.collect()
+}
+
+/// Trigger e viste che creano le migrazioni del programma (calcolati una volta).
+fn canonical_objects() -> &'static [(String, String, String)] {
+    static C: std::sync::OnceLock<Vec<(String, String, String)>> = std::sync::OnceLock::new();
+    C.get_or_init(|| {
+        let mut c = Connection::open_in_memory().expect("archivio in memoria");
+        migrate(&mut c).expect("migrazioni");
+        schema_objects(&c).unwrap_or_default()
+    })
+}
+
+/// Un archivio ricevuto da fuori può contenere trigger o viste messi da altri: istruzioni che
+/// il database esegue da solo a ogni modifica (per esempio per cambiare l'IBAN di ogni
+/// fattura salvata). Quelli che non sono del programma, o che sono stati cambiati, si tolgono
+/// e si ricreano com'erano. Restituisce i nomi sistemati (vuoto se tutto era in ordine).
+pub fn repair_schema(conn: &mut Connection) -> rusqlite::Result<Vec<String>> {
+    let want = canonical_objects();
+    let have = schema_objects(conn)?;
+    if have.as_slice() == want {
+        return Ok(Vec::new());
+    }
+    let tx = conn.transaction()?;
+    let mut fixed = Vec::new();
+    for obj in &have {
+        if !want.contains(obj) {
+            let kind = if obj.0 == "view" { "VIEW" } else { "TRIGGER" };
+            tx.execute_batch(&format!("DROP {} IF EXISTS \"{}\"", kind, obj.1.replace('"', "\"\"")))?;
+            fixed.push(obj.1.clone());
+        }
+    }
+    for obj in want {
+        if !have.contains(obj) {
+            tx.execute_batch(&obj.2)?;
+            if !fixed.contains(&obj.1) {
+                fixed.push(obj.1.clone());
+            }
+        }
+    }
+    tx.commit()?;
+    Ok(fixed)
+}
+
 #[allow(dead_code)]
 pub fn schema_version() -> usize {
     MIGRATIONS.len()
