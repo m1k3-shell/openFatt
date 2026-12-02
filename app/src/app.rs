@@ -92,6 +92,8 @@ pub struct OpenFattApp {
     needs_login: bool,
     /// Ultimo movimento di mouse o tastiera (per il blocco dopo inattività).
     last_input: std::time::Instant,
+    /// Quanto la schermata corrente supera lo spazio visibile (e quindi scorre).
+    screen_overflow: egui::Vec2,
     /// Utente che ha bloccato il programma (o è stato bloccato): se accede un altro, si riparte.
     locked_from: Option<String>,
     heartbeat: std::time::Instant,
@@ -114,14 +116,21 @@ pub struct OpenFattApp {
 impl OpenFattApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         theme::install(&cc.egui_ctx);
+        let mut app = Self::with_parts(AppConfig::load(), crate::updates::Checker::start(&cc.egui_ctx), crate::backups::Manager::load());
+        crate::services::clean_temp_files();
+        app.start_from_env();
+        app
+    }
 
+    /// Programma con preferenze, controllo degli aggiornamenti e copie di sicurezza già pronti
+    /// (nei test senza rete né preferenze del PC).
+    fn with_parts(cfg: AppConfig, updates: crate::updates::Checker, backups: crate::backups::Manager) -> Self {
         let (pec_tx, pec_rx) = channel();
         let (mail_tx, mail_rx) = channel();
-        let cfg = AppConfig::load();
-        let mut app = OpenFattApp {
+        OpenFattApp {
             update_after_exit: None,
             cards: Default::default(),
-            updates: crate::updates::Checker::start(&cc.egui_ctx),
+            updates,
             cfg,
             store: None,
             screen: Screen::Home,
@@ -149,10 +158,11 @@ impl OpenFattApp {
             login: Default::default(),
             needs_login: false,
             last_input: std::time::Instant::now(),
+            screen_overflow: egui::Vec2::ZERO,
             locked_from: None,
             heartbeat: std::time::Instant::now(),
             scripted: ScriptedClicks::from_env(),
-            backups: crate::backups::Manager::load(),
+            backups,
             backup_ui: Default::default(),
             closing: false,
             force_quit: false,
@@ -169,8 +179,12 @@ impl OpenFattApp {
             labels: Default::default(),
             mail_tx,
             mail_rx,
-        };
-        crate::services::clean_temp_files();
+        }
+    }
+
+    /// Archivio e schermata indicati da OPENFATT_ARCHIVE / OPENFATT_SCREEN, altrimenti l'ultimo archivio.
+    fn start_from_env(&mut self) {
+        let app = self;
         // OPENFATT_ARCHIVE / OPENFATT_SCREEN: apertura diretta (utile per collaudi e collegamenti sul desktop)
         if let Some(p) = std::env::var_os("OPENFATT_ARCHIVE").map(PathBuf::from) {
             app.open_archive(p);
@@ -368,7 +382,6 @@ impl OpenFattApp {
                 }
             }
         }
-        app
     }
 
     /// Copia di sicurezza dell'archivio, poi chiusura e aggiornamento.
@@ -424,7 +437,7 @@ impl OpenFattApp {
         let mut quit = false;
         let mut retry = false;
         let mut stay = false;
-        egui::Window::new("Copia di sicurezza").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+        crate::ui::theme::window("Copia di sicurezza").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
             ui.set_width(460.0);
             if running {
                 ui.horizontal(|ui| {
@@ -1009,7 +1022,16 @@ impl eframe::App for OpenFattApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.draw(ctx);
+    }
+}
+
+impl OpenFattApp {
+    /// Un fotogramma dell'intero programma (separato da `update` per poterlo provare senza finestra).
+    fn draw(&mut self, ctx: &egui::Context) {
         let _profile = crate::profile::Frame::start(format!("{:?}", self.screen));
+        // le finestre di dialogo si adattano alla dimensione della finestra del programma
+        theme::set_screen(ctx.screen_rect().size());
         theme::set_motion(!self.cfg.still && !cfg!(feature = "strumenti-prova") && !crate::profile::active());
         if crate::profile::active() {
             ctx.request_repaint();
@@ -1118,17 +1140,26 @@ impl eframe::App for OpenFattApp {
             if let Some(msg) = self.backups.banner() {
                 let mut hide = false;
                 egui::TopBottomPanel::top("backup_banner").frame(egui::Frame::new().fill(egui::Color32::from_rgb(0xff, 0xf1, 0xd6)).inner_margin(egui::Margin::symmetric(12, 5))).show(ctx, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new(format!("{}  {}", theme::icon::WARNING, msg)).color(theme::WARNING));
-                        if theme::ghost(ui, true, theme::icon::ARROW_RIGHT, "Copie di sicurezza").clicked() {
-                            self.nav.push(Nav::Go(Screen::Backup));
-                        }
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    // a finestra stretta il testo va a capo e i pulsanti scendono sotto
+                    let mut go = false;
+                    theme::split_row(
+                        ui,
+                        "backup_banner",
+                        |ui| {
+                            ui.add(egui::Label::new(egui::RichText::new(format!("{}  {}", theme::icon::WARNING, msg)).color(theme::WARNING)).wrap());
+                        },
+                        |ui| {
                             if ui.small_button("Più tardi").clicked() {
                                 hide = true;
                             }
-                        });
-                    });
+                            if theme::ghost(ui, true, theme::icon::ARROW_RIGHT, "Copie di sicurezza").clicked() {
+                                go = true;
+                            }
+                        },
+                    );
+                    if go {
+                        self.nav.push(Nav::Go(Screen::Backup));
+                    }
                 });
                 if hide {
                     self.backups.banner_hidden = true;
@@ -1139,7 +1170,7 @@ impl eframe::App for OpenFattApp {
             if self.shown.0 != shown {
                 self.shown = (shown, now);
             }
-            egui::CentralPanel::default().frame(egui::Frame::new().fill(theme::ground()).inner_margin(egui::Margin { left: 8, right: 8, top: 8, bottom: 6 })).show(ctx, |ui| {
+            egui::CentralPanel::default().frame(egui::Frame::new().fill(theme::ground())).show(ctx, |ui| {
                 let dur = theme::anim(0.26) as f64;
                 let t = if dur > 0.0 { ((now - self.shown.1) / dur).min(1.0) as f32 } else { 1.0 };
                 let e = theme::ease_out(t);
@@ -1152,6 +1183,12 @@ impl eframe::App for OpenFattApp {
                 ui.scope_builder(egui::UiBuilder::new().max_rect(rect).layout(*ui.layout()), |ui| {
                 let store = self.store.as_ref().unwrap();
                 let mut cx = Ctx { store, msgs: &mut self.msgs, nav: &mut self.nav };
+                // la schermata scorre (anche in orizzontale) se non entra nella finestra: con lo
+                // schermo piccolo o la finestra stretta nulla resta tagliato fuori. Dentro l'area
+                // lo spazio disponibile resta quello visibile, quindi gli elenchi lo riempiono
+                // come prima; i margini stanno dentro l'area perché la barra del titolo li usa
+                let scrolled = egui::ScrollArea::both().id_salt(("schermata", format!("{:?}", self.screen))).auto_shrink([false, false]).drag_to_scroll(false).show(ui, |ui| {
+                egui::Frame::new().inner_margin(egui::Margin { left: 8, right: 8, top: 8, bottom: 6 }).show(ui, |ui| {
                 match self.screen {
                     Screen::Home => ui::home::show(ui, &mut cx, &mut self.home),
                     Screen::Parties(role) => ui::parties::show(ui, &mut cx, &mut self.parties, role),
@@ -1181,6 +1218,9 @@ impl eframe::App for OpenFattApp {
                     Screen::Backup => ui::backup::show(ui, &mut cx, &mut self.backup_ui, &mut self.backups),
                     Screen::Extra(x) => ui::business::show(ui, &mut cx, &mut self.biz, x),
                 }
+                });
+                });
+                self.screen_overflow = (scrolled.content_size - scrolled.inner_rect.size()).max(egui::Vec2::ZERO);
                 let can_view = self.user.as_ref().is_none_or(|u| u.can_read(openfatt_store::Area::Registry));
                 let can_edit_stock = self.user.as_ref().is_none_or(|u| u.can_write(openfatt_store::Area::Stock));
                 self.cards.show(ui.ctx(), &mut cx, can_view, can_edit_stock);
@@ -1193,7 +1233,7 @@ impl eframe::App for OpenFattApp {
         let mut submit = None;
         let mut cancel = false;
         if let Some((_, pw, remember)) = &mut self.password_prompt {
-            egui::Window::new("Password PEC").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+            crate::ui::theme::window("Password PEC").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
                 if let Some(store) = &self.store {
                     let c = services::pec_config(store);
                     ui.label(format!("Inserire la password della casella PEC {}.", c.address));
@@ -1280,9 +1320,269 @@ fn restore_window(ctx: &egui::Context) {
     let Some(inner) = vp.inner_rect else { return };
     ctx.data_mut(|d| d.insert_temp(id, true));
     let off = vp.outer_rect.map(|r| r.min.x < -10000.0 || r.min.y < -10000.0).unwrap_or(false);
-    if inner.width() < 600.0 || inner.height() < 400.0 || off {
+    // finestra più grande dello schermo (portatile piccolo o zoom di Windows al 125-150%):
+    // la parte in basso, con i pulsanti, finirebbe sotto la barra delle applicazioni
+    let monitor = vp.monitor_size;
+    let too_big = monitor.is_some_and(|m| inner.width() > m.x || inner.height() > m.y - 60.0);
+    if inner.width() < 600.0 || inner.height() < 400.0 || off || too_big {
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(1360.0, 860.0)));
-        ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(60.0, 40.0)));
+        match monitor {
+            // schermo piccolo: a tutto schermo
+            Some(m) if m.x < 1200.0 || m.y < 760.0 => ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true)),
+            // altrimenti grande quanto serve ma dentro lo schermo, al centro
+            Some(m) => {
+                let size = egui::vec2(1360.0_f32.min(m.x - 80.0), 860.0_f32.min(m.y - 110.0));
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(((m.x - size.x) / 2.0).max(0.0), ((m.y - size.y - 50.0) / 2.0).max(0.0))));
+            }
+            None => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(1360.0, 860.0)));
+                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(60.0, 40.0)));
+            }
+        }
+    }
+}
+
+
+#[cfg(test)]
+mod tests_dimensioni {
+    use super::*;
+    use openfatt_core::model::DocKind;
+
+    type Setup = Box<dyn Fn(&mut OpenFattApp)>;
+
+    /// Dimensioni della finestra provate (punti): dal portatile piccolo con lo zoom di Windows
+    /// al 150% fino allo schermo grande.
+    pub const SIZES: [(f32, f32); 11] = [(800.0, 480.0), (800.0, 640.0), (1024.0, 480.0), (1024.0, 640.0), (1280.0, 480.0), (1280.0, 720.0), (1366.0, 600.0), (1366.0, 768.0), (1600.0, 900.0), (1920.0, 1000.0), (2560.0, 1300.0)];
+
+    fn app_with(updates: Option<&str>) -> OpenFattApp {
+        let mut app = OpenFattApp::with_parts(AppConfig::default(), crate::updates::Checker::for_tests(updates), crate::backups::Manager::for_tests());
+        let store = Store::open_in_memory().unwrap();
+        crate::demo::populate(&store).unwrap();
+        app.store = Some(store);
+        app
+    }
+
+    fn go(screen: Screen) -> Setup {
+        Box::new(move |a: &mut OpenFattApp| a.screen = screen)
+    }
+
+    /// Tutte le situazioni da provare: ogni schermata con ogni scheda, il documento in
+    /// modifica con ogni scheda e le finestre che si aprono sopra.
+    fn cases() -> Vec<(String, Option<&'static str>, Setup)> {
+        use ui::business::Extra;
+        use ui::DocGroup as G;
+        let mut v: Vec<(String, Option<&'static str>, Setup)> = Vec::new();
+        let mut add = |name: &str, s: Setup| v.push((name.to_string(), None, s));
+        add("Home", go(Screen::Home));
+        add("Home personalizza", Box::new(|a| a.home = ui::home::State::demo(true)));
+        add("Clienti", go(Screen::Parties(PartyRole::Customer)));
+        add("Fornitori", go(Screen::Parties(PartyRole::Supplier)));
+        add("Prodotti", go(Screen::Products));
+        add("Listini", go(Screen::PriceLists));
+        for g in [G::Quotes, G::Orders, G::DeliveryNotes, G::Invoices, G::Proforma, G::SelfInvoices, G::SupplierQuotes, G::SupplierOrders, G::GoodsReceipts, G::PurchaseInvoices, G::Production] {
+            add(&format!("Documenti {}", g.label()), go(Screen::Documents(g)));
+        }
+        add("Banco cassa", go(Screen::Counter));
+        add("Banco con scontrino e tastierino", Box::new(|a| {
+            a.counter = ui::counter::State::demo(a.store.as_ref().unwrap());
+            a.screen = Screen::Counter;
+        }));
+        for t in ["vendite", "corrispettivi"] {
+            add(&format!("Banco {}", t), Box::new(move |a| {
+                a.counter = ui::counter::State::on_tab(t);
+                a.screen = Screen::Counter;
+            }));
+        }
+        add("Fatture inviate", go(Screen::EInvoicesOut));
+        add("Fatture ricevute", go(Screen::EInvoicesIn));
+        for (n, view) in [("tutte", ui::ledger::PayView::All), ("entrate", ui::ledger::PayView::In), ("uscite", ui::ledger::PayView::Out), ("fino a", ui::ledger::PayView::Until), ("incassi", ui::ledger::PayView::Receipts), ("nuovo incasso", ui::ledger::PayView::Register)] {
+            add(&format!("Scadenzario {}", n), Box::new(move |a| {
+                a.ledger.show_view(view);
+                a.screen = Screen::Dues;
+            }));
+        }
+        add("Prima nota", go(Screen::Cash));
+        for t in [ui::bank::Tab::Riba, ui::bank::Tab::Sdd, ui::bank::Tab::Sct, ui::bank::Tab::Batches] {
+            add(&format!("Banca {:?}", t), Box::new(move |a| {
+                a.bank = ui::bank::State::on_tab(t);
+                a.screen = Screen::Bank;
+            }));
+        }
+        for t in [ui::vat::Tab::Liquidation, ui::vat::Tab::Sales, ui::vat::Tab::Purchases, ui::vat::Tab::Retail, ui::vat::Tab::Margin, ui::vat::Tab::Annual, ui::vat::Tab::Withholdings] {
+            add(&format!("IVA {:?}", t), Box::new(move |a| {
+                a.vat = ui::vat::State::on_tab(t);
+                a.screen = Screen::Vat;
+            }));
+        }
+        add("Magazzino", go(Screen::Stock));
+        add("Inventario", go(Screen::Inventory));
+        for (n, _) in ui::settings::State::every_tab() {
+            add(&format!("Impostazioni {}", n), Box::new(move |a| {
+                a.settings = ui::settings::State::every_tab().into_iter().find(|(x, _)| *x == n).unwrap().1;
+                a.screen = Screen::Settings;
+            }));
+        }
+        add("Strumenti", go(Screen::Tools));
+        add("Copie di sicurezza", go(Screen::Backup));
+        for x in [Extra::Recurring, Extra::Agents, Extra::Agenda, Extra::Cards, Extra::Shop, Extra::YearEnd, Extra::Conservation] {
+            add(&format!("{:?}", x), go(Screen::Extra(x)));
+        }
+        for t in 0..3u8 {
+            add(&format!("Statistiche {}", t), Box::new(move |a| {
+                a.biz.stats = ui::stats::State::on_tab(t);
+                a.screen = Screen::Extra(Extra::Stats);
+            }));
+        }
+        // documento in modifica: un documento per tipo presente nell'archivio dimostrativo, ogni scheda
+        for kind in [DocKind::Quote, DocKind::CustomerOrder, DocKind::DeliveryNote, DocKind::Invoice, DocKind::CreditNote, DocKind::PurchaseInvoice, DocKind::RetailSale] {
+            for tab in 0..7 {
+                add(&format!("Documento {:?} scheda {}", kind, tab), Box::new(move |a| open_doc(a, kind, tab)));
+            }
+        }
+        add("Documento: includi documenti", Box::new(|a| {
+            open_doc(a, DocKind::Invoice, 0);
+            a.nav.push(Nav::EditorInclude);
+            a.handle_nav();
+        }));
+        add("Documento: incasso", Box::new(|a| {
+            open_doc(a, DocKind::Invoice, 0);
+            a.nav.push(Nav::EditorPayment(true));
+            a.handle_nav();
+        }));
+        add("Fatturazione differita", Box::new(|a| {
+            a.nav.push(Nav::DeferredInvoicing);
+            a.handle_nav();
+        }));
+        // finestre sopra le schermate
+        add("Aspetto", Box::new(|a| a.appearance.open = true));
+        add("Accesso", Box::new(|a| a.needs_login = true));
+        add("Password PEC", Box::new(|a| a.password_prompt = Some((PendingPec::Fetch, String::new(), true))));
+        add("Messaggio lungo", Box::new(|a| a.msgs.dialog = Some(("Messaggi PEC da controllare".into(), "Riga di spiegazione abbastanza lunga da andare a capo più volte. ".repeat(40)))));
+        add("Note fissate", Box::new(|a| {
+            let s = a.store.as_ref().unwrap();
+            let c = s.parties(&Default::default()).unwrap()[0].clone();
+            s.save_pinned_note(0, "party", c.id, "Pagamento solo anticipato: non consegnare la merce prima del bonifico").unwrap();
+            s.save_pinned_note(0, "party", c.id, "Nuova sede da gennaio").unwrap();
+            a.pins.push(vec![ui::pinned::PinRequest { entity: "party", id: c.id, title: c.display_name() }]);
+        }));
+        add("Finestra delle note", Box::new(|a| {
+            let s = a.store.as_ref().unwrap();
+            let c = s.parties(&Default::default()).unwrap()[0].clone();
+            a.parties.open_pin_notes(c.id, &c.display_name());
+            a.screen = Screen::Parties(PartyRole::Customer);
+        }));
+        add("Ricerca generale", Box::new(|a| a.search.text = "Rossi".into()));
+        v.push(("Nuova versione disponibile".into(), Some("9.9.9"), go(Screen::Home)));
+        v
+    }
+
+    fn open_doc(a: &mut OpenFattApp, kind: DocKind, tab: usize) {
+        let id = a.store.as_ref().unwrap().documents(&Default::default()).unwrap().into_iter().find(|d| d.kind == kind).map(|d| d.id);
+        match id {
+            Some(id) => a.nav.push(Nav::OpenDocument(id)),
+            None => a.nav.push(Nav::NewDocument(kind)),
+        }
+        a.handle_nav();
+        if let Some(e) = &mut a.editor {
+            e.set_tab_index(tab);
+        }
+    }
+
+    /// Problemi di un fotogramma: contenuto oltre la finestra (tagliato) e scritte sovrapposte.
+    pub fn problems(ctx: &egui::Context, out: &egui::FullOutput, w: f32, h: f32) -> Vec<String> {
+        let mut p = Vec::new();
+        let used = ctx.used_rect();
+        if used.max.x > w + 1.0 || used.max.y > h + 1.0 {
+            let mut cut: Vec<String> = Vec::new();
+            for c in &out.shapes {
+                let mut t = Vec::new();
+                ui::headless::texts(std::slice::from_ref(&c.shape), egui::Rect::EVERYTHING, &mut t);
+                for (s, r) in t {
+                    if (r.max.x > w + 1.0 || r.max.y > h + 1.0) && !s.trim().is_empty() && !cut.contains(&s) {
+                        cut.push(s);
+                    }
+                }
+            }
+            p.push(format!("contenuto oltre la finestra fino a {:.0}x{:.0} ({})", used.max.x, used.max.y, cut.iter().take(4).cloned().collect::<Vec<_>>().join(" | ")));
+        }
+        for (a, b) in ui::headless::overlaps_in_paint_order(&out.shapes, 1.5).into_iter().take(3) {
+            p.push(format!("«{}» copre «{}»", a, b));
+        }
+        p
+    }
+
+    /// Il programma si adatta a ogni dimensione della finestra: in nessuna schermata, scheda o
+    /// finestra il contenuto viene tagliato fuori o le scritte si coprono.
+    #[test]
+    fn si_adatta_a_ogni_dimensione() {
+        let mut report = Vec::new();
+        for (name, updates, setup) in cases() {
+            let ctx = egui::Context::default();
+            theme::install(&ctx);
+            let mut app = app_with(updates);
+            setup(&mut app);
+            let mut clock = 0.0_f64;
+            for (w, h) in SIZES {
+                let mut last = Vec::new();
+                for _ in 0..4 {
+                    // il tempo avanza come in una finestra vera: animazioni e dissolvenze finiscono
+                    clock += 1.0;
+                    let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(w, h))), time: Some(clock), ..Default::default() };
+                    let out = ctx.run(raw, |ctx| app.draw(ctx));
+                    last = problems(&ctx, &out, w, h);
+                }
+                if w >= 1280.0 && app.screen_overflow.x > 1.0 {
+                    last.push(format!("scorre in orizzontale di {:.0} punti", app.screen_overflow.x));
+                }
+                if h >= 1000.0 && app.screen_overflow.y > 1.0 {
+                    last.push(format!("scorre in verticale di {:.0} punti", app.screen_overflow.y));
+                }
+                for p in last {
+                    report.push(format!("{} a {}x{}: {}", name, w, h, p));
+                }
+            }
+        }
+        assert!(report.is_empty(), "{} problemi:\n{}", report.len(), report.join("\n"));
+    }
+
+    /// Diagnostica: le scritte che escono a destra della finestra (variabili OPENFATT_CASO, OPENFATT_W).
+    #[test]
+    #[ignore = "solo diagnostica"]
+    fn chi_esce_a_destra() {
+        let want = std::env::var("OPENFATT_CASO").unwrap_or_default();
+        let w: f32 = std::env::var("OPENFATT_W").ok().and_then(|x| x.parse().ok()).unwrap_or(1280.0);
+        for (name, updates, setup) in cases().into_iter().filter(|(n, _, _)| want.split(',').any(|x| n == x)) {
+            let ctx = egui::Context::default();
+            theme::install(&ctx);
+            let mut app = app_with(updates);
+            setup(&mut app);
+            let mut out = None;
+            for i in 0..4 {
+                let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(w, 720.0))), time: Some(i as f64 + 1.0), ..Default::default() };
+                out = Some(ctx.run(raw, |ctx| app.draw(ctx)));
+            }
+            let mut t = Vec::new();
+            let out = out.unwrap();
+            fn rects(s: &egui::epaint::Shape, out: &mut Vec<egui::Rect>) {
+                match s {
+                    egui::epaint::Shape::Vec(v) => v.iter().for_each(|x| rects(x, out)),
+                    other => out.push(other.visual_bounding_rect()),
+                }
+            }
+            for c in &out.shapes {
+                let mut rs = Vec::new();
+                rects(&c.shape, &mut rs);
+                for r in rs.iter().filter(|r| r.max.x > w - 8.5 && r.max.x < 10000.0) {
+                    eprintln!("RETT {} | {:>6.0} {:>6.0} {:>6.0} {:>6.0} | clip {:>6.0}", name, r.min.x, r.min.y, r.max.x, r.max.y, c.clip_rect.max.x);
+                }
+            }
+            for c in &out.shapes {
+                ui::headless::texts(std::slice::from_ref(&c.shape), egui::Rect::EVERYTHING, &mut t);
+            }
+            for (s, r) in t.iter().filter(|(_, r)| r.max.x > w - 20.0) {
+                eprintln!("ESCE {} | {:>6.0} {:>6.0} {:>6.0} | {}", name, r.min.x, r.min.y, r.max.x, s.chars().take(60).collect::<String>());
+            }
+        }
     }
 }

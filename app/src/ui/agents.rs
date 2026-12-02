@@ -130,11 +130,9 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
                 Col::money("settled", "Liquidata", 90.0, |r: &CommissionRow| r.settled).total(),
                 Col::money("overdue", "Insoluti", 90.0, |r: &CommissionRow| r.overdue).total(),
             ];
-            ui.horizontal(|ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            super::theme::split_row(ui, "agents:134", |_| {}, |ui| {
                     st.grid.toolbar(ui, cx.store, cx.msgs, &cols, &rows, "Provvigioni");
                 });
-            });
             let h = (ui.available_height() - 110.0).max(140.0);
             st.grid.version = rows_version;
             st.grid.show(ui, cx.store, &cols, &rows, |r| r.document_id, h, false, 22.0);
@@ -175,7 +173,7 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
 fn edit_window(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
     let Some(a) = &mut st.editing else { return };
     let mut close = false;
-    egui::Window::new(if a.id == 0 { "Nuovo agente" } else { "Modifica agente" }).collapsible(false).default_width(520.0).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ui.ctx(), |ui| {
+    crate::ui::theme::window(if a.id == 0 { "Nuovo agente" } else { "Modifica agente" }).collapsible(false).default_width(520.0).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ui.ctx(), |ui| {
         egui::Grid::new("agent_form").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
             ui.label("Nome");
             ui.add(egui::TextEdit::singleline(&mut a.name).desired_width(280.0));

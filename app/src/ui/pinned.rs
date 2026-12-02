@@ -83,7 +83,7 @@ impl Alerts {
 
         let mut done: Vec<(i64, bool)> = Vec::new();
         let frame = egui::Frame::window(&ctx.style()).fill(PAPER).stroke(Stroke::new(2.0_f32, PAPER_EDGE)).inner_margin(egui::Margin::same(18));
-        egui::Window::new("Nota fissata")
+        crate::ui::theme::window("Nota fissata")
             .id(egui::Id::new("pin_alert"))
             .title_bar(false)
             .collapsible(false)
@@ -174,7 +174,7 @@ impl NotesDialog {
             "product" => "l'articolo",
             _ => "il documento",
         };
-        egui::Window::new(format!("{} Note fissate - {}", icon::PUSH_PIN, self.title)).id(egui::Id::new(("pin_notes", self.entity, self.id))).collapsible(false).default_width(560.0).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+        crate::ui::theme::window(format!("{} Note fissate - {}", icon::PUSH_PIN, self.title)).id(egui::Id::new(("pin_notes", self.entity, self.id))).collapsible(false).default_width(560.0).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
             ui.label(RichText::new(format!("La nota compare al centro dello schermo ogni volta che si apre {}, finché qualcuno non sceglie «Ok, visionato». Con «Continua segnalazione» comparirà ancora la volta dopo.", what)).color(theme::MUTED));
             ui.add_space(6.0);
             let list = store.pinned_notes(self.entity, self.id).unwrap_or_default();

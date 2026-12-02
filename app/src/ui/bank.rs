@@ -188,7 +188,7 @@ fn dialogs(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
     let ctx = ui.ctx().clone();
     if let Some(list) = &st.problems {
         let mut close = false;
-        egui::Window::new(format!("{}  Dati da completare", icon::WARNING)).collapsible(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).default_width(560.0).show(&ctx, |ui| {
+        crate::ui::theme::window(format!("{}  Dati da completare", icon::WARNING)).collapsible(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).default_width(560.0).show(&ctx, |ui| {
             ui.label("Il file non è stato creato. Correggere:");
             ui.add_space(4.0);
             egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
@@ -210,7 +210,7 @@ fn dialogs(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
         let accounts = cx.store.accounts().unwrap_or_default();
         let b = cx.store.batches(None).unwrap_or_default().into_iter().find(|b| b.id == *id);
         let incoming = b.as_ref().map(|b| b.kind != BankKind::Sct).unwrap_or(true);
-        egui::Window::new(if incoming { "Registra gli incassi della distinta" } else { "Registra i pagamenti della distinta" })
+        crate::ui::theme::window(if incoming { "Registra gli incassi della distinta" } else { "Registra i pagamenti della distinta" })
             .collapsible(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(&ctx, |ui| {
@@ -306,7 +306,7 @@ fn pending_view(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, kind: BankKind,
     let sel_total: Decimal = selected.iter().map(|d| d.residual()).sum();
     // voci che la banca può accettare
     let visible: Vec<DueRow> = list.iter().zip(problems.iter()).filter(|(d, p)| p.is_none() && !past(d)).map(|(d, _)| d.clone()).collect();
-    ui.horizontal(|ui| {
+    super::theme::split_row(ui, "bank:322", |ui| {
         let has = !visible.is_empty();
         if theme::primary_enabled(ui, has, icon::FILE_ARROW_DOWN, "Esporta file per home banking").on_hover_text("File CBI da caricare nel portale della banca (InBank e altri): la distinta viene registrata").clicked() {
             st.ask = Some(BankOp::Export);
@@ -319,11 +319,10 @@ fn pending_view(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, kind: BankKind,
             ui.label(theme::muted("Esecuzione il"));
             widgets::date_field(ui, "sct_exec", &mut st.execution);
         }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        }, |ui| {
             widgets::opt_date_field(ui, "bank_until", &mut st.until);
             ui.label(theme::muted("Solo scadenze fino al"));
         });
-    });
     ui.add_space(6.0);
     if list.is_empty() {
         theme::card(ui, "Niente da presentare", |_| {}, |ui| {
@@ -383,7 +382,7 @@ fn pending_view(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, kind: BankKind,
         let mut close = false;
         let cur: Option<DueRow> = st.current.and_then(|id| visible.iter().find(|d| d.id == id)).cloned();
         let sel_ok: Vec<DueRow> = visible.iter().filter(|d| st.sel.contains(&d.id)).cloned().collect();
-        egui::Window::new("Conferma").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ui.ctx(), |ui| {
+        crate::ui::theme::window("Conferma").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ui.ctx(), |ui| {
             ui.label(RichText::new("Su che voci vuoi eseguire l'operazione?").size(14.0));
             ui.add_space(8.0);
             ui.horizontal(|ui| {
@@ -416,11 +415,9 @@ fn pending_view(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, kind: BankKind,
             st.ask = None;
         }
     }
-    ui.horizontal(|ui| {
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+    super::theme::split_row(ui, "bank:420", |_| {}, |ui| {
             st.grid.toolbar(ui, cx.store, cx.msgs, &cols, &list, "Voci della distinta");
         });
-    });
     let avail = ui.available_height();
     theme::card_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -527,11 +524,9 @@ fn batches_view(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, list: &[BankBat
             }
         }),
     ];
-    ui.horizontal(|ui| {
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+    super::theme::split_row(ui, "bank:530", |_| {}, |ui| {
             st.batch_grid.toolbar(ui, cx.store, cx.msgs, &cols, list, "Distinte emesse");
         });
-    });
     let h = (ui.available_height() * if st.open_batch.is_some() { 0.45 } else { 1.0 } - 40.0).max(140.0);
     theme::card_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());

@@ -122,7 +122,7 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
     ui.add_space(8.0);
     if let Some(list) = st.problems.clone() {
         let mut close = false;
-        egui::Window::new(format!("{}  Dati da completare", icon::WARNING)).collapsible(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ui.ctx(), |ui| {
+        crate::ui::theme::window(format!("{}  Dati da completare", icon::WARNING)).collapsible(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ui.ctx(), |ui| {
             ui.label("La Comunicazione non è stata creata. Correggere:");
             for p in &list {
                 ui.label(format!("•  {}", p));
@@ -171,9 +171,8 @@ fn annual_view(ui: &mut egui::Ui, cx: &mut Ctx, year: i32) {
             return;
         }
     };
-    ui.horizontal(|ui| {
-        ui.label(RichText::new(format!("Valori per la dichiarazione IVA {} (anno d'imposta {}), calcolati dai registri e dalle liquidazioni. La dichiarazione la presenta il commercialista: questo prospetto gli dà i righi già compilati.", year + 1, year)).color(theme::MUTED));
-    });
+    // la spiegazione va a capo (in una riga allargava la schermata oltre la finestra)
+    ui.add(egui::Label::new(RichText::new(format!("Valori per la dichiarazione IVA {} (anno d'imposta {}), calcolati dai registri e dalle liquidazioni. La dichiarazione la presenta il commercialista: questo prospetto gli dà i righi già compilati.", year + 1, year)).color(theme::MUTED)).wrap());
     ui.horizontal(|ui| {
         if theme::primary(ui, icon::FILE_PDF, "Prospetto PDF per il commercialista").clicked() {
             match crate::reports::annual_vat_pdf(cx.store, &a).and_then(|pdf| crate::services::open_bytes(&format!("prospetto_IVA_{}.pdf", year), &pdf)) {
@@ -190,20 +189,23 @@ fn annual_view(ui: &mut egui::Ui, cx: &mut Ctx, year: i32) {
     ui.add_space(8.0);
     for q in &a.quadri {
         theme::card(ui, &format!("Quadro {} - {}", q.code, q.title), |_| {}, |ui| {
-            egui::Grid::new(("annual", q.code.clone())).striped(true).num_columns(3).spacing([18.0, 4.0]).show(ui, |ui| {
-                for r in &q.righi {
+            // un rigo per riga, che va a capo se la finestra è stretta (in una griglia le
+            // colonne prendevano le misure del fotogramma prima e i valori si sovrapponevano)
+            for (i, r) in q.righi.iter().enumerate() {
+                if i > 0 {
+                    theme::rule(ui);
+                }
+                ui.horizontal_wrapped(|ui| {
                     ui.label(theme::medium(&r.code));
                     ui.label(&r.label);
-                    ui.horizontal_wrapped(|ui| {
-                        for (t, v) in &r.values {
-                            ui.label(RichText::new(format!("{}:", t)).color(theme::MUTED));
-                            ui.label(super::widgets::eur(*v));
-                            ui.add_space(8.0);
-                        }
-                    });
-                    ui.end_row();
-                }
-            });
+                    // la distanza fra i valori sta nel testo: uno spazio vuoto a fine riga non
+                    // andrebbe a capo e allargherebbe la schermata
+                    for (t, v) in &r.values {
+                        ui.label(RichText::new(format!("    {}:", t)).color(theme::MUTED));
+                        ui.label(super::widgets::eur(*v));
+                    }
+                });
+            }
         });
         ui.add_space(8.0);
     }
@@ -536,11 +538,9 @@ fn register_view(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, register: Regi
                 Col::money("taxable", "Imponibile", 110.0, |x: &Row| x.1.taxable).total(),
                 Col::money("tax", "Imposta", 100.0, |x: &Row| x.1.tax).total(),
             ];
-            ui.horizontal(|ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            super::theme::split_row(ui, "vat:540", |_| {}, |ui| {
                     st.register_grid.toolbar(ui, cx.store, cx.msgs, &cols, &flat, "Registro IVA");
                 });
-            });
             st.register_grid.version = rows_version;
             st.register_grid.show(ui, cx.store, &cols, &flat, |x| x.0.document_id.wrapping_mul(100).wrapping_add(x.0.rates.iter().position(|a| std::ptr::eq(a, x.1)).unwrap_or(0) as i64), (avail - 270.0).max(160.0), false, 26.0);
             if let Some(d) = open_req.get() {

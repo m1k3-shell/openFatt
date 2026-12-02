@@ -108,6 +108,13 @@ openFatt è gratuito e open source. Se ti è utile, puoi sostenerne lo sviluppo 
 - **Scrivania a schede**: riepiloghi (da incassare, crediti scaduti, fatturato dell'anno, da pagare ai fornitori), *Da fare*, scorciatoie, post-it, incassi in arrivo, prossimi impegni, fatturato per mese, fatture elettroniche, articoli sotto scorta e ultimi documenti. Con **Personalizza** ogni scheda si sposta trascinandola, si allarga o si stringe, prende un colore o si nasconde; le **scorciatoie** si scelgono fra una ventina di funzioni e i **post-it** si scrivono direttamente sulla scrivania (cinque colori, spunta "fatto").
 - **Aspetto personale**: colore di ogni sezione, ordine e visibilità dei pulsanti della barra, finestre che si riaprono dove le si è lasciate (con il pulsante per rimetterle al centro). Scrivania e aspetto sono salvati nell'archivio per ogni utente, quindi seguono l'utente su ogni postazione.
 - Barra centrale con le sezioni sempre visibili (HOME, Banco, Clienti, Fornitori, Prodotti, Documenti, Fatture elettr., Pagamenti, Magazzino, Agenda, Analisi, Strumenti, Opzioni, Archivi), ognuna con il suo colore: l'indicatore della sezione aperta scivola da un pulsante all'altro, i menu scendono con una dissolvenza e le schermate entrano con una breve transizione (le animazioni si spengono da Opzioni); elenchi fitti con raggruppamenti, colonne ed esportazione; finestra del documento con schede e pulsanti in basso.
+- **Si adatta a ogni dimensione della finestra**, da 800 × 480 punti (portatile con lo zoom di Windows al 150%) agli schermi grandi:
+  - la barra delle sezioni passa alle sole icone;
+  - le barre dei comandi vanno a capo;
+  - le tabelle e le schermate scorrono invece di essere tagliate;
+  - le finestre di dialogo non superano mai lo schermo.
+
+  Un test disegna tutte le schermate, schede e finestre a 11 dimensioni e controlla che nulla si sovrapponga o resti fuori.
 - **Pulsanti d'azione ben visibili**: le azioni di ogni sezione (Includi documenti, Detrai acconti, Etichette, Allegati, Altro, Utilità, le azioni sulle righe selezionate degli elenchi...) sono pulsanti con fondo chiaro e bordo nel colore della sezione, non più solo testo; i menu a tendina hanno la freccia. *Esporta in Excel* in ogni elenco.
 - **Scheda laterale di clienti e fornitori**, modificabile direttamente, con *Documenti* e *Pagamenti* collegati e *Nuovo Doc.*
 - **Prezzo di acquisto, prezzo netto e margine** riga per riga in preventivi e documenti, con il margine totale in fondo; non compaiono in stampa e le colonne si scelgono da *Colonne...*. **Listino a tendina** nel documento e prezzi netti o ivati.
@@ -226,7 +233,7 @@ Al primo avvio si crea un archivio vuoto oppure un **archivio dimostrativo** con
 
 ## Verifiche
 
-- **299 test automatici** (`cargo test --workspace`), tra cui gli esempi numerici dell'Elenco controlli SdI, la rilettura degli esempi ufficiali FatturaPA e delle notifiche SdI, il percorso completo sull'archivio dimostrativo, il ciclo SdI simulato con le notifiche ufficiali di esempio (scarto, mancata consegna, rifiuto della PA), la riconciliazione da estratti conto camt.053 sintetici.
+- **302 test automatici** (`cargo test --workspace`), tra cui gli esempi numerici dell'Elenco controlli SdI, la rilettura degli esempi ufficiali FatturaPA e delle notifiche SdI, il percorso completo sull'archivio dimostrativo, il ciclo SdI simulato con le notifiche ufficiali di esempio (scarto, mancata consegna, rifiuto della PA), la riconciliazione da estratti conto camt.053 sintetici.
 - **Collaudo completo** (`cargo test -p openfatt collaudo -- --nocapture`): percorre tutte le funzioni (righe speciali, valuta, dichiarazione d'intento, NSO, produzione, distinte bancarie, LIPE, agenti, statistiche, ricorrenti, carte, negozio online, utenti e blocchi, fine anno, conservazione, interscambio, copie di sicurezza) e salva i file prodotti in `target/collaudo` con un rapporto.
 - I file prodotti sono **validi contro gli schemi ufficiali**: fatture elettroniche (`tools/valida-xsd.ps1`, schema VFPR12 1.2.3), bonifici e SDD CBI (`tools/valida-cbi.ps1`), Comunicazione LIPE (`tools/valida-lipe.ps1`).
 - Codici a barre riletti con un decodificatore indipendente (ZXing); firme verificate con il validatore di .NET.

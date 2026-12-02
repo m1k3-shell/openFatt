@@ -272,7 +272,7 @@ impl ProductCard {
             return false;
         };
         let mut full = false;
-        egui::Window::new(format!("{}  {}", p.code, widgets::truncate(&p.description, 60))).id(egui::Id::new("qc_product_card")).open(&mut open).pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.screen_rect().center()).default_size([620.0, 560.0]).min_width(460.0).collapsible(false).show(ctx, |ui| {
+        crate::ui::theme::window(format!("{}  {}", p.code, widgets::truncate(&p.description, 60))).id(egui::Id::new("qc_product_card")).open(&mut open).pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.screen_rect().center()).default_size([620.0, 560.0]).min_width(460.0).collapsible(false).show(ctx, |ui| {
             egui::TopBottomPanel::bottom("qc_product_bar").show_inside(ui, |ui| {
                 ui.add_space(4.0);
                 if theme::button(ui, icon::ARROW_SQUARE_OUT, "Apri scheda completa").clicked() {
@@ -494,7 +494,7 @@ impl PartyCard {
         };
         let mut open = true;
         let mut full = false;
-        egui::Window::new(widgets::truncate(&p.display_name(), 70)).id(egui::Id::new("qc_party_card")).open(&mut open).pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.screen_rect().center() + egui::vec2(60.0, 40.0)).default_size([680.0, 540.0]).min_width(480.0).collapsible(false).show(ctx, |ui| {
+        crate::ui::theme::window(widgets::truncate(&p.display_name(), 70)).id(egui::Id::new("qc_party_card")).open(&mut open).pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.screen_rect().center() + egui::vec2(60.0, 40.0)).default_size([680.0, 540.0]).min_width(480.0).collapsible(false).show(ctx, |ui| {
             egui::TopBottomPanel::bottom("qc_party_bar").show_inside(ui, |ui| {
                 ui.add_space(4.0);
                 if theme::button(ui, icon::ARROW_SQUARE_OUT, "Apri scheda completa").clicked() {
@@ -706,7 +706,7 @@ impl MoveDialog {
         let tracked = self.product.tracking != Tracking::None || !self.product.variants.is_empty();
         let warehouses = cx.store.warehouses().unwrap_or_default();
         let current = cx.store.stock_in(self.product.id, &self.warehouse).unwrap_or_default();
-        egui::Window::new(title).id(egui::Id::new("qc_move")).collapsible(false).resizable(false).order(egui::Order::Foreground).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+        crate::ui::theme::window(title).id(egui::Id::new("qc_move")).collapsible(false).resizable(false).order(egui::Order::Foreground).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
             ui.set_width(560.0);
             ui.label(theme::bold(title).size(18.0).color(theme::ACCENT));
             ui.label(theme::muted(subtitle));

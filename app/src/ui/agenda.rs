@@ -121,7 +121,7 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
                 ui.label(RichText::new("Nessun impegno.").color(GRAY));
             }
             for (a, who) in day_items.iter() {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     let mut done = a.done;
                     if ui.checkbox(&mut done, "").on_hover_text("Fatto").changed() {
                         let mut x = a.clone();
@@ -149,7 +149,7 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
                 ui.add_space(8.0);
                 ui.label(theme::medium("Scadenze di pagamento"));
                 for d in day_dues {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label(if d.receivable { "da incassare" } else { "da pagare" });
                         ui.label(format!("€ {}", eur(d.residual())));
                         ui.label(RichText::new(format!("{} · {}", d.doc_label, d.party_name)).color(GRAY));
@@ -179,7 +179,7 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
 fn edit_window(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
     let Some(a) = &mut st.editing else { return };
     let mut close = false;
-    egui::Window::new(if a.id == 0 { "Nuovo impegno" } else { "Impegno" }).collapsible(false).default_width(460.0).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ui.ctx(), |ui| {
+    crate::ui::theme::window(if a.id == 0 { "Nuovo impegno" } else { "Impegno" }).collapsible(false).default_width(460.0).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ui.ctx(), |ui| {
         egui::Grid::new("ag_item").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
             ui.label("Tipo");
             ui.horizontal(|ui| {

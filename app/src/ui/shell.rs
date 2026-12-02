@@ -107,8 +107,40 @@ fn tool_button(ui: &mut Ui, sec: Section, ic: &str, text: &str, current: bool, b
     tool_button_open(ui, sec, ic, text, current, badge, dropdown, false)
 }
 
+/// Barra delle sezioni compatta: solo icone (il nome compare passandoci sopra). Si usa quando
+/// con i nomi la barra non sta nella finestra.
+fn compact_id() -> egui::Id {
+    egui::Id::new("dock_compact")
+}
+
 #[allow(clippy::too_many_arguments)]
 fn tool_button_open(ui: &mut Ui, sec: Section, ic: &str, text: &str, current: bool, badge: usize, dropdown: bool, open: bool) -> egui::Response {
+    let compact: bool = ui.ctx().data(|d| d.get_temp(compact_id())).unwrap_or(false);
+    if compact {
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(if dropdown { 42.0 } else { 36.0 }, 56.0), Sense::click());
+        let hot = resp.hovered() || open;
+        if current {
+            ui.ctx().data_mut(|d| d.insert_temp(here_id(), (rect, sec)));
+        }
+        let p = ui.painter();
+        let t = sec.tint();
+        if hot && !current {
+            p.rect_filled(rect.shrink(1.0), 9, t.tint);
+        }
+        let icon_x = if dropdown { rect.center().x - 3.0 } else { rect.center().x };
+        p.text(egui::pos2(icon_x, rect.center().y), egui::Align2::CENTER_CENTER, ic, FontId::new(23.0, FontFamily::Proportional), t.main);
+        if dropdown {
+            p.text(egui::pos2(rect.right() - 7.0, rect.center().y + 2.0), egui::Align2::CENTER_CENTER, icon::CARET_DOWN, FontId::new(9.0, theme::medium_family()), MUTED);
+        }
+        if badge > 0 {
+            let c = egui::pos2(rect.center().x + 11.0, rect.top() + 12.0);
+            let t = badge.to_string();
+            let w = (t.len() as f32 * 6.0 + 8.0).max(15.0);
+            p.rect_filled(egui::Rect::from_center_size(c, Vec2::new(w, 15.0)), 8, NEGATIVE);
+            p.text(c, egui::Align2::CENTER_CENTER, t, FontId::new(10.0, theme::medium_family()), Color32::WHITE);
+        }
+        return resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(text);
+    }
     let font = FontId::new(12.0, theme::medium_family());
     let label = if dropdown { format!("{} {}", text, icon::CARET_DOWN) } else { text.to_string() };
     let tw = ui.fonts(|f| f.layout_no_wrap(label.clone(), font.clone(), INK).size().x);
@@ -232,6 +264,7 @@ pub fn tool_bar(ui: &mut Ui, store: &Store, recent: &[PathBuf], search: &mut Sea
     let full = ui.max_rect();
     let ctx = ui.ctx().clone();
     // a sinistra: nuovo documento
+    // (la modalità compatta decisa nel fotogramma precedente vale anche per "Nuovo")
     let left = ui
         .scope_builder(egui::UiBuilder::new().max_rect(full).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
         ui.spacing_mut().item_spacing.x = 1.0;
@@ -266,9 +299,14 @@ pub fn tool_bar(ui: &mut Ui, store: &Store, recent: &[PathBuf], search: &mut Sea
         .response
         .rect;
     // a destra: la ricerca
-    // con la finestra stretta la ricerca si accorcia per lasciare spazio alle sezioni
+    // con la finestra stretta la ricerca si accorcia per lasciare spazio alle sezioni e, se
+    // non basta, le sezioni mostrano solo l'icona
     let dock_w: f32 = ctx.data(|d| d.get_temp(egui::Id::new("dock").with("w"))).unwrap_or(1000.0);
-    let search_w = (full.width() - left.width() - dock_w - 60.0).clamp(150.0, 230.0);
+    let dock_full: f32 = ctx.data(|d| d.get_temp(egui::Id::new("dock").with("w_full"))).unwrap_or(dock_w);
+    let min_search = 120.0;
+    let compact = full.width() - left.width() - dock_full - 60.0 < min_search;
+    ctx.data_mut(|d| d.insert_temp(compact_id(), compact));
+    let search_w = (full.width() - left.width() - dock_w - 60.0).clamp(min_search.min(full.width() * 0.25).max(90.0), 230.0);
     let right = ui
         .scope_builder(egui::UiBuilder::new().max_rect(full).layout(egui::Layout::right_to_left(egui::Align::Center)), |ui| {
             let h = ui.available_height();
@@ -525,6 +563,9 @@ pub fn tool_bar(ui: &mut Ui, store: &Store, recent: &[PathBuf], search: &mut Sea
             );
         }
         ctx.data_mut(|d| d.insert_temp(dock_id.with("w"), ui.min_rect().width()));
+        if !compact {
+            ctx.data_mut(|d| d.insert_temp(dock_id.with("w_full"), ui.min_rect().width()));
+        }
     });
 }
 
@@ -537,11 +578,15 @@ fn global_search(ui: &mut Ui, store: &Store, st: &mut Search, width: f32, nav: &
             ui.set_height(26.0);
             ui.horizontal_centered(|ui| {
                 ui.label(RichText::new(icon::MAGNIFYING_GLASS).size(16.0).color(MUTED));
-                let te = egui::TextEdit::singleline(&mut st.text).id(id).frame(false).hint_text("Cerca ovunque").desired_width(width - 86.0);
-                let r = ui.add(te);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(RichText::new("Ctrl K").size(12.0).color(MUTED));
-                });
+                // stretta: niente "Ctrl K" e suggerimento corto (si coprirebbero)
+                let roomy = width >= 200.0;
+                let te = egui::TextEdit::singleline(&mut st.text).id(id).frame(false).hint_text(if roomy { "Cerca ovunque" } else { "Cerca" }).desired_width(if roomy { width - 86.0 } else { width - 46.0 });
+                let r = ui.add(te).on_hover_text("Cerca clienti, articoli e documenti (Ctrl K)");
+                if roomy {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(RichText::new("Ctrl K").size(12.0).color(MUTED));
+                    });
+                }
                 r
             })
             .inner
@@ -575,7 +620,8 @@ fn global_search(ui: &mut Ui, store: &Store, st: &mut Search, width: f32, nav: &
     let mut chosen = false;
     egui::Area::new(id.with("pop")).order(egui::Order::Foreground).fixed_pos(pos).show(ui.ctx(), |ui| {
         egui::Frame::popup(ui.style()).show(ui, |ui| {
-            ui.set_width(width + 40.0);
+            // larghi abbastanza per i nomi anche quando la casella è stretta, mai oltre lo schermo
+            ui.set_width((width + 40.0).max(320.0).min(ui.ctx().screen_rect().width() - 24.0));
             ui.spacing_mut().item_spacing.y = 0.0;
             let mut any = false;
             let head = |ui: &mut Ui, t: &str| {
@@ -643,33 +689,49 @@ fn result_row(ui: &mut Ui, ic: &str, title: &str, desc: &str, w: f32) -> bool {
 
 /// Barra di stato in fondo alla finestra.
 pub fn status_bar(ui: &mut Ui, store: Option<&Store>, pec_busy: Option<&str>, pec_ok: bool, backup: Option<(crate::backups::Health, String)>, msg: Option<&super::Msg>, nav: &mut Vec<Nav>) {
+    // con la finestra stretta le scritte meno importanti lasciano il posto (restano nei
+    // suggerimenti): percorso dell'archivio, testi di PEC e copie, versione
+    let w = ui.available_width();
+    let roomy = w >= 1250.0;
+    let narrow = w < 1000.0;
     ui.horizontal_centered(|ui| {
-        ui.spacing_mut().item_spacing.x = 18.0;
+        ui.spacing_mut().item_spacing.x = if narrow { 10.0 } else { 18.0 };
         let small = |t: &str| RichText::new(t).size(12.0).color(MUTED);
         if let Some(s) = store {
             let name = s.company().map(|c| c.display_name()).unwrap_or_default();
-            ui.label(RichText::new(if name.is_empty() { "Azienda da configurare".to_string() } else { name }).size(12.0).color(INK));
             let path = s.path().display().to_string();
-            let n = path.chars().count();
-            if n > 60 {
-                let tail: String = path.chars().skip(n - 57).collect();
-                ui.label(small(&format!("...{}", tail))).on_hover_text(&path);
-            } else {
-                ui.label(small(&path));
+            let name = if name.is_empty() { "Azienda da configurare".to_string() } else { name };
+            let shown = if narrow { super::widgets::truncate(&name, 22) } else { name.clone() };
+            ui.label(RichText::new(shown).size(12.0).color(INK)).on_hover_text(format!("{}\n{}", name, path));
+            if roomy {
+                let n = path.chars().count();
+                if n > 60 {
+                    let tail: String = path.chars().skip(n - 57).collect();
+                    ui.label(small(&format!("...{}", tail))).on_hover_text(&path);
+                } else {
+                    ui.label(small(&path));
+                }
             }
         } else {
             ui.label(small("Nessun archivio aperto"));
         }
         if let Some(b) = pec_busy {
             ui.spinner();
-            ui.label(small(b));
+            if !narrow {
+                ui.label(small(b));
+            }
         } else if store.is_some() {
             let (dot, t) = if pec_ok { (theme::POSITIVE, "PEC configurata") } else { (MUTED, "PEC da configurare in Opzioni") };
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                let (r, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
+                let (r, resp) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
                 ui.painter().circle_filled(r.center(), 3.5, dot);
-                ui.label(small(t));
+                if narrow {
+                    resp.on_hover_text(t);
+                    ui.label(small("PEC")).on_hover_text(t);
+                } else {
+                    ui.label(small(t));
+                }
             });
         }
         if let Some((h, t)) = backup {
@@ -688,25 +750,30 @@ pub fn status_bar(ui: &mut Ui, store: Option<&Store>, pec_busy: Option<&str>, pe
                     ui.painter().circle_filled(r.center(), 3.5, c);
                 }
                 let color = if h == Health::Bad { NEGATIVE } else { MUTED };
-                if ui.add(egui::Label::new(RichText::new(t).size(12.0).color(color)).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                let shown = if narrow { "Copie".to_string() } else { t.clone() };
+                if ui.add(egui::Label::new(RichText::new(shown).size(12.0).color(color)).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(&t).clicked() {
                     nav.push(Nav::Go(Screen::Backup));
                 }
             });
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.label(small(&format!("openFatt {}", env!("CARGO_PKG_VERSION"))));
+            if !narrow {
+                ui.label(small(&format!("openFatt {}", env!("CARGO_PKG_VERSION"))));
+            }
+            // sostegno allo sviluppo: sempre visibile, discreto (solo il cuore se manca spazio)
+            let kofi = RichText::new(if roomy { format!("{} Sostieni openFatt", icon::HEART) } else { icon::HEART.to_string() }).size(12.0).color(Color32::from_rgb(0xd9, 0x3f, 0x5c));
+            if ui.add(egui::Label::new(kofi).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(format!("Sostieni openFatt: è gratuito, se ti è utile puoi sostenerne lo sviluppo con una donazione su Ko-fi ({})", crate::services::KOFI_URL)).clicked() {
+                crate::services::open_kofi();
+            }
             // utente collegato: Esci blocca il programma e chiede di nuovo l'accesso
             if let Some(user) = store.map(|s| s.current_user()).filter(|u| !u.is_empty()) {
                 let esci = RichText::new(format!("{} Esci", icon::SIGN_OUT)).size(12.0).color(theme::tint().dark);
                 if ui.add(egui::Label::new(esci).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Blocca il programma: per continuare serve di nuovo nome e password (il lavoro aperto resta)").clicked() {
                     nav.push(Nav::Lock);
                 }
-                ui.label(RichText::new(format!("{} {}", icon::USER, user)).size(12.0).color(INK));
-            }
-            // sostegno allo sviluppo: sempre visibile, discreto
-            let kofi = RichText::new(format!("{} Sostieni openFatt", icon::HEART)).size(12.0).color(Color32::from_rgb(0xd9, 0x3f, 0x5c));
-            if ui.add(egui::Label::new(kofi).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(format!("openFatt è gratuito: se ti è utile puoi sostenerne lo sviluppo con una donazione su Ko-fi ({})", crate::services::KOFI_URL)).clicked() {
-                crate::services::open_kofi();
+                if !narrow {
+                    ui.label(RichText::new(format!("{} {}", icon::USER, user)).size(12.0).color(INK));
+                }
             }
             // esito dell'ultimo comando: nella barra di stato, lontano dai pulsanti
             if let Some(m) = msg {

@@ -325,43 +325,47 @@ pub fn show_dues(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
     ];
     // scadenze spuntate (quelle ancora in elenco)
     let ticked: Vec<&DueRow> = list.iter().filter(|d| st.due_grid.selected.contains(&d.id)).collect();
-    ui.horizontal(|ui| {
-        let visible: Vec<&DueRow> = list.iter().filter(|d| st.due_grid.accepts(&cols, d)).collect();
-        // le note di credito aperte riducono il residuo
-        let overdue: Decimal = visible.iter().filter(|d| d.date < today && !d.is_credit()).map(|d| d.residual()).sum();
-        let total: Decimal = visible.iter().map(|d| d.signed_residual()).sum();
-        let credits: Decimal = visible.iter().filter(|d| d.is_credit()).map(|d| d.residual()).sum();
-        let verb = if receivable_view { "Registra incasso" } else { "Registra pagamento" };
-        let payable: Vec<&&DueRow> = ticked.iter().filter(|d| d.residual() > Decimal::ZERO && !d.draft).collect();
-        let label = if payable.is_empty() { verb.to_string() } else { format!("{} su {} spuntate", verb, payable.len()) };
-        if theme::primary(ui, icon::HAND_COINS, &label).on_hover_text("Un incasso (anche un acconto) su una o più fatture dello stesso cliente: si sceglie modalità, conto e riferimento, e quanto resta da saldare").clicked() {
-            let credit = payable.iter().find(|d| d.is_credit());
-            if let Some(c) = credit {
-                // nota di credito spuntata con delle fatture: si compensano
-                let others: Vec<i64> = payable.iter().filter(|d| !d.is_credit()).map(|d| d.id).collect();
-                st.comp = Some(super::payments::CompForm::new(cx.store, (**c).clone(), &others));
-            } else if payable.is_empty() {
-                st.pay = Some(super::payments::PayForm::empty(receivable_view));
-            } else {
-                let first = payable[0];
-                let same = payable.iter().all(|d| d.receivable == first.receivable && d.party_id == first.party_id && d.party_name == first.party_name);
-                if same {
-                    let ids: Vec<i64> = payable.iter().map(|d| d.id).collect();
-                    st.pay = Some(super::payments::PayForm::for_party(cx.store, first.party_id, &first.party_name, first.receivable, &ids));
-                } else {
-                    cx.msgs.warn("Spuntare scadenze dello stesso cliente o fornitore (tutte entrate o tutte uscite)".to_string());
-                }
-            }
-        }
+    // totali e pulsante di registrazione a sinistra, comandi dell'elenco a destra (sotto, se
+    // non c'è spazio); i dati si preparano prima, l'azione del pulsante si esegue dopo
+    let visible: Vec<&DueRow> = list.iter().filter(|d| st.due_grid.accepts(&cols, d)).collect();
+    // le note di credito aperte riducono il residuo
+    let overdue: Decimal = visible.iter().filter(|d| d.date < today && !d.is_credit()).map(|d| d.residual()).sum();
+    let total: Decimal = visible.iter().map(|d| d.signed_residual()).sum();
+    let credits: Decimal = visible.iter().filter(|d| d.is_credit()).map(|d| d.residual()).sum();
+    drop(visible);
+    let verb = if receivable_view { "Registra incasso" } else { "Registra pagamento" };
+    let payable: Vec<&&DueRow> = ticked.iter().filter(|d| d.residual() > Decimal::ZERO && !d.draft).collect();
+    let label = if payable.is_empty() { verb.to_string() } else { format!("{} su {} spuntate", verb, payable.len()) };
+    let mut register = false;
+    super::theme::split_row(ui, "ledger:scadenze", |ui| {
+        register = theme::primary(ui, icon::HAND_COINS, &label).on_hover_text("Un incasso (anche un acconto) su una o più fatture dello stesso cliente: si sceglie modalità, conto e riferimento, e quanto resta da saldare").clicked();
         ui.add_space(8.0);
         ui.label(RichText::new(format!("Residuo totale € {}   ·   di cui scaduto € {}", eur(total), eur(overdue))).strong());
         if !credits.is_zero() {
             ui.label(theme::muted(format!("· note di credito da compensare € {}", eur(credits))));
         }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            st.due_grid.toolbar(ui, cx.store, cx.msgs, &cols, &list, "Scadenzario");
-        });
+    }, |ui| {
+        st.due_grid.toolbar(ui, cx.store, cx.msgs, &cols, &list, "Scadenzario");
     });
+    if register {
+        let credit = payable.iter().find(|d| d.is_credit());
+        if let Some(c) = credit {
+            // nota di credito spuntata con delle fatture: si compensano
+            let others: Vec<i64> = payable.iter().filter(|d| !d.is_credit()).map(|d| d.id).collect();
+            st.comp = Some(super::payments::CompForm::new(cx.store, (**c).clone(), &others));
+        } else if payable.is_empty() {
+            st.pay = Some(super::payments::PayForm::empty(receivable_view));
+        } else {
+            let first = payable[0];
+            let same = payable.iter().all(|d| d.receivable == first.receivable && d.party_id == first.party_id && d.party_name == first.party_name);
+            if same {
+                let ids: Vec<i64> = payable.iter().map(|d| d.id).collect();
+                st.pay = Some(super::payments::PayForm::for_party(cx.store, first.party_id, &first.party_name, first.receivable, &ids));
+            } else {
+                cx.msgs.warn("Spuntare scadenze dello stesso cliente o fornitore (tutte entrate o tutte uscite)".to_string());
+            }
+        }
+    }
     let avail = ui.available_height() - 4.0;
     st.due_grid.version = list_version;
     let ev = st.due_grid.show(ui, cx.store, &cols, &list, |d| d.id, avail, true, 24.0);
@@ -440,16 +444,15 @@ fn receipts(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
             }
         }),
     ];
-    ui.horizontal(|ui| {
-        let visible: Vec<&PaymentRow> = list.iter().filter(|p| st.rec_grid.accepts(&cols, p)).collect();
-        let money = |p: &&&PaymentRow| p.mp_code != openfatt_store::COMPENSATION;
-        let ins: Decimal = visible.iter().filter(money).filter(|p| p.receivable).map(|p| p.total).sum();
-        let outs: Decimal = visible.iter().filter(money).filter(|p| !p.receivable).map(|p| p.total).sum();
+    let visible: Vec<&PaymentRow> = list.iter().filter(|p| st.rec_grid.accepts(&cols, p)).collect();
+    let money = |p: &&&PaymentRow| p.mp_code != openfatt_store::COMPENSATION;
+    let ins: Decimal = visible.iter().filter(money).filter(|p| p.receivable).map(|p| p.total).sum();
+    let outs: Decimal = visible.iter().filter(money).filter(|p| !p.receivable).map(|p| p.total).sum();
+    super::theme::split_row(ui, "ledger:448", |ui| {
         ui.label(RichText::new(format!("{} registrazioni · incassati € {} · pagati € {}", visible.len(), eur(ins), eur(outs))).strong());
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        }, |ui| {
             st.rec_grid.toolbar(ui, cx.store, cx.msgs, &cols, &list, "Incassi e pagamenti");
         });
-    });
     let avail = ui.available_height() - 4.0;
     st.rec_grid.version = version;
     st.rec_grid.show(ui, cx.store, &cols, &list, |p| p.id, avail, false, 26.0);
@@ -642,7 +645,7 @@ pub fn show_cash(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
 
     let mut close = false;
     if let Some((e, is_out)) = &mut st.new_entry {
-        egui::Window::new("Nuovo movimento").collapsible(false).show(ui.ctx(), |ui| {
+        crate::ui::theme::window("Nuovo movimento").collapsible(false).show(ui.ctx(), |ui| {
             egui::Grid::new("cash_new").num_columns(2).show(ui, |ui| {
                 ui.label("Data");
                 widgets::date_field(ui, "ce_date", &mut e.date);
@@ -748,15 +751,14 @@ pub fn show_cash(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
             }
         }),
     ];
-    ui.horizontal(|ui| {
-        let visible: Vec<&CashEntry> = list.iter().filter(|e| st.cash_grid.accepts(&cols, e)).collect();
-        let ins: Decimal = visible.iter().filter(|e| e.amount > Decimal::ZERO).map(|e| e.amount).sum();
-        let outs: Decimal = visible.iter().filter(|e| e.amount < Decimal::ZERO).map(|e| -e.amount).sum();
+    let visible: Vec<&CashEntry> = list.iter().filter(|e| st.cash_grid.accepts(&cols, e)).collect();
+    let ins: Decimal = visible.iter().filter(|e| e.amount > Decimal::ZERO).map(|e| e.amount).sum();
+    let outs: Decimal = visible.iter().filter(|e| e.amount < Decimal::ZERO).map(|e| -e.amount).sum();
+    super::theme::split_row(ui, "ledger:754", |ui| {
         ui.label(format!("Nel periodo: entrate € {} · uscite € {} · saldo € {}", eur(ins), eur(outs), eur(ins - outs)));
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        }, |ui| {
             st.cash_grid.toolbar(ui, cx.store, cx.msgs, &cols, &list, "Prima nota");
         });
-    });
     let avail = ui.available_height() - 4.0;
     st.cash_grid.version = list_version;
     st.cash_grid.show(ui, cx.store, &cols, &list, |e| e.id, avail, false, 22.0);
