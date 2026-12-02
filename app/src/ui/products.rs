@@ -604,7 +604,7 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
         let mut open = true;
         let mut save = false;
         let mut close = false;
-        egui::Window::new(if p.id == 0 { "Nuovo articolo" } else { "Modifica articolo" }).open(&mut open).default_width(700.0).collapsible(false).show(ui.ctx(), |ui| {
+        crate::ui::theme::window(if p.id == 0 { "Nuovo articolo" } else { "Modifica articolo" }).open(&mut open).default_width(700.0).collapsible(false).show(ui.ctx(), |ui| {
             egui::Grid::new("prod_form").num_columns(4).spacing([10.0, 6.0]).show(ui, |ui| {
                 ui.label("Codice");
                 ui.add(egui::TextEdit::singleline(&mut p.code).hint_text("automatico").desired_width(140.0));
@@ -890,7 +890,7 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
 
     if st.bulk_open {
         let mut close = false;
-        egui::Window::new("Variazione prezzi").collapsible(false).show(ui.ctx(), |ui| {
+        crate::ui::theme::window("Variazione prezzi").collapsible(false).show(ui.ctx(), |ui| {
             ui.label(format!("Applica una variazione percentuale al prezzo di vendita dei {} articoli in elenco.", list.len()));
             ui.horizontal(|ui| {
                 ui.label("Variazione %");
@@ -1079,7 +1079,7 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
             }
         });
     });
-    egui::SidePanel::right("product_panel").resizable(false).exact_width(452.0).frame(egui::Frame::new().fill(theme::SURFACE).inner_margin(8)).show_inside(ui, |ui| side_panel(ui, cx, st, &vats, &lists, &base_name, &stock_rc));
+    egui::SidePanel::right("product_panel").resizable(false).exact_width(452.0).frame(egui::Frame::new().fill(theme::SURFACE).inner_margin(8)).show_inside(ui, |ui| theme::contained(ui, |ui| side_panel(ui, cx, st, &vats, &lists, &base_name, &stock_rc)));
     egui::CentralPanel::default().frame(egui::Frame::new().fill(theme::SURFACE)).show_inside(ui, |ui| {
         let avail = ui.available_height();
         st.grid.version = st.data.version.wrapping_mul(31).wrapping_add(st.stock_cache.version).wrapping_mul(31).wrapping_add(st.list_prices.version).wrapping_mul(2).wrapping_add(st.ivati as u64);
@@ -1099,7 +1099,7 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
     if let Some(m) = &mut st.multi {
         let ids: Vec<i64> = st.grid.selected.iter().copied().collect();
         let cats = cx.store.product_categories().unwrap_or_default();
-        egui::Window::new(format!("Modifica {} articoli", ids.len())).collapsible(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ui.ctx(), |ui| {
+        crate::ui::theme::window(format!("Modifica {} articoli", ids.len())).collapsible(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ui.ctx(), |ui| {
             ui.label(RichText::new("Spuntare i dati da cambiare: gli altri restano come sono. Per i prezzi usare «% Variazione prezzi».").color(GRAY));
             ui.add_space(4.0);
             egui::Grid::new("multi_prod").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {

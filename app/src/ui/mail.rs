@@ -176,7 +176,7 @@ impl Composer {
         let uses_server = cfg.mode != MailMode::MailClient || c.via_pec;
         let needs_pw = uses_server && matches!(mailer::account_for(store, pec_account), Ok((_, ref pw)) if pw.as_ref().is_none_or(|p| p.is_empty()));
         let account_err = mailer::account_for(store, pec_account).err();
-        egui::Window::new(format!("{}  Nuova email", icon::ENVELOPE_SIMPLE))
+        crate::ui::theme::window(format!("{}  Nuova email", icon::ENVELOPE_SIMPLE))
             .id(egui::Id::new("composer"))
             .collapsible(false)
             .resizable(true)

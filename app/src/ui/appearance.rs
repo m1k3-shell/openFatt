@@ -167,7 +167,7 @@ pub fn window(ctx: &egui::Context, cx: &mut Ctx, st: &mut State) {
     }
     let mut open = true;
     let mut changed = false;
-    egui::Window::new(format!("{}  Aspetto dell'interfaccia", icon::PALETTE))
+    crate::ui::theme::window(format!("{}  Aspetto dell'interfaccia", icon::PALETTE))
         .id(egui::Id::new("finestra_aspetto"))
         .open(&mut open)
         .collapsible(false)

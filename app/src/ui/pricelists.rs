@@ -277,7 +277,7 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
             let mut close = false;
             if let Some(pid) = st.breaks_for {
                 let pname = products.iter().find(|p| p.id == pid).map(|p| format!("{} {}", p.code, p.description)).unwrap_or_default();
-                egui::Window::new(format!("Scaglioni di quantità - {}", pname)).collapsible(false).show(ui.ctx(), |ui| {
+                crate::ui::theme::window(format!("Scaglioni di quantità - {}", pname)).collapsible(false).show(ui.ctx(), |ui| {
                     ui.label(format!("Prezzo {} per quantità uguali o superiori alla soglia.", if list.vat_included { "IVA inclusa" } else { "netto" }));
                     egui::Grid::new("breaks").striped(true).num_columns(3).show(ui, |ui| {
                         ui.strong("Da quantità");

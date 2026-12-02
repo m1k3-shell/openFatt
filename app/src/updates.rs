@@ -76,6 +76,14 @@ pub struct Checker {
     phase: Phase,
 }
 
+impl Checker {
+    /// Nei test: nessuna richiesta in rete; con `found` l'avviso di una nuova versione è visibile.
+    #[cfg(test)]
+    pub fn for_tests(found: Option<&str>) -> Self {
+        Checker { rx: None, found: found.map(|v| Update { version: v.into(), url: String::new(), package: None }), hidden: false, phase: Phase::Idle }
+    }
+}
+
 fn parse_version(text: &str) -> Option<(u32, u32, u32)> {
     let mut parts = text.trim().trim_start_matches('v').split('.');
     let v = (parts.next()?.parse().ok()?, parts.next()?.parse().ok()?, parts.next()?.parse().ok()?);
@@ -233,8 +241,10 @@ impl Checker {
         let self_update = can_update && update.package.is_some() && installed_with_installer();
         let mut action = None;
         egui::TopBottomPanel::top("update_banner").frame(egui::Frame::new().fill(theme::CURRENT).inner_margin(egui::Margin::symmetric(12, 5))).show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                match &self.phase {
+            // a finestra stretta il testo va a capo e i pulsanti scendono sotto
+            let phase = &self.phase;
+            theme::split_row(ui, "update_banner", |ui| {
+                match phase {
                     Phase::Idle => {
                         ui.label(format!("È disponibile openFatt {} (questo computer ha la {}).", update.version, current()));
                     }
@@ -246,11 +256,11 @@ impl Checker {
                         ui.label(format!("openFatt {} è pronto e verificato. Al riavvio l'archivio viene salvato e il programma si aggiorna.", update.version));
                     }
                     Phase::Failed(e) => {
-                        ui.label(egui::RichText::new(format!("{}  Aggiornamento non riuscito: {}", theme::icon::WARNING, e)).color(theme::WARNING));
+                        ui.add(egui::Label::new(egui::RichText::new(format!("{}  Aggiornamento non riuscito: {}", theme::icon::WARNING, e)).color(theme::WARNING)).wrap());
                     }
                 }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    match &self.phase {
+            }, |ui| {
+                    match phase {
                         Phase::Idle if self_update => {
                             if theme::primary(ui, theme::icon::DOWNLOAD_SIMPLE, "Aggiorna ora").clicked() {
                                 action = Some(Action::Download);
@@ -279,7 +289,6 @@ impl Checker {
                     if matches!(self.phase, Phase::Failed(_)) && ui.small_button("Apri la pagina").clicked() {
                         action = Some(Action::OpenPage);
                     }
-                });
             });
         });
         action

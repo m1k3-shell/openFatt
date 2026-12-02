@@ -22,6 +22,8 @@ pub mod ledger;
 pub mod mail;
 pub mod parties;
 pub mod pinned;
+#[cfg(test)]
+pub mod headless;
 pub mod payments;
 pub mod pricelists;
 pub mod print;
@@ -164,7 +166,7 @@ impl Msgs {
         }
         let mut close = false;
         if let Some((title, text)) = &self.dialog {
-            egui::Window::new(title.as_str()).collapsible(false).resizable(true).default_width(560.0).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+            crate::ui::theme::window(title.as_str()).collapsible(false).resizable(true).default_width(560.0).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
                 egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
                     ui.label(text.as_str());
                 });
@@ -434,3 +436,66 @@ pub fn kind_area(k: DocKind) -> openfatt_store::Area {
 pub fn title(ui: &mut egui::Ui, t: &str) {
     theme::title_row(ui, &[], t, None, |_| {});
 }
+
+#[cfg(test)]
+mod tests_schermate {
+    use super::*;
+
+    /// Ogni schermata principale, a sette larghezze di finestra: nella parte alta (titolo,
+    /// schede, barre dei comandi) nessun testo copre un altro né esce dalla finestra.
+    #[test]
+    fn nessuna_schermata_con_testi_sovrapposti() {
+        let store = openfatt_store::Store::open_in_memory().unwrap();
+        crate::demo::populate(&store).unwrap();
+        type Draw = Box<dyn Fn(&mut egui::Ui, &mut Ctx)>;
+        let screens: Vec<(&str, Draw)> = vec![
+            ("Home", Box::new(|ui, cx| home::show(ui, cx, &mut Default::default()))),
+            ("Clienti", Box::new(|ui, cx| parties::show(ui, cx, &mut Default::default(), openfatt_core::model::PartyRole::Customer))),
+            ("Fornitori", Box::new(|ui, cx| parties::show(ui, cx, &mut Default::default(), openfatt_core::model::PartyRole::Supplier))),
+            ("Prodotti", Box::new(|ui, cx| products::show(ui, cx, &mut Default::default()))),
+            ("Listini", Box::new(|ui, cx| pricelists::show(ui, cx, &mut Default::default()))),
+            ("Fatture", Box::new(|ui, cx| documents::show(ui, cx, &mut Default::default(), DocGroup::Invoices))),
+            ("Preventivi", Box::new(|ui, cx| documents::show(ui, cx, &mut Default::default(), DocGroup::Quotes))),
+            ("Fatture acquisto", Box::new(|ui, cx| documents::show(ui, cx, &mut Default::default(), DocGroup::PurchaseInvoices))),
+            ("Produzione", Box::new(|ui, cx| documents::show(ui, cx, &mut Default::default(), DocGroup::Production))),
+            ("Banco", Box::new(|ui, cx| counter::show(ui, cx, &mut Default::default()))),
+            ("Fatture inviate", Box::new(|ui, cx| einvoices::show(ui, cx, &mut Default::default(), openfatt_store::Direction::Out))),
+            ("Fatture ricevute", Box::new(|ui, cx| einvoices::show(ui, cx, &mut Default::default(), openfatt_store::Direction::In))),
+            ("Scadenzario", Box::new(|ui, cx| ledger::show_dues(ui, cx, &mut Default::default()))),
+            ("Prima nota", Box::new(|ui, cx| ledger::show_cash(ui, cx, &mut Default::default()))),
+            ("Banca", Box::new(|ui, cx| bank::show(ui, cx, &mut Default::default()))),
+            ("IVA", Box::new(|ui, cx| vat::show(ui, cx, &mut Default::default()))),
+            ("Magazzino", Box::new(|ui, cx| stock::show(ui, cx, &mut Default::default()))),
+            ("Inventario", Box::new(|ui, cx| inventory::show(ui, cx, &mut Default::default()))),
+            ("Impostazioni", Box::new(|ui, cx| settings::show(ui, cx, &mut Default::default()))),
+            ("Strumenti", Box::new(|ui, cx| tools::show(ui, cx, &mut Default::default()))),
+            ("Ricorrenti", Box::new(|ui, cx| business::show(ui, cx, &mut Default::default(), business::Extra::Recurring))),
+            ("Agenti", Box::new(|ui, cx| business::show(ui, cx, &mut Default::default(), business::Extra::Agents))),
+            ("Statistiche", Box::new(|ui, cx| business::show(ui, cx, &mut Default::default(), business::Extra::Stats))),
+            ("Agenda", Box::new(|ui, cx| business::show(ui, cx, &mut Default::default(), business::Extra::Agenda))),
+            ("Carte", Box::new(|ui, cx| business::show(ui, cx, &mut Default::default(), business::Extra::Cards))),
+            ("Negozio", Box::new(|ui, cx| business::show(ui, cx, &mut Default::default(), business::Extra::Shop))),
+            ("Fine anno", Box::new(|ui, cx| business::show(ui, cx, &mut Default::default(), business::Extra::YearEnd))),
+            ("Conservazione", Box::new(|ui, cx| business::show(ui, cx, &mut Default::default(), business::Extra::Conservation))),
+        ];
+        let mut problems = Vec::new();
+        for (name, draw) in &screens {
+            for width in [1024.0_f32, 1100.0, 1280.0, 1366.0, 1440.0, 1600.0, 1920.0] {
+                let mut msgs = Msgs::default();
+                let mut nav = Vec::new();
+                let shown = headless::render(width, 800.0, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| draw(ui, &mut Ctx { store: &store, msgs: &mut msgs, nav: &mut nav }));
+                });
+                for (a, b) in headless::overlaps(&shown, 140.0, 1.0) {
+                    problems.push(format!("{} a {}: «{}» copre «{}»", name, width, a, b));
+                }
+                for t in headless::beyond(&shown.iter().filter(|(_, r)| r.min.y < 140.0).cloned().collect::<Vec<_>>(), width) {
+                    problems.push(format!("{} a {}: «{}» fuori dalla finestra", name, width, t));
+                }
+            }
+        }
+        problems.dedup();
+        assert!(problems.is_empty(), "{} problemi:\n{}", problems.len(), problems.join("\n"));
+    }
+}
+

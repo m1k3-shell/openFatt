@@ -106,7 +106,7 @@ impl Window {
         }
         let mut open = true;
         let mut close = false;
-        egui::Window::new("Fatturazione differita dei DDT")
+        crate::ui::theme::window("Fatturazione differita dei DDT")
             .open(&mut open)
             .collapsible(false)
             .default_width(820.0)

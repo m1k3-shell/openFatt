@@ -74,7 +74,9 @@ fn main() -> eframe::Result<()> {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("openFatt")
             .with_inner_size([1360.0, 860.0])
-            .with_min_inner_size([1000.0, 640.0])
+            // la dimensione più piccola provata (vedi app::tests_dimensioni): 800 x 480 punti,
+            // per esempio un portatile 1366 x 768 con lo zoom di Windows al 150%
+            .with_min_inner_size([800.0, 480.0])
             .with_icon(eframe::icon_data::from_png_bytes(include_bytes!("../assets/openfatt.png")).unwrap_or_default()),
         ..Default::default()
     };

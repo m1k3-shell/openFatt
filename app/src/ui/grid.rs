@@ -428,7 +428,7 @@ impl Grid {
         let today = chrono::Local::now().date_naive();
         let mut remove = None;
         let mut close = false;
-        egui::Window::new(format!("Filtri: {}", title)).id(egui::Id::new(("grid_filters", self.name))).open(&mut open).default_width(660.0).collapsible(false).show(ctx, |ui| {
+        crate::ui::theme::window(format!("Filtri: {}", title)).id(egui::Id::new(("grid_filters", self.name))).open(&mut open).default_width(660.0).collapsible(false).show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.label("Cerca in tutte le colonne");
                 ui.add(egui::TextEdit::singleline(&mut self.search_all).desired_width(320.0).hint_text("una o più parole"));
@@ -770,7 +770,14 @@ impl Grid {
         let cached = self.cache.take().unwrap();
         let (order, lines, keys_in_order) = (&cached.order, &cached.lines, &cached.keys);
         self.shown = order.len();
-        let mut height = height;
+        // l'altezza chiesta comprende intestazione, filtri e totali: quanto questi occupano
+        // davvero si misura (fotogramma precedente) e si toglie, così l'elenco riempie lo
+        // spazio senza superarlo (altrimenti la schermata scorrerebbe di qualche punto)
+        let fit_id = egui::Id::new(("grid_fit", self.name));
+        let extra: f32 = ui.ctx().data(|d| d.get_temp(fit_id)).unwrap_or(0.0);
+        let requested = height;
+        let top = ui.cursor().top();
+        let mut height = (height - extra).min(ui.available_height());
         if self.filtering() {
             self.active_filters(ui, cols, rows.len());
             height -= 26.0;
@@ -804,12 +811,17 @@ impl Grid {
             ui.visuals_mut().selection.bg_fill = theme::tint().main;
             ui.visuals_mut().selection.stroke.color = egui::Color32::WHITE;
         }
+        // con molte colonne (finestra stretta) è la tabella a scorrere in orizzontale, come in
+        // un foglio di calcolo: titolo, filtri e comandi della schermata restano fermi
+        let natural: f32 = if checkboxes { 34.0 } else { 0.0 } + vis.iter().map(|i| cols[*i].width.max(40.0) + 8.0).sum::<f32>();
+        let wide = natural > ui.available_width() + 1.0;
+        let mut draw = |ui: &mut Ui| {
         let mut tb = TableBuilder::new(ui)
             .id_salt(("grid", self.name, self.widths_rev))
             .striped(false)
             .resizable(true)
             .sense(egui::Sense::click())
-            .max_scroll_height((height - totals_h).max(80.0))
+            .max_scroll_height((height - totals_h).max(40.0))
             .auto_shrink([false, false])
             .cell_layout(egui::Layout::left_to_right(egui::Align::Center));
         if checkboxes {
@@ -924,6 +936,15 @@ impl Grid {
                 }
             });
         });
+        };
+        if wide {
+            egui::ScrollArea::horizontal().id_salt(("grid_h", self.name)).auto_shrink([false, true]).show(ui, |ui| {
+                ui.set_min_width(natural);
+                draw(ui);
+            });
+        } else {
+            draw(ui);
+        }
         ui.visuals_mut().selection = saved_selection;
         // totali sotto l'elenco
         let total_cols: Vec<&Col<T>> = vis.iter().map(|i| &cols[*i]).filter(|c| c.total).collect();
@@ -942,6 +963,13 @@ impl Grid {
                     ui.add_space(14.0);
                 }
             });
+        }
+        // quanto si è usato davvero rispetto a quanto chiesto: si corregge al prossimo fotogramma
+        let used = ui.min_rect().bottom() - top;
+        let new_extra = (extra + used - requested).clamp(0.0, 300.0);
+        if (new_extra - extra).abs() > 0.5 {
+            ui.ctx().data_mut(|d| d.insert_temp(fit_id, new_extra));
+            ui.ctx().request_repaint();
         }
         // azioni
         let mut changed = false;

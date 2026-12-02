@@ -54,7 +54,20 @@ pub struct State {
 }
 
 pub fn show(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
-    super::title(ui, "Impostazioni");
+    // comandi generali nella barra del titolo: sulla riga delle schede, a finestra stretta,
+    // finivano sopra le ultime schede
+    super::theme::title_row(ui, &[], "Impostazioni", None, |ui| {
+        if super::theme::button(ui, super::theme::icon::HEART, "Sostieni openFatt").on_hover_text(format!("openFatt è gratuito: se ti è utile puoi sostenerne lo sviluppo con una donazione su Ko-fi ({})", services::KOFI_URL)).clicked() {
+            services::open_kofi();
+        }
+        if super::theme::button(ui, super::theme::icon::PALETTE, "Aspetto...").on_hover_text("Colori delle sezioni, barra delle sezioni e finestre").clicked() {
+            cx.nav.push(Nav::Appearance);
+        }
+        let mut on = super::theme::motion();
+        if ui.checkbox(&mut on, "Animazioni").on_hover_text("Transizioni tra le schermate e menu che scendono (preferenza di questo computer)").changed() {
+            cx.nav.push(Nav::Motion(on));
+        }
+    });
     ui.horizontal_wrapped(|ui| {
         ui.selectable_value(&mut st.tab, Tab::Company, "Azienda");
         ui.selectable_value(&mut st.tab, Tab::Pec, "PEC e Sistema di Interscambio");
@@ -68,18 +81,6 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
         ui.selectable_value(&mut st.tab, Tab::Rt, "Registratore di cassa");
         ui.selectable_value(&mut st.tab, Tab::Carriers, "Vettori");
         ui.selectable_value(&mut st.tab, Tab::Users, "Dati, utenti e postazioni");
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if super::theme::button(ui, super::theme::icon::HEART, "Sostieni openFatt").on_hover_text(format!("openFatt è gratuito: se ti è utile puoi sostenerne lo sviluppo con una donazione su Ko-fi ({})", services::KOFI_URL)).clicked() {
-                services::open_kofi();
-            }
-            if super::theme::button(ui, super::theme::icon::PALETTE, "Aspetto...").on_hover_text("Colori delle sezioni, barra delle sezioni e finestre").clicked() {
-                cx.nav.push(Nav::Appearance);
-            }
-            let mut on = super::theme::motion();
-            if ui.checkbox(&mut on, "Animazioni").on_hover_text("Transizioni tra le schermate e menu che scendono (preferenza di questo computer)").changed() {
-                cx.nav.push(Nav::Motion(on));
-            }
-        });
     });
     ui.separator();
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| match st.tab {
@@ -450,7 +451,7 @@ fn vat(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
     let list = cx.store.vat_codes().unwrap_or_default();
     if let Some(v) = &mut st.vat_edit {
         let mut close = false;
-        egui::Window::new("Aliquota IVA").collapsible(false).show(ui.ctx(), |ui| {
+        crate::ui::theme::window("Aliquota IVA").collapsible(false).show(ui.ctx(), |ui| {
             egui::Grid::new("vat_e").num_columns(2).show(ui, |ui| {
                 ui.label("Codice");
                 ui.text_edit_singleline(&mut v.code);
@@ -516,7 +517,7 @@ fn payments(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
     let list = cx.store.payment_methods().unwrap_or_default();
     if let Some(p) = &mut st.pay_edit {
         let mut close = false;
-        egui::Window::new("Modalità di pagamento").collapsible(false).default_width(560.0).show(ui.ctx(), |ui| {
+        crate::ui::theme::window("Modalità di pagamento").collapsible(false).default_width(560.0).show(ui.ctx(), |ui| {
             egui::Grid::new("pay_e").num_columns(2).show(ui, |ui| {
                 ui.label("Nome");
                 ui.add(egui::TextEdit::singleline(&mut p.name).desired_width(260.0));
@@ -644,6 +645,28 @@ fn sign(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
 
 impl State {
     /// Stato con la scheda "Firma digitale" già aperta.
+    /// Nei test: una impostazione per ogni scheda.
+    #[cfg(test)]
+    pub fn every_tab() -> Vec<(&'static str, Self)> {
+        [
+            ("Azienda", Tab::Company),
+            ("PEC", Tab::Pec),
+            ("Email", Tab::Mail),
+            ("Banca", Tab::Bank),
+            ("Stampe", Tab::Print),
+            ("Aliquote", Tab::Vat),
+            ("Pagamenti", Tab::Payments),
+            ("Fattura elettronica", Tab::Fe),
+            ("Firma", Tab::Sign),
+            ("Registratore", Tab::Rt),
+            ("Vettori", Tab::Carriers),
+            ("Utenti", Tab::Users),
+        ]
+        .into_iter()
+        .map(|(n, tab)| (n, State { tab, ..Default::default() }))
+        .collect()
+    }
+
     pub fn on_sign_tab() -> Self {
         State { tab: Tab::Sign, ..Default::default() }
     }
@@ -669,5 +692,30 @@ impl State {
 
     pub fn on_users_tab() -> Self {
         State { tab: Tab::Users, ..Default::default() }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::headless;
+
+    /// Schede e pulsanti delle Impostazioni non si sovrappongono a nessuna larghezza
+    /// (un cliente li vedeva uno sopra l'altro con la finestra più stretta).
+    #[test]
+    fn schede_leggibili_a_ogni_larghezza() {
+        let store = openfatt_store::Store::open_in_memory().unwrap();
+        for width in [1024.0_f32, 1100.0, 1280.0, 1366.0, 1440.0, 1600.0, 1920.0] {
+            let mut st = State::default();
+            let mut msgs = crate::ui::Msgs::default();
+            let mut nav = Vec::new();
+            let shown = headless::render(width, 800.0, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| show(ui, &mut Ctx { store: &store, msgs: &mut msgs, nav: &mut nav }, &mut st));
+            });
+            let o = headless::overlaps(&shown, 140.0, 1.0);
+            assert!(o.is_empty(), "larghezza {}: testi sovrapposti {:?}", width, o);
+            let b = headless::beyond(&shown, width);
+            assert!(b.is_empty(), "larghezza {}: testi fuori dalla finestra {:?}", width, b);
+        }
     }
 }

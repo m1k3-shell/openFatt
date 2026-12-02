@@ -74,6 +74,12 @@ fn delete_secret(dest: &str, what: &str) {
 }
 
 impl Manager {
+    /// Nei test: nessuna preferenza letta dal PC (l'avviso "dati solo su questo computer" resta).
+    #[cfg(test)]
+    pub fn for_tests() -> Self {
+        Manager { cfg: Default::default(), states: Default::default(), job: None, uid: String::new(), source: None, last_attempt: None, last_finished: None, fatal: None, banner_hidden: false }
+    }
+
     pub fn load() -> Self {
         let cfg = std::fs::read(cfg_path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         let states = std::fs::read(state_path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
