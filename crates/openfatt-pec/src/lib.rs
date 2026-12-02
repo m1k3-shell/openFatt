@@ -205,11 +205,24 @@ pub struct InboundMessage {
     pub metadata: Vec<InboundFile>,
     /// È una ricevuta della PEC (accettazione/consegna del gestore), non un messaggio SdI.
     pub is_pec_receipt: bool,
+    /// Mittente certificato dal gestore PEC (daticert.xml, o "Per conto di:" della busta):
+    /// lo scrive il gestore, non chi spedisce. Vuoto se il messaggio non è posta certificata.
+    pub certified_from: String,
 }
 
 impl InboundMessage {
     pub fn is_from_sdi(&self) -> bool {
         self.original_from.to_ascii_lowercase().ends_with("@pec.fatturapa.it")
+    }
+    /// Arriva davvero dallo SdI: posta certificata il cui mittente, attestato dal gestore
+    /// PEC, è una casella dello SdI. Chiunque abbia una PEC può scrivere all'azienda con
+    /// allegati che sembrano notifiche o fatture: quelli non si acquisiscono da soli.
+    pub fn is_certified_from_sdi(&self) -> bool {
+        let sdi = |a: &str| {
+            let a = a.trim().to_ascii_lowercase();
+            a.ends_with("@pec.fatturapa.it") && a.len() > "@pec.fatturapa.it".len() && !a.contains(char::is_whitespace)
+        };
+        sdi(&self.certified_from) && (self.original_from.is_empty() || sdi(&self.original_from))
     }
     pub fn is_relevant(&self) -> bool {
         !self.notifications.is_empty() || !self.invoices.is_empty()
@@ -222,6 +235,25 @@ fn first_address(m: &Message) -> String {
         .and_then(|a| a.address())
         .map(|s| s.to_string())
         .unwrap_or_default()
+}
+
+/// Mittente certificato da daticert.xml, solo per i messaggi di posta certificata.
+fn daticert_sender(xml: &[u8]) -> Option<String> {
+    let t = String::from_utf8_lossy(xml);
+    let tipo = t.split("tipo=\"").nth(1)?.split('"').next()?.trim().to_ascii_lowercase();
+    if tipo != "posta-certificata" {
+        return None;
+    }
+    let from = t.split("<mittente>").nth(1)?.split("</mittente>").next()?.trim().to_string();
+    (!from.is_empty()).then_some(from)
+}
+
+/// "Per conto di: sdi23@pec.fatturapa.it" nel nome del mittente della busta del gestore.
+fn on_behalf_of(m: &Message) -> Option<String> {
+    let name = m.from()?.first()?.name()?.to_string();
+    let rest = name.split_once("Per conto di:")?.1.trim();
+    let addr = rest.trim_matches(|c: char| c == '<' || c == '>' || c == '"' || c.is_whitespace());
+    addr.contains('@').then(|| addr.to_string())
 }
 
 fn collect_files(m: &Message, out: &mut Vec<InboundFile>, inner: &mut Option<String>, depth: usize) {
@@ -271,6 +303,17 @@ pub fn classify_message(raw: &[u8]) -> Result<InboundMessage, PecError> {
     let mut files = Vec::new();
     let mut inner_from = None;
     collect_files(&m, &mut files, &mut inner_from, 0);
+    // mittente certificato: solo dalla busta esterna del gestore, se è posta certificata
+    let transport = m.header_raw("X-Trasporto").map(|s| s.trim().to_ascii_lowercase()).unwrap_or_default();
+    let certified_from = if transport == "posta-certificata" {
+        m.attachments()
+            .find(|p| p.attachment_name().is_some_and(|n| n.eq_ignore_ascii_case("daticert.xml")))
+            .and_then(|p| daticert_sender(p.contents()))
+            .or_else(|| on_behalf_of(&m))
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
     let header_type = m.header_raw("X-Ricevuta").map(|s| s.trim().to_ascii_lowercase());
     let is_receipt = matches!(header_type.as_deref(), Some("accettazione") | Some("avvenuta-consegna") | Some("non-accettazione") | Some("preavviso-errore-consegna") | Some("errore-consegna"));
     let mut msg = InboundMessage {
@@ -281,6 +324,7 @@ pub fn classify_message(raw: &[u8]) -> Result<InboundMessage, PecError> {
         invoices: vec![],
         metadata: vec![],
         is_pec_receipt: is_receipt,
+        certified_from,
     };
     for f in files {
         let lower = f.file_name.to_ascii_lowercase();
@@ -346,7 +390,7 @@ X-Trasporto: posta-certificata\r\n\
 MIME-Version: 1.0\r\n\
 Content-Type: multipart/mixed; boundary=\"OUTER\"\r\n\r\n\
 --OUTER\r\nContent-Type: text/plain\r\n\r\nMessaggio di posta certificata\r\n\
---OUTER\r\nContent-Type: application/xml; name=\"daticert.xml\"\r\nContent-Disposition: attachment; filename=\"daticert.xml\"\r\n\r\n<postacert/>\r\n\
+--OUTER\r\nContent-Type: application/xml; name=\"daticert.xml\"\r\nContent-Disposition: attachment; filename=\"daticert.xml\"\r\n\r\n<postacert tipo=\"posta-certificata\" errore=\"nessuno\"><intestazione><mittente>sdi23@pec.fatturapa.it</mittente></intestazione></postacert>\r\n\
 --OUTER\r\nContent-Type: message/rfc822; name=\"postacert.eml\"\r\nContent-Disposition: attachment; filename=\"postacert.eml\"\r\n\r\n{}\r\n\
 --OUTER--\r\n",
             inner
@@ -368,10 +412,37 @@ Content-Type: multipart/mixed; boundary=\"INNER\"\r\n\r\n\
         let m = classify_message(raw.as_bytes()).unwrap();
         assert_eq!(m.original_from, "sdi23@pec.fatturapa.it");
         assert!(m.is_from_sdi());
+        assert!(m.is_certified_from_sdi());
         assert_eq!(m.notifications.len(), 1);
         assert_eq!(m.notifications[0].file_name, "IT01234567890_00001_NS_001.xml");
         assert_eq!(m.notifications[0].content, b"<NotificaScarto/>");
         assert!(m.invoices.is_empty());
+    }
+
+    /// Notifiche false: chiunque abbia una PEC (o una email normale) può scrivere alla casella.
+    #[test]
+    fn notifiche_false_non_risultano_dallo_sdi() {
+        let inner = "From: sdi23@pec.fatturapa.it\r\nTo: azienda@pec.example.it\r\nSubject: Ricevuta di consegna\r\nMIME-Version: 1.0\r\n\
+Content-Type: multipart/mixed; boundary=\"INNER\"\r\n\r\n\
+--INNER\r\nContent-Type: application/xml; name=\"IT01234567890_00001_RC_001.xml\"\r\nContent-Disposition: attachment; filename=\"IT01234567890_00001_RC_001.xml\"\r\n\r\n<RicevutaConsegna/>\r\n\
+--INNER--";
+        // 1. PEC di un estraneo che nel messaggio interno si spaccia per lo SdI: il gestore
+        //    certifica il vero mittente
+        let forged = pec_envelope(inner).replace("<mittente>sdi23@pec.fatturapa.it</mittente>", "<mittente>truffatore@pec.it</mittente>").replace("Per conto di: sdi23@pec.fatturapa.it", "Per conto di: truffatore@pec.it");
+        let m = classify_message(forged.as_bytes()).unwrap();
+        assert!(m.is_from_sdi(), "il messaggio interno dice SdI...");
+        assert!(!m.is_certified_from_sdi(), "...ma il gestore certifica un altro mittente");
+        // 2. email normale (anomalia di trasporto) che finge di essere PEC dello SdI
+        let plain = pec_envelope(inner).replace("X-Trasporto: posta-certificata", "X-Trasporto: errore");
+        assert!(!classify_message(plain.as_bytes()).unwrap().is_certified_from_sdi());
+        // 3. senza busta PEC: il solo messaggio interno
+        assert!(!classify_message(inner.as_bytes()).unwrap().is_certified_from_sdi());
+        // 4. busta senza daticert.xml: vale il "Per conto di" del gestore
+        let no_cert = pec_envelope(inner);
+        let start = no_cert.find("--OUTER\r\nContent-Type: application/xml; name=\"daticert.xml\"").unwrap();
+        let end = no_cert[start..].find("--OUTER\r\nContent-Type: message/rfc822").unwrap() + start;
+        let no_cert = format!("{}{}", &no_cert[..start], &no_cert[end..]);
+        assert!(classify_message(no_cert.as_bytes()).unwrap().is_certified_from_sdi());
     }
 
     #[test]

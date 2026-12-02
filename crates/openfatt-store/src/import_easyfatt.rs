@@ -171,6 +171,7 @@ fn find_iban(text: &str) -> String {
 impl Store {
     /// Importa il contenuto di un archivio Easyfatt letto dal lettore ausiliario.
     pub fn import_easyfatt(&self, dump: &Dump) -> Result<EasyfattImport> {
+        let _g = self.need(crate::Area::Settings)?;
         let mut rep = EasyfattImport::default();
         let tx = self.begin()?;
 

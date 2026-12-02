@@ -96,7 +96,8 @@ impl Store {
         if let Some(r) = v.get_mut(index) {
             r.last_period_end = Some(to);
         }
-        self.set_scheduled_reports(&v)
+        // annotazione del programma: vale per qualunque utente, anche prima dell'accesso
+        self.as_system(|| self.set_scheduled_reports(&v))
     }
 
     /// Scadenze aperte in CSV (per i report programmati).

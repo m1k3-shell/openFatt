@@ -30,6 +30,7 @@ impl Store {
     }
 
     pub fn save_price_list(&self, l: &PriceList) -> Result<PriceList> {
+        let _g = self.need(crate::Area::Registry)?;
         let mut l = l.clone();
         if l.name.trim().is_empty() {
             return Err(StoreError::Invalid("Indicare il nome del listino".into()));
@@ -64,6 +65,7 @@ impl Store {
     }
 
     pub fn delete_price_list(&self, id: i64) -> Result<()> {
+        let _g = self.need(crate::Area::Registry)?;
         let used = self.parties(&crate::PartyFilter { include_inactive: true, ..Default::default() })?.iter().filter(|p| p.price_list_id == Some(id)).count();
         if used > 0 {
             return Err(StoreError::Invalid(format!("Il listino è assegnato a {} soggetti", used)));
@@ -94,6 +96,7 @@ impl Store {
 
     /// Imposta (o rimuove con `None`) il prezzo specifico di un articolo in un listino.
     pub fn set_price_list_item(&self, list_id: i64, product_id: i64, min_qty: Decimal, price: Option<Decimal>) -> Result<()> {
+        let _g = self.need(crate::Area::Registry)?;
         let q = dec_to_sql(min_qty.max(Decimal::ZERO));
         match price {
             Some(p) => {
@@ -128,6 +131,7 @@ impl Store {
     }
 
     pub fn save_party_price(&self, x: &PartyPrice) -> Result<PartyPrice> {
+        let _g = self.need(crate::Area::Registry)?;
         let mut x = x.clone();
         if x.party_id == 0 {
             return Err(StoreError::Invalid("Salvare prima il soggetto".into()));
@@ -151,6 +155,7 @@ impl Store {
     }
 
     pub fn delete_party_price(&self, id: i64) -> Result<()> {
+        let _g = self.need(crate::Area::Registry)?;
         self.conn().execute("DELETE FROM party_prices WHERE id = ?1", [id])?;
         Ok(())
     }

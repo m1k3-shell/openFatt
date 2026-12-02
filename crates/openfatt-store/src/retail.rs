@@ -32,6 +32,7 @@ impl Store {
     /// prima nota, in un'unica transazione. Il documento commerciale va poi emesso dal
     /// registratore (`set_retail_outcome`).
     pub fn record_retail_sale(&self, doc: &Document, cash_account: &str, electronic_account: &str) -> Result<Document> {
+        let _g = self.need(crate::Area::Counter)?;
         let mut doc = doc.clone();
         doc.kind = DocKind::RetailSale;
         doc.prices_include_vat = true;
@@ -86,6 +87,7 @@ impl Store {
 
     /// Registra l'esito del registratore telematico (o gli estremi inseriti a mano).
     pub fn set_retail_outcome(&self, id: i64, status: RtStatus, serial: &str, z: &str, number: &str, message: &str) -> Result<Document> {
+        let _g = self.need(crate::Area::Counter)?;
         let mut doc = self.document(id)?;
         if doc.kind != DocKind::RetailSale {
             return Err(StoreError::Invalid("Non è una vendita al banco".into()));
@@ -112,6 +114,7 @@ impl Store {
 
     /// Annulla una vendita il cui documento commerciale non è stato emesso.
     pub fn cancel_retail_sale(&self, id: i64) -> Result<()> {
+        let _g = self.need(crate::Area::Counter)?;
         let doc = self.document(id)?;
         if let Some(r) = &doc.retail {
             if matches!(r.rt_status, RtStatus::Printed | RtStatus::Manual) {

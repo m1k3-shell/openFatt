@@ -8,6 +8,7 @@ mod config;
 mod demo;
 mod backups;
 mod easyfatt;
+mod postazione;
 mod printing;
 mod profile;
 mod reports;
@@ -19,6 +20,8 @@ mod vatfiles;
 mod whatsapp;
 
 fn main() -> eframe::Result<()> {
+    // prima di ogni altra cosa: PC già in uso o nuovo (vedi postazione.rs)
+    postazione::init();
     // openfatt --crea-demo <file.gadb>: crea un archivio dimostrativo ed esce
     let args: Vec<String> = std::env::args().collect();
     // openfatt --inventario-esporta <archivio> <n. sessione> <file.xlsx|csv>
@@ -43,7 +46,7 @@ fn main() -> eframe::Result<()> {
             let engine = engine.ok_or("Motore Firebird di Easyfatt non trovato: indicarne la cartella")?;
             let dump = easyfatt::read_archive(std::path::Path::new(&args[2]), &engine)?;
             let store = openfatt_store::Store::open(&args[3]).map_err(|e| e.to_string())?;
-            let rep = store.import_easyfatt(&dump).map_err(|e| e.to_string())?;
+            let rep = store.as_system(|| store.import_easyfatt(&dump)).map_err(|e| e.to_string())?;
             Ok(easyfatt::report_text(&rep))
         })();
         match r {

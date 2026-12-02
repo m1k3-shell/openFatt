@@ -124,6 +124,7 @@ impl Store {
     /// Chiude l'anno: copia di sicurezza nel percorso indicato e blocco dei documenti
     /// dell'anno (non si modificano più, salvo riaprire l'anno).
     pub fn close_year(&self, year: i32, backup_path: &std::path::Path) -> Result<YearClosure> {
+        let _g = self.need(crate::Area::Settings)?;
         if self.closed_years()?.contains(&year) {
             return Err(StoreError::Invalid(format!("L'anno {} è già chiuso", year)));
         }
@@ -140,6 +141,7 @@ impl Store {
     }
 
     pub fn reopen_year(&self, year: i32) -> Result<()> {
+        let _g = self.need(crate::Area::Settings)?;
         self.conn().execute("DELETE FROM year_closures WHERE year = ?1", [year])?;
         self.audit("year", year as i64, "reopen", "")?;
         Ok(())

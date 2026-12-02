@@ -130,7 +130,7 @@ impl Composer {
                 None if !self.password.is_empty() => {
                     if self.remember && !remembered {
                         remembered = true;
-                        let r = if pec_account { crate::config::store_password(&services::pec_config(store).address, &self.password) } else { mailer::store_password(&acc.address, &self.password) };
+                        let r = if pec_account { crate::config::save_pec_password(&services::pec_config(store), &self.password) } else { mailer::save_smtp_password(&acc, &self.password) };
                         if let Err(e) = r {
                             msgs.warn(format!("Password non memorizzata: {}", e));
                         }
@@ -440,7 +440,7 @@ pub fn settings_tab(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut SettingsState) {
     ui.add_space(8.0);
     ui.horizontal(|ui| {
         if theme::primary(ui, icon::FLOPPY_DISK, "Salva").clicked() && cx.msgs.check(cx.store.set_setting("mail", c), "Impostazioni email salvate").is_some() && !st.password.is_empty() && c.mode == MailMode::Smtp {
-            match mailer::store_password(&c.address, &st.password) {
+            match c.account(&services::pec_config(cx.store)).map_err(|e| e.to_string()).and_then(|acc| mailer::save_smtp_password(&acc, &st.password)) {
                 Ok(_) => cx.msgs.ok("Password memorizzata nel Gestore credenziali di Windows"),
                 Err(e) => cx.msgs.err(format!("Password non memorizzata: {}", e)),
             }
@@ -452,9 +452,12 @@ pub fn settings_tab(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut SettingsState) {
                     let pw = if !st.password.is_empty() {
                         Some(st.password.clone())
                     } else if c.mode == MailMode::Pec {
-                        crate::config::load_password(&services::pec_config(cx.store).address)
+                        crate::config::pec_password(&services::pec_config(cx.store))
                     } else {
-                        mailer::load_password(&acc.address)
+                        if let Some(old) = mailer::smtp_server_changed(&acc) {
+                            cx.msgs.warn(format!("Il server email è cambiato (prima {}): la password salvata non viene usata, inserirla di nuovo", old));
+                        }
+                        mailer::smtp_password(&acc)
                     };
                     match pw {
                         Some(pw) => cx.nav.push(Nav::MailTest(acc, pw)),

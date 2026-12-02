@@ -36,6 +36,7 @@ impl Store {
     /// riferimenti (passa in fattura come DatiOrdineAcquisto). L'ente si cerca per partita
     /// IVA o codice fiscale; se manca si crea come Pubblica Amministrazione.
     pub fn import_nso_order(&self, o: &NsoOrder) -> Result<Document> {
+        let _g = self.need(crate::Area::Sales)?;
         let (id, date, commessa) = o.triplet();
         let dup: i64 = self.conn().query_row(
             "SELECT COUNT(*) FROM documents WHERE kind = 'ORC' AND json_extract(data, '$.related') LIKE ?1",
@@ -98,6 +99,7 @@ impl Store {
     /// prodotto; prezzo di vendita = prezzo al pubblico, costo = prezzo al rivenditore
     /// meno lo sconto indicato. Gli articoli annullati nel listino vengono disattivati.
     pub fn import_metel(&self, list: &MetelList, supplier_id: Option<i64>, dealer_discount: Decimal, update_prices: bool) -> Result<MetelImport> {
+        let _g = self.need(crate::Area::Registry)?;
         let vat = self.vat_for_rate(None)?;
         let mut r = MetelImport::default();
         let tx = self.begin()?;
@@ -159,6 +161,7 @@ impl Store {
     /// Importa gli ordini del negozio online come ordini cliente in bozza (prezzi IVA
     /// inclusa). I clienti si riconoscono dall'email; gli ordini già importati si saltano.
     pub fn import_shop_orders(&self, kind: ShopKind, orders: &[ShopOrder]) -> Result<ShopImport> {
+        let _g = self.need(crate::Area::Sales)?;
         let shop = kind.label();
         let mut res = ShopImport::default();
         for o in orders {

@@ -565,7 +565,9 @@ pub fn cli(action: &str, archive: &str, number: &str, file: &str) -> Result<Stri
             .iter()
             .map(|r| CountRow { file_row: r.file_row, line_id: r.line_id, code: r.code.clone(), variant: r.variant.clone(), lot: r.lot.clone(), expiry: r.expiry.clone(), serial: r.serial.clone(), counted: r.counted, note: r.note.clone() })
             .collect();
-        let res = store.import_inventory_counts(session.id, &rows).map_err(|e| e.to_string())?;
+        // da riga di comando lavora chi ha già il file dell'archivio: i permessi degli utenti
+        // del programma non si applicano
+        let res = store.as_system(|| store.import_inventory_counts(session.id, &rows)).map_err(|e| e.to_string())?;
         let t = store.inventory_totals(session.id).map_err(|e| e.to_string())?;
         Ok(format!(
             "{} righe aggiornate, {} aggiunte, {} errori{}; contate {} di {}",
