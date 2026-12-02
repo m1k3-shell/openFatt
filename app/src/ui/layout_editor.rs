@@ -127,7 +127,7 @@ fn editor_window(ctx: &egui::Context, cx: &mut Ctx, st: &mut EditorState, list: 
     let Some((pos, l)) = &mut st.editing else { return };
     let mut close = false;
     let mut open = true;
-    egui::Window::new(format!("{}  {}", icon::LAYOUT, l.name)).open(&mut open).fixed_size(ctx.screen_rect().size() * egui::vec2(0.94, 0.86)).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).collapsible(false).show(ctx, |ui| {
+    crate::ui::theme::window(format!("{}  {}", icon::LAYOUT, l.name)).open(&mut open).fixed_size(ctx.screen_rect().size() * egui::vec2(0.94, 0.86)).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).collapsible(false).show(ctx, |ui| {
         // ---- barra superiore
         ui.horizontal_wrapped(|ui| {
             ui.label("Nome");

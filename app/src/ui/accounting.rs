@@ -166,7 +166,7 @@ fn account_combo(ui: &mut egui::Ui, id: &str, value: &mut String, accounts: &[St
 fn transfer_window(ctx: &egui::Context, cx: &mut Ctx, st: &mut State, accounts: &[String]) {
     let Some((from, to, date, amount, text)) = st.transfer.as_mut() else { return };
     let mut close = false;
-    egui::Window::new("Giroconto").collapsible(false).resizable(false).show(ctx, |ui| {
+    crate::ui::theme::window("Giroconto").collapsible(false).resizable(false).show(ctx, |ui| {
         egui::Grid::new("giro").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
             ui.label("Data");
             widgets::date_field(ui, "giro_date", date);
@@ -205,7 +205,7 @@ fn transfer_window(ctx: &egui::Context, cx: &mut Ctx, st: &mut State, accounts: 
 fn opening_window(ctx: &egui::Context, cx: &mut Ctx, st: &mut State, accounts: &[String]) {
     let Some((account, date, amount)) = st.opening.as_mut() else { return };
     let mut close = false;
-    egui::Window::new("Saldo iniziale").collapsible(false).resizable(false).show(ctx, |ui| {
+    crate::ui::theme::window("Saldo iniziale").collapsible(false).resizable(false).show(ctx, |ui| {
         egui::Grid::new("opening").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
             ui.label("Conto");
             ui.horizontal(|ui| {
@@ -240,7 +240,7 @@ fn recon_window(ctx: &egui::Context, cx: &mut Ctx, st: &mut State) {
     let mut close = false;
     let mut apply = false;
     let chart = cx.store.chart_of_accounts().unwrap_or_default();
-    egui::Window::new(format!("{}  Riconciliazione dell'estratto conto", icon::BANK)).id(egui::Id::new("recon")).collapsible(false).resizable(true).default_size([1040.0, 560.0]).show(ctx, |ui| {
+    crate::ui::theme::window(format!("{}  Riconciliazione dell'estratto conto", icon::BANK)).id(egui::Id::new("recon")).collapsible(false).resizable(true).default_size([1040.0, 560.0]).show(ctx, |ui| {
         ui.set_min_width(1000.0);
         ui.horizontal(|ui| {
             ui.label(format!("Conto in prima nota: {}", account));
@@ -326,7 +326,7 @@ fn f24_window(ctx: &egui::Context, cx: &mut Ctx, st: &mut State, accounts: &[Str
     let year = st.f24.as_ref().map(|f| f.0).unwrap_or_default();
     let (register, _) = super::memo(ctx, "f24_register", cx.store.generation(), year, || cx.store.f24_payments(year).unwrap_or_default());
     let Some((y, m, items, date, account)) = st.f24.as_mut() else { return };
-    egui::Window::new("Versamenti F24").collapsible(false).resizable(true).default_width(720.0).show(ctx, |ui| {
+    crate::ui::theme::window("Versamenti F24").collapsible(false).resizable(true).default_width(720.0).show(ctx, |ui| {
         ui.set_min_width(700.0);
         ui.horizontal(|ui| {
             ui.label("Pagamenti e liquidazione del mese");
@@ -418,7 +418,7 @@ fn chart_window(ctx: &egui::Context, cx: &mut Ctx, st: &mut State) {
     let Some(c) = st.chart.as_mut() else { return };
     let mut close = false;
     let mut save = false;
-    egui::Window::new("Piano dei conti").collapsible(false).resizable(true).default_size([980.0, 560.0]).show(ctx, |ui| {
+    crate::ui::theme::window("Piano dei conti").collapsible(false).resizable(true).default_size([980.0, 560.0]).show(ctx, |ui| {
         ui.set_min_width(940.0);
         ui.label(RichText::new("Conti finanziari (cassa, banche) e voci di entrata e di uscita della prima nota, con il codice del conto nel programma del commercialista per l'esportazione.").color(GRAY));
         let mut remove = None;
@@ -506,7 +506,7 @@ fn chart_window(ctx: &egui::Context, cx: &mut Ctx, st: &mut State) {
 fn export_window(ctx: &egui::Context, cx: &mut Ctx, st: &mut State) {
     let Some((from, to)) = st.export.as_mut() else { return };
     let mut close = false;
-    egui::Window::new("Esportazione per il commercialista").collapsible(false).resizable(false).show(ctx, |ui| {
+    crate::ui::theme::window("Esportazione per il commercialista").collapsible(false).resizable(false).show(ctx, |ui| {
         ui.horizontal(|ui| {
             ui.label("Dal");
             widgets::date_field(ui, "exp_from", from);

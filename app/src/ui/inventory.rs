@@ -129,7 +129,7 @@ fn new_session_window(ui: &egui::Ui, cx: &mut Ctx, st: &mut State) {
     let warehouses = cx.store.warehouses().unwrap_or_default();
     let categories = cx.store.product_categories().unwrap_or_default();
     let mut close = false;
-    egui::Window::new("Nuovo inventario").collapsible(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ui.ctx(), |ui| {
+    crate::ui::theme::window("Nuovo inventario").collapsible(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ui.ctx(), |ui| {
         egui::Grid::new("inv_new").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
             ui.label("Data dell'inventario");
             widgets::date_field(ui, "inv_date", &mut st.new_date);
@@ -171,7 +171,7 @@ fn new_session_window(ui: &egui::Ui, cx: &mut Ctx, st: &mut State) {
 fn add_line_window(ui: &egui::Ui, cx: &mut Ctx, st: &mut State, session_id: i64) {
     let mut close = false;
     if let Some((pid, variant, lot, serial, qty)) = &mut st.adding {
-        egui::Window::new("Aggiungi riga all'inventario").collapsible(false).show(ui.ctx(), |ui| {
+        crate::ui::theme::window("Aggiungi riga all'inventario").collapsible(false).show(ui.ctx(), |ui| {
             let product = pid.and_then(|id| cx.store.product(id).ok().flatten());
             ui.horizontal(|ui| {
                 ui.label("Articolo");
@@ -291,7 +291,7 @@ fn session_view(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, s: &openfatt_st
 
     if st.confirm_close {
         let mut close = false;
-        egui::Window::new("Chiudi inventario").collapsible(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ui.ctx(), |ui| {
+        crate::ui::theme::window("Chiudi inventario").collapsible(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ui.ctx(), |ui| {
             ui.label(format!(
                 "Verranno registrate le rettifiche di magazzino alla data {} nel magazzino {}.\nRighe con differenza: {} (più € {}, meno € {} al costo).",
                 s.date.format("%d/%m/%Y"),
@@ -529,11 +529,9 @@ fn session_view(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, s: &openfatt_st
         Col::money("diff_value", "Valore diff.", 85.0, |l: &&InventoryLine| l.difference().map(|d| d * l.cost).unwrap_or_default()).total(),
         Col::text("note", "Note", 180.0, |l: &&InventoryLine| l.note.clone()),
     ];
-    ui.horizontal(|ui| {
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+    super::theme::split_row(ui, "inventory:533", |_| {}, |ui| {
             st.grid.toolbar(ui, cx.store, cx.msgs, &cols, &shown, "Inventario");
         });
-    });
     let avail = ui.available_height() - 4.0;
     st.grid.version = 0;
     st.grid.show(ui, cx.store, &cols, &shown, |l| l.id, avail, false, 26.0);

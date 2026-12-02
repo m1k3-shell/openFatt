@@ -294,7 +294,7 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, m: &mut Manager) {
     }
     if let Some(p) = st.restored.clone() {
         let mut close = false;
-        egui::Window::new("Ripristino completato").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ui.ctx(), |ui| {
+        crate::ui::theme::window("Ripristino completato").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ui.ctx(), |ui| {
             ui.label("La copia è stata controllata e salvata in un archivio nuovo:");
             ui.label(theme::medium(p.display().to_string()));
             ui.add_space(6.0);
@@ -321,7 +321,7 @@ fn add_window(ctx: &egui::Context, cx: &mut Ctx, st: &mut State, m: &mut Manager
     let Some(a) = &mut st.add else { return };
     let mut close = false;
     let source = cx.store.path().to_path_buf();
-    egui::Window::new(match a.dest.kind {
+    crate::ui::theme::window(match a.dest.kind {
         DestKind::Folder => "Nuova destinazione: hard disk o cartella",
         DestKind::CloudFolder => "Nuova destinazione: cloud",
         DestKind::WebDav => "Nuova destinazione: cloud WebDAV",
@@ -446,7 +446,7 @@ fn copies_window(ctx: &egui::Context, cx: &mut Ctx, st: &mut State, m: &mut Mana
     }
     let mut open = true;
     let mut chosen: Option<Manifest> = None;
-    egui::Window::new(format!("Copie su {}", c.dest.name)).open(&mut open).collapsible(false).default_size([760.0, 460.0]).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+    crate::ui::theme::window(format!("Copie su {}", c.dest.name)).open(&mut open).collapsible(false).default_size([760.0, 460.0]).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
         if c.rx.is_some() {
             ui.horizontal(|ui| {
                 ui.spinner();
@@ -528,7 +528,7 @@ fn from_file_window(ctx: &egui::Context, _cx: &mut Ctx, st: &mut State) {
             Err(e) => f.error = e,
         }
     }
-    egui::Window::new("Ripristina da un file").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+    crate::ui::theme::window("Ripristina da un file").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
         ui.label(f.file.display().to_string());
         if encrypted {
             ui.horizontal(|ui| {

@@ -70,6 +70,32 @@ pub struct Tint {
 /// Colori scelti dall'utente per le sezioni (finestra "Aspetto"); `None` = predefinito.
 static OVERRIDES: std::sync::RwLock<[Option<Color32>; 15]> = std::sync::RwLock::new([None; 15]);
 
+/// Dimensione della finestra del programma (aggiornata a ogni fotogramma): le finestre di
+/// dialogo la usano per non superarla.
+static SCREEN: std::sync::RwLock<(f32, f32)> = std::sync::RwLock::new((1920.0, 1080.0));
+
+pub fn set_screen(size: Vec2) {
+    if let Ok(mut s) = SCREEN.write() {
+        *s = (size.x, size.y);
+    }
+}
+
+/// Finestra di dialogo del programma. Sugli schermi grandi è una finestra normale; se lo
+/// schermo è basso o stretto non lo supera e il contenuto scorre al suo interno (altrimenti
+/// la parte in basso, con i pulsanti, finirebbe fuori dallo schermo).
+pub fn window<'a>(title: impl Into<egui::WidgetText>) -> egui::Window<'a> {
+    let (w, h) = SCREEN.read().map(|s| *s).unwrap_or((1920.0, 1080.0));
+    let small_h = h < 760.0;
+    let small_w = w < 1100.0;
+    // mai più grande dello schermo (al contenuto si aggiungono barra del titolo e margini)
+    let win = egui::Window::new(title).constrain(true).max_width((w - 40.0).max(260.0)).max_height((h - 120.0).max(160.0));
+    if small_h || small_w {
+        win.scroll([small_w, small_h])
+    } else {
+        win
+    }
+}
+
 impl Section {
     pub const ALL: [Section; 15] = [
         Section::Start,
@@ -583,24 +609,87 @@ pub fn icon_button(ui: &mut Ui, icon: &str, tip: &str) -> Response {
     .on_hover_text(tip)
 }
 
-/// Barra del titolo della sezione: nome e dati a sinistra, azioni a destra.
+/// Riga con contenuto a sinistra e comandi a destra. Se le due parti non stanno insieme
+/// (misure del fotogramma precedente), i comandi vanno sulla riga sotto, sempre a destra:
+/// allineati a destra sulla stessa riga finirebbero sopra il contenuto di sinistra quando la
+/// finestra è stretta o lo schermo ha meno punti.
+pub fn split_row<R>(ui: &mut Ui, id_salt: impl std::hash::Hash, left: impl FnOnce(&mut Ui), right: impl FnOnce(&mut Ui) -> R) -> R {
+    let id = ui.id().with(("split_row", id_salt));
+    let (lw, rw): (f32, f32) = ui.data(|d| d.get_temp(id)).unwrap_or_default();
+    let gap = 16.0;
+    let two_rows = lw > 0.0 && rw > 0.0 && lw + rw + gap > ui.available_width();
+    // comandi a destra; sulla riga sotto vanno a capo a loro volta se da soli non entrano
+    let wrap_right = two_rows && rw + 4.0 > ui.available_width();
+    let right_part = move |ui: &mut Ui| {
+        // (andando a capo l'allineamento è in alto: al centro la riga occuperebbe tutta l'altezza)
+        let layout = if wrap_right { egui::Layout::right_to_left(egui::Align::Min).with_main_wrap(true) } else { egui::Layout::right_to_left(egui::Align::Center) };
+        ui.with_layout(layout, |ui| {
+            let out = right(ui);
+            (out, ui.min_rect().width())
+        })
+        .inner
+    };
+    let (out, left_w, right_w) = if two_rows {
+        let left_w = ui
+            .horizontal_wrapped(|ui| {
+                let x0 = ui.min_rect().left();
+                left(ui);
+                ui.min_rect().right() - x0
+            })
+            .inner;
+        let (out, right_w) = if wrap_right { right_part(ui) } else { ui.horizontal(right_part).inner };
+        (out, left_w, right_w)
+    } else {
+        ui.horizontal(|ui| {
+            let x0 = ui.min_rect().left();
+            left(ui);
+            let left_w = ui.min_rect().right() - x0;
+            let (out, right_w) = right_part(ui);
+            (out, left_w, right_w)
+        })
+        .inner
+    };
+    if (left_w, right_w) != (lw, rw) {
+        ui.data_mut(|d| d.insert_temp(id, (left_w, right_w)));
+        ui.ctx().request_repaint();
+    }
+    out
+}
+
+/// Disegna `f` dentro lo spazio disponibile senza poterlo allargare: un elemento un poco
+/// più largo (anche invisibile) non spinge il pannello oltre la sua larghezza e la
+/// schermata oltre la finestra.
+pub fn contained<R>(ui: &mut Ui, f: impl FnOnce(&mut Ui) -> R) -> R {
+    let rect = ui.available_rect_before_wrap();
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(*ui.layout()));
+    child.set_clip_rect(rect.intersect(ui.clip_rect()));
+    let out = f(&mut child);
+    let used = child.min_rect().intersect(rect);
+    ui.advance_cursor_after_rect(used);
+    out
+}
+
+/// Barra del titolo della sezione: nome e dati a sinistra, azioni a destra (sotto, se non
+/// c'è spazio per entrambi).
 pub fn title_row(ui: &mut Ui, _crumbs: &[&str], title: &str, sub: Option<egui::text::LayoutJob>, actions: impl FnOnce(&mut Ui)) {
     let sec = section();
     let t = sec.tint();
     let r = egui::Frame::new().fill(t.tint).inner_margin(Margin { left: 14, right: 6, top: 3, bottom: 3 }).outer_margin(Margin { left: -8, right: -8, top: -8, bottom: 6 }).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.horizontal(|ui| {
-            ui.set_min_height(27.0);
-            ui.label(RichText::new(sec.icon()).size(17.0).color(t.main));
-            ui.label(bold(title).size(15.0).color(t.dark));
-            if let Some(j) = sub {
-                ui.add_space(8.0);
-                ui.label(j);
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                actions(ui);
-            });
-        });
+        split_row(
+            ui,
+            ("title_row", title),
+            |ui| {
+                ui.set_min_height(27.0);
+                ui.label(RichText::new(sec.icon()).size(17.0).color(t.main));
+                ui.label(bold(title).size(15.0).color(t.dark));
+                if let Some(j) = sub {
+                    ui.add_space(8.0);
+                    ui.label(j);
+                }
+            },
+            actions,
+        );
     });
     // filo colorato a sinistra e sotto la barra
     let rect = r.response.rect;

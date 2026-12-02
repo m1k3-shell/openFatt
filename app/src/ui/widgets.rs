@@ -233,7 +233,7 @@ pub fn warehouse_combo(ui: &mut egui::Ui, id: &str, value: &mut String, warehous
 /// Finestra di conferma: restituisce Some(true) se confermato, Some(false) se annullato.
 pub fn confirm(ctx: &egui::Context, title: &str, text: &str) -> Option<bool> {
     let mut out = None;
-    egui::Window::new(title).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+    crate::ui::theme::window(title).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
         ui.set_max_width(440.0);
         ui.label(text);
         ui.add_space(12.0);

@@ -223,7 +223,7 @@ impl LabelDialog {
         }
         let mut close = false;
         let fmt = labels::format_by_id(&self.format);
-        egui::Window::new(format!("{}  Etichette", icon::TAG))
+        crate::ui::theme::window(format!("{}  Etichette", icon::TAG))
             .id(egui::Id::new("labels_dialog"))
             .collapsible(false)
             .resizable(true)

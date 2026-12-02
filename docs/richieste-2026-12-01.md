@@ -137,3 +137,51 @@ Il report completo è in [sicurezza-2026-12-01.md](sicurezza-2026-12-01.md): und
 | A11 | Bassa | Chiave degli aggiornamenti non protetta | raccomandazione |
 
 **Verifiche**: 299 test automatici, tutti superati, collaudo compreso. Undici test nuovi rifanno gli attacchi e controllano che falliscano.
+
+## Scritte sovrapposte nelle Impostazioni
+
+Segnalazione di un cliente: nelle Impostazioni le ultime schede (*Registratore di cassa*, *Vettori*, *Dati, utenti e postazioni*) finivano sotto «Animazioni» e «Aspetto...» e non si leggevano.
+
+| Voce | Stato | Cosa c'è |
+|---|---|---|
+| Impostazioni | corretto | «Animazioni», «Aspetto...» e «Sostieni openFatt» sono passati nella barra del titolo: la riga delle schede contiene solo le schede e va a capo se serve. Il difetto compariva intorno ai 1600 punti di larghezza, quando le schede riempivano quasi tutta la riga. |
+| Barre del titolo | corretto | Stesso difetto in *Clienti*, *Fornitori*, *Prodotti* e *IVA* fino a 1366 punti, una larghezza comune nei portatili: i pulsanti coprivano titolo e numero di voci. Ora, se titolo e pulsanti non stanno sulla stessa riga, i pulsanti scendono sulla riga sotto. |
+| Elenchi dei documenti | corretto | I filtri rapidi (*Tutti*, *Da incassare*, *Bozze*...) finivano sotto *Esporta in Excel*, *Raggruppa* e *Colonne*. Stessa soluzione. |
+| Banco | corretto | A finestra stretta il campo del codice copriva *Voce libera* e *Svuota*: ora prende lo spazio che lasciano i pulsanti, e il suggerimento si accorcia. |
+| Agenda | corretto | Gli impegni con nomi lunghi uscivano dalla colonna: ora vanno a capo. |
+
+**Verifiche**: i test disegnano senza finestra le Impostazioni e tutte le schermate principali a 7 larghezze, da 1024 a 1920 punti, e controllano che nella parte alta nessuna scritta ne copra un'altra. Per controllare il test stesso: rimettendo per un momento la vecchia barra del titolo, segnala 49 sovrapposizioni.
+
+## Adattamento a qualsiasi dimensione della finestra
+
+Richiesta: il programma deve adattarsi a qualsiasi dimensione dello schermo, senza sovrapposizioni.
+
+**Verifica**. Un test disegna l'intero programma, senza finestra, in 141 situazioni:
+- tutte le schermate con tutte le loro schede;
+- il documento aperto in modifica, per sette tipi e sette schede;
+- le finestre che si aprono sopra (incasso, includi documenti, fatturazione differita, aspetto, accesso, password PEC, note fissate, messaggi, ricerca, avviso di nuova versione).
+
+Ogni situazione è provata a 11 dimensioni, da 800 × 480 (un portatile 1366 × 768 con lo zoom di Windows al 150%) a 2560 × 1300. Il test controlla tre cose:
+- nessun contenuto deve uscire dalla finestra;
+- nessuna scritta deve coprirne un'altra;
+- dai 1280 punti di larghezza nessuna schermata deve scorrere in orizzontale, e dai 1000 di altezza nessuna in verticale.
+
+Al primo giro ha trovato 2684 problemi; ora zero. Il test gira con tutti gli altri a ogni `cargo test` e dura 3 secondi.
+
+| Voce | Cosa c'è |
+|---|---|
+| Barra delle sezioni | Era larga 1170 punti fissi e già a 1024 veniva tagliata. Ora, se con i nomi non entra, mostra solo le icone e il nome compare passandoci sopra. |
+| Ricerca e barra di stato | La ricerca si accorcia senza coprire le icone. La barra di stato toglie, nell'ordine, percorso, testi di PEC e copie e versione: restano visibili nei suggerimenti. |
+| Avvisi in alto | Copie di sicurezza e nuova versione: il testo va a capo e i pulsanti scendono sotto. |
+| Schermate | Ogni schermata, se non entra, scorre invece di essere tagliata. Lo spazio disponibile resta quello visibile, quindi gli elenchi lo riempiono come prima. |
+| Tabelle | Con molte colonne scorre la sola tabella, come in un foglio di calcolo, e titolo e filtri restano fermi. L'altezza si misura da sola, perché prima tutti gli elenchi sconfinavano di 34 punti. |
+| Barre di filtri e comandi | Nella barra del titolo di ogni schermata e in altre 26 barre, i comandi a destra (Esporta, Raggruppa, Colonne, Filtri, Salva/Emetti/Chiudi del documento...) scendono sulla riga sotto quando non c'è spazio, e se serve vanno a capo. |
+| Finestre | Tutte le 74 finestre non superano mai lo schermo. Su schermi bassi o stretti il contenuto scorre al loro interno, così i pulsanti in fondo restano raggiungibili. |
+| Banco | Il riquadro del pagamento scorre a finestra bassa, mentre «Chiudi vendita» resta sempre visibile. |
+| Casi singoli | Dichiarazione IVA annuale: righi che vanno a capo. Schede della Home in modalità personalizza. Pannelli di clienti, fornitori e articoli che non si allargano più oltre la loro misura. |
+| Finestra del programma | Dimensione minima 800 × 480, prima 1000 × 640. All'avvio, se la finestra è più grande dello schermo, su uno schermo piccolo si apre a tutto schermo; altrimenti si ridimensiona e si centra. |
+
+**Verifiche**:
+- 302 test automatici, tutti superati.
+- Catture a dimensione normale di Home, Fatture, Banco con tastierino e Scadenzario: come prima.
+- Le dimensioni piccole sono verificate dal test; lo strumento delle catture non sa ridurre la finestra.

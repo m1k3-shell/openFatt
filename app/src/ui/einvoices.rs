@@ -46,7 +46,7 @@ fn view_window(ctx: &egui::Context, cx: &mut Ctx, st: &mut State) {
         return;
     };
     let mut open = true;
-    egui::Window::new(format!("Fattura elettronica {}", e.file_name)).open(&mut open).default_size([760.0, 560.0]).show(ctx, |ui| {
+    crate::ui::theme::window(format!("Fattura elettronica {}", e.file_name)).open(&mut open).default_size([760.0, 560.0]).show(ctx, |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new(e.status.label()).color(status_color(e.status.code())).strong());
             if !e.sdi_id.is_empty() {
@@ -155,7 +155,7 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, dir: Direction) {
 
     let mut done = false;
     if let Some((id, pw)) = &mut st.pfx_prompt {
-        egui::Window::new("Password del certificato").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ui.ctx(), |ui| {
+        crate::ui::theme::window("Password del certificato").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ui.ctx(), |ui| {
             ui.label("Password del file .pfx (non viene memorizzata):");
             let r = ui.add(egui::TextEdit::singleline(pw).password(true).desired_width(240.0));
             ui.horizontal(|ui| {
@@ -330,11 +330,9 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, dir: Direction) {
         }),
         Col::text("file", "File", 260.0, |e: &EInvoice| e.file_name.clone()),
     ];
-    ui.horizontal(|ui| {
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+    super::theme::split_row(ui, "einvoices:334", |_| {}, |ui| {
             st.grid.toolbar(ui, cx.store, cx.msgs, &cols, &list, "Fatture elettroniche");
         });
-    });
     if let (Some(id), true) = (st.selected, st.grid.selected.is_empty()) {
         st.grid.select_only(id);
     }

@@ -156,7 +156,7 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, group: DocGroup) {
 
     if let Some((title, issues)) = &st.issues {
         let mut close = false;
-        egui::Window::new(title.as_str()).collapsible(false).default_width(640.0).show(ui.ctx(), |ui| {
+        crate::ui::theme::window(title.as_str()).collapsible(false).default_width(640.0).show(ui.ctx(), |ui| {
             egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
                 for i in issues {
                     ui.label(RichText::new(i.to_string()).color(if i.severity == openfatt_fatturapa::Severity::Error { RED } else { ORANGE }));
@@ -452,7 +452,8 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, group: DocGroup) {
         let grid = &mut st.grids[gi].1;
         // ---- filtri ----
         egui::Frame::new().inner_margin(egui::Margin { left: 6, right: 6, top: 4, bottom: 4 }).show(ui, |ui| {
-            ui.horizontal(|ui| {
+            // filtri a sinistra, comandi dell'elenco a destra (sotto, se non c'è spazio)
+            super::theme::split_row(ui, ("doc_filters", group.label()), |ui| {
                 ui.add(egui::TextEdit::singleline(&mut st.search).hint_text(format!("{}  Cliente, numero, testo...", icon::MAGNIFYING_GLASS)).desired_width(240.0));
                 egui::ComboBox::from_id_salt("doc_year").height(300.0).selected_text(format!("{}  {}", icon::CALENDAR_BLANK, st.year.map(|y| y.to_string()).unwrap_or_else(|| "Tutti gli anni".into()))).show_ui(ui, |ui| {
                     ui.selectable_value(&mut st.year, None, "Tutti gli anni");
@@ -499,9 +500,8 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, group: DocGroup) {
                         }
                     }
                 });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    grid.toolbar(ui, cx.store, cx.msgs, &cols, &list, group.label());
-                });
+            }, |ui| {
+                grid.toolbar(ui, cx.store, cx.msgs, &cols, &list, group.label());
             });
         });
         theme::rule(ui);
@@ -682,7 +682,7 @@ fn note_window(ctx: &egui::Context, cx: &mut Ctx, st: &mut State) {
     let Some((id, title, text)) = st.note_edit.as_mut() else { return };
     let mut close = false;
     let mut save = false;
-    egui::Window::new(format!("{}  Note ad uso interno", icon::NOTE_PENCIL))
+    crate::ui::theme::window(format!("{}  Note ad uso interno", icon::NOTE_PENCIL))
         .id(egui::Id::new("note_documento"))
         .collapsible(false)
         .resizable(false)

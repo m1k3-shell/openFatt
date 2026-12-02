@@ -106,7 +106,7 @@ impl Tools {
         let Some((i, target, with_vat)) = &mut self.reverse_line else { return false };
         let mut close = false;
         let mut changed = false;
-        egui::Window::new("Calcola il prezzo dal totale").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+        crate::ui::theme::window("Calcola il prezzo dal totale").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
             let Some(l) = doc.lines.get(*i).cloned() else {
                 close = true;
                 return;
@@ -154,7 +154,7 @@ impl Tools {
         let Some(target) = &mut self.target_total else { return false };
         let mut close = false;
         let mut changed = false;
-        egui::Window::new("Porta il totale a...").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+        crate::ui::theme::window("Porta il totale a...").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
             let current = calc::compute(doc).map(|t| t.total).unwrap_or_default();
             ui.label(format!("Totale attuale IVA inclusa: € {}", eur(current)));
             ui.label(RichText::new("Si calcola lo sconto sul documento (o la maggiorazione, se il totale desiderato è più alto). Lo sconto documento attuale viene sostituito.").small().color(GRAY));
@@ -211,7 +211,7 @@ impl Tools {
         let mut changed = false;
         let mut show_all = false;
         let who = if doc.kind.is_purchase() { "fornitore" } else { "cliente" };
-        egui::Window::new(format!("{}  Includi documenti", icon::FILE_PLUS)).collapsible(false).default_width(620.0).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+        crate::ui::theme::window(format!("{}  Includi documenti", icon::FILE_PLUS)).collapsible(false).default_width(620.0).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
             if acconto {
                 ui.label(RichText::new(format!("Preventivi e ordini di {}: si sceglie quello su cui è l'acconto e se ne indica l'importo. La riga sarà \"Acconto su preventivo n. ... del ...\"; nella fattura di saldo, scegliendo il preventivo, l'acconto si detrae da solo.", doc.party.display_name())).color(GRAY));
             } else {
@@ -314,7 +314,7 @@ impl Tools {
         let Some(cs) = &mut self.copy else { return false };
         let mut close = false;
         let mut changed = false;
-        egui::Window::new("Copia righe da un altro documento").collapsible(false).default_width(720.0).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+        crate::ui::theme::window("Copia righe da un altro documento").collapsible(false).default_width(720.0).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.label("Cerca");
                 ui.add(egui::TextEdit::singleline(&mut cs.search).desired_width(260.0).hint_text("cliente, fornitore o numero"));
@@ -443,7 +443,7 @@ impl Tools {
         let mut changed = false;
         let purchase = doc.kind.is_purchase();
         let who = if purchase { "fornitore" } else { "cliente" };
-        egui::Window::new("Fattura da stornare").collapsible(false).default_width(780.0).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+        crate::ui::theme::window("Fattura da stornare").collapsible(false).default_width(780.0).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
             ui.label(RichText::new(match doc.party_id {
                 Some(_) => format!("Fatture emesse di {}", doc.party.display_name()),
                 None => format!("Fatture di tutti: il {} della nota di credito sarà quello della fattura scelta", who),
@@ -554,7 +554,7 @@ impl Tools {
         }
         let mut close = false;
         let mut changed = false;
-        egui::Window::new("Detrai fatture d'acconto").collapsible(false).default_width(640.0).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+        crate::ui::theme::window("Detrai fatture d'acconto").collapsible(false).default_width(640.0).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
             if doc.party_id.is_none() {
                 ui.label(RichText::new("Scegliere prima il cliente della fattura di saldo.").color(GRAY));
             } else if ds.list.is_empty() {
@@ -608,7 +608,7 @@ impl Tools {
         let i = *i;
         let mut close = false;
         let mut changed = false;
-        egui::Window::new("Ultimi prezzi praticati").collapsible(false).default_width(560.0).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+        crate::ui::theme::window("Ultimi prezzi praticati").collapsible(false).default_width(560.0).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
             if list.is_empty() {
                 ui.label(RichText::new("Nessun documento emesso con questo articolo per il soggetto.").color(GRAY));
             }
@@ -658,7 +658,7 @@ impl Tools {
         let mut changed = false;
         let product = doc.lines.get(i).and_then(|l| l.product_id).and_then(|id| store.product(id).ok().flatten());
         let size = product.as_ref().map(|p| p.pack_size).unwrap_or_default();
-        egui::Window::new("Quantità a confezioni").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+        crate::ui::theme::window("Quantità a confezioni").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
             match &product {
                 Some(p) if !size.is_zero() => {
                     let unit = if p.pack_unit.is_empty() { "confezioni".to_string() } else { p.pack_unit.clone() };
@@ -702,7 +702,7 @@ impl Tools {
         let Some((desc, pct)) = &mut self.percent else { return false };
         let mut close = false;
         let mut changed = false;
-        egui::Window::new("Riga calcolata").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+        crate::ui::theme::window("Riga calcolata").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
             ui.label(RichText::new("L'importo è una percentuale della somma delle righe precedenti e si aggiorna da solo (spese di trasporto, imballo, contributi...).").small().color(GRAY));
             egui::Grid::new("pct").num_columns(2).show(ui, |ui| {
                 ui.label("Descrizione");
@@ -735,7 +735,7 @@ impl Tools {
     fn recurring_dialog(&mut self, ctx: &egui::Context, store: &Store, msgs: &mut Msgs, doc: &Document) {
         let Some(r) = &mut self.recurring else { return };
         let mut close = false;
-        egui::Window::new("Documento ricorrente").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+        crate::ui::theme::window("Documento ricorrente").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
             ui.label(RichText::new("Questo documento resta in bozza come modello: alle date previste se ne crea una copia. Nelle descrizioni si possono usare {mese}, {anno} e {periodo}.").small().color(GRAY));
             ui.add_space(4.0);
             egui::Grid::new("rec").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
@@ -815,7 +815,7 @@ impl Attachments {
     /// Restituisce false quando la finestra va chiusa.
     pub fn show(&mut self, ctx: &egui::Context, store: &Store, msgs: &mut Msgs) -> bool {
         let mut open = true;
-        egui::Window::new(format!("Allegati - {}", self.title)).collapsible(false).default_width(520.0).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+        crate::ui::theme::window(format!("Allegati - {}", self.title)).collapsible(false).default_width(520.0).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
             let list = store.attachments(&self.entity, self.id).unwrap_or_default();
             if list.is_empty() {
                 ui.label(RichText::new("Nessun allegato. Si possono allegare PDF, immagini e documenti acquisiti con lo scanner.").color(GRAY));

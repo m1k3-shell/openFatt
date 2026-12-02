@@ -186,7 +186,7 @@ pub fn form_window(ctx: &egui::Context, cx: &mut Ctx, f: &mut PayForm, accounts:
     let mut close = false;
     let verb = if f.receivable { "incasso" } else { "pagamento" };
     let title = format!("{}  Registra {}", icon::HAND_COINS, verb);
-    egui::Window::new(title).id(egui::Id::new("pay_form")).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).default_width(860.0).show(ctx, |ui| {
+    crate::ui::theme::window(title).id(egui::Id::new("pay_form")).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).default_width(860.0).show(ctx, |ui| {
         ui.set_width(860.0);
         // cliente o fornitore
         ui.horizontal(|ui| {
@@ -383,7 +383,7 @@ impl CompForm {
 pub fn comp_window(ctx: &egui::Context, cx: &mut Ctx, c: &mut CompForm) -> bool {
     let mut close = false;
     let limit = c.limit();
-    egui::Window::new(format!("{}  Compensa la nota di credito", icon::ARROWS_LEFT_RIGHT))
+    crate::ui::theme::window(format!("{}  Compensa la nota di credito", icon::ARROWS_LEFT_RIGHT))
         .id(egui::Id::new("comp_form"))
         .collapsible(false)
         .resizable(false)
@@ -480,7 +480,7 @@ pub fn history_window(ctx: &egui::Context, cx: &mut Ctx, h: &mut History) -> boo
         h.due = d.clone();
     }
     let d = h.due.clone();
-    egui::Window::new(format!("{}  Pagamenti di {}", icon::CLOCK_COUNTER_CLOCKWISE, short_label(&d.doc_label)))
+    crate::ui::theme::window(format!("{}  Pagamenti di {}", icon::CLOCK_COUNTER_CLOCKWISE, short_label(&d.doc_label)))
         .id(egui::Id::new("pay_history"))
         .collapsible(false)
         .resizable(false)

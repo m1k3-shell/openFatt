@@ -65,11 +65,9 @@ pub fn view(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, year: i32) {
             Col::text("unpaid", "Da pagare", 90.0, |t: &&PercipientTotal| if t.unpaid == 0 { String::new() } else { format!("{} doc.", t.unpaid) }),
         ];
         let refs: Vec<&PercipientTotal> = totals.iter().collect();
-        ui.horizontal(|ui| {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        super::theme::split_row(ui, "withholdings:69", |_| {}, |ui| {
                 st.totals_grid.toolbar(ui, cx.store, cx.msgs, &cols, &refs, &format!("Ritenute per percipiente {}", year));
             });
-        });
         st.totals_grid.version = version;
         st.totals_grid.show(ui, cx.store, &cols, &refs, |t| t.party_id.unwrap_or(0), 200.0, false, 26.0);
     });
@@ -98,11 +96,9 @@ pub fn view(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, year: i32) {
             Col::money("amount", "Importo", 100.0, |r: &&WithholdingRow| r.amount).total(),
         ];
         let refs: Vec<&WithholdingRow> = rows.iter().collect();
-        ui.horizontal(|ui| {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        super::theme::split_row(ui, "withholdings:101", |_| {}, |ui| {
                 st.grid.toolbar(ui, cx.store, cx.msgs, &cols, &refs, &format!("Ritenute {}", year));
             });
-        });
         st.grid.version = version;
         let h = (ui.available_height() - 20.0).max(220.0);
         st.grid.show(ui, cx.store, &cols, &refs, |r| r.document_id.wrapping_mul(10).wrapping_add(r.kind.len() as i64 + r.kind.bytes().last().unwrap_or(0) as i64), h, false, 26.0);

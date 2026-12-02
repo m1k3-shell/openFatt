@@ -873,7 +873,7 @@ pub fn show(ui: &mut Ui, cx: &mut Ctx, st: &mut State) {
 
     if let Some((title, issues)) = &st.issues {
         let mut close = false;
-        egui::Window::new(title.as_str()).collapsible(false).default_width(640.0).show(ui.ctx(), |ui| {
+        crate::ui::theme::window(title.as_str()).collapsible(false).default_width(640.0).show(ui.ctx(), |ui| {
             egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
                 for i in issues {
                     ui.label(i.to_string());
@@ -1034,7 +1034,8 @@ fn edit_banner(ui: &mut Ui, st: &State, acts: &mut Vec<Act>) {
     let t = theme::tint();
     egui::Frame::new().fill(t.tint).stroke(Stroke::new(1.0_f32, theme::mix(t.tint, t.main, 0.3))).corner_radius(10).inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.horizontal(|ui| {
+        let hidden: Vec<Card> = st.cards.iter().filter(|c| c.hidden).map(|c| c.kind).collect();
+        super::theme::split_row(ui, "home:1051", |ui| {
             ui.label(RichText::new(icon::SLIDERS_HORIZONTAL).size(18.0).color(t.main));
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 1.0;
@@ -1047,8 +1048,7 @@ fn edit_banner(ui: &mut Ui, st: &State, acts: &mut Vec<Act>) {
                 .size(12.5)
                 .color(theme::INK_SOFT));
             });
-            let hidden: Vec<Card> = st.cards.iter().filter(|c| c.hidden).map(|c| c.kind).collect();
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            }, |ui| {
                 if theme::button(ui, icon::PALETTE, "Colori e barra delle sezioni...").on_hover_text("Colore di ogni sezione, ordine dei pulsanti della barra, finestre").clicked() {
                     acts.push(Act::Appearance);
                 }
@@ -1064,7 +1064,6 @@ fn edit_banner(ui: &mut Ui, st: &State, acts: &mut Vec<Act>) {
                     });
                 });
             });
-        });
     });
 }
 
@@ -1178,7 +1177,7 @@ fn card(ui: &mut Ui, cx: &mut Ctx, st: &mut State, f: &Facts, i: usize, target: 
         }
         ui.set_width(ui.available_width());
         // intestazione
-        ui.horizontal(|ui| {
+        super::theme::split_row(ui, "home:1195", |ui| {
             ui.set_min_height(28.0);
             if editing {
                 let h = ui.add(egui::Label::new(RichText::new(icon::DOTS_SIX_VERTICAL).size(20.0).color(theme::MUTED)).sense(Sense::drag())).on_hover_text("Trascina per spostare la scheda").on_hover_cursor(egui::CursorIcon::Grab);
@@ -1193,14 +1192,13 @@ fn card(ui: &mut Ui, cx: &mut Ctx, st: &mut State, f: &Facts, i: usize, target: 
                 ui.label(RichText::new(slot.kind.icon()).size(16.0).color(accent));
                 ui.label(theme::medium(slot.kind.title()).size(13.5).color(theme::INK_SOFT));
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            }, |ui| {
                 if editing {
                     edit_controls(ui, &slot, i, accent, acts);
                 } else {
                     header_right(ui, slot.kind, f, st, accent, acts, go);
                 }
             });
-        });
         ui.add_space(if slot.kind.kpi() { 2.0 } else { 8.0 });
         theme::with_section(slot.kind.section(), || body(ui, cx, st, f, &slot, accent, acts, go));
         let natural = ui.min_rect().height() + pad_v;
@@ -1404,7 +1402,7 @@ fn body(ui: &mut Ui, _cx: &mut Ctx, st: &mut State, f: &Facts, slot: &Slot, acce
                     theme::rule(ui);
                 }
                 let late = d.date < f.today;
-                ui.horizontal(|ui| {
+                super::theme::split_row(ui, "home:1421", |ui| {
                     ui.set_min_height(40.0);
                     date_block(ui, d.date, late);
                     ui.vertical(|ui| {
@@ -1420,10 +1418,9 @@ fn body(ui: &mut Ui, _cx: &mut Ctx, st: &mut State, f: &Facts, slot: &Slot, acce
                         }
                         ui.add(egui::Label::new(RichText::new(format!("{}{}", short_doc(&d.doc_label), if late { " · scaduta" } else { "" })).size(12.0).color(if late { NEGATIVE } else { MUTED })).truncate());
                     });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    }, |ui| {
                         ui.label(theme::medium(eur(d.residual())));
                     });
-                });
             }
         }
         Card::Agenda => {
@@ -1495,7 +1492,7 @@ fn body(ui: &mut Ui, _cx: &mut Ctx, st: &mut State, f: &Facts, slot: &Slot, acce
                 if k > 0 {
                     theme::rule(ui);
                 }
-                ui.horizontal(|ui| {
+                super::theme::split_row(ui, "home:1503", |ui| {
                     ui.set_min_height(36.0);
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 0.0;
@@ -1503,10 +1500,9 @@ fn body(ui: &mut Ui, _cx: &mut Ctx, st: &mut State, f: &Facts, slot: &Slot, acce
                         ui.add(egui::Label::new(theme::medium(&r.product.description)).truncate());
                         ui.label(RichText::new(format!("scorta minima {}", openfatt_core::money::fmt_it_trim(r.product.min_stock, 0, 3))).size(12.0).color(MUTED));
                     });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    }, |ui| {
                         ui.label(RichText::new(format!("{} {}", openfatt_core::money::fmt_it_trim(r.stock, 0, 3), r.product.unit)).color(theme::WARNING).family(theme::medium_family()));
                     });
-                });
             }
         }
         Card::Recent => recent(ui, f, go),

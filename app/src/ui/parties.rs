@@ -234,7 +234,7 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, role: PartyRole) {
         let mut open = true;
         let mut save = false;
         let mut close = false;
-        egui::Window::new(if p.id == 0 { "Nuovo soggetto" } else { "Modifica soggetto" })
+        crate::ui::theme::window(if p.id == 0 { "Nuovo soggetto" } else { "Modifica soggetto" })
             .open(&mut open)
             .default_width(820.0)
             .collapsible(false)
@@ -364,7 +364,7 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, role: PartyRole) {
             }
         });
     });
-    egui::SidePanel::right(if role == PartyRole::Supplier { "party_panel_s" } else { "party_panel_c" }).resizable(false).exact_width(390.0).frame(egui::Frame::new().fill(theme::SURFACE).inner_margin(8)).show_inside(ui, |ui| side_panel(ui, cx, st, role));
+    egui::SidePanel::right(if role == PartyRole::Supplier { "party_panel_s" } else { "party_panel_c" }).resizable(false).exact_width(390.0).frame(egui::Frame::new().fill(theme::SURFACE).inner_margin(8)).show_inside(ui, |ui| theme::contained(ui, |ui| side_panel(ui, cx, st, role)));
     if let Some(r) = &mut st.related {
         if !related_window(ui.ctx(), cx, r) {
             st.related = None;
@@ -388,7 +388,7 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, role: PartyRole) {
     let mut close = false;
     if let Some(b) = &mut st.bulk {
         let ids: Vec<i64> = st.grid.selected.iter().copied().collect();
-        egui::Window::new(format!("Modifica {} soggetti", ids.len())).collapsible(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ui.ctx(), |ui| {
+        crate::ui::theme::window(format!("Modifica {} soggetti", ids.len())).collapsible(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ui.ctx(), |ui| {
             ui.label(RichText::new("Spuntare i dati da cambiare: gli altri restano come sono.").color(GRAY));
             ui.add_space(4.0);
             egui::Grid::new("bulk_party").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
@@ -546,7 +546,7 @@ fn side_panel(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, role: PartyRole) 
                 }
             }
         });
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if st.panel_dirty && theme::primary(ui, icon::FLOPPY_DISK, "Salva").clicked() {
                 save = true;
             }
@@ -560,7 +560,7 @@ fn side_panel(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, role: PartyRole) 
             }
         });
     });
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         for (i, t) in ["Anagrafica", "Rapporti commerciali", "Varie"].iter().enumerate() {
             ui.selectable_value(&mut st.panel_tab, i as u8, *t);
         }
@@ -777,7 +777,7 @@ fn related_window(ctx: &egui::Context, cx: &mut Ctx, r: &mut Related) -> bool {
     let gen = cx.store.generation();
     let id = r.id;
     let screen = ctx.screen_rect();
-    egui::Window::new(format!("{} - documenti e pagamenti", r.name)).open(&mut open).collapsible(false).fixed_size([(screen.width() * 0.8).min(1150.0), (screen.height() * 0.76).min(720.0)]).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+    crate::ui::theme::window(format!("{} - documenti e pagamenti", r.name)).open(&mut open).collapsible(false).fixed_size([(screen.width() * 0.8).min(1150.0), (screen.height() * 0.76).min(720.0)]).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
         ui.horizontal(|ui| {
             ui.selectable_value(&mut r.tab, 0, "Documenti");
             ui.selectable_value(&mut r.tab, 1, "Pagamenti");
@@ -799,7 +799,7 @@ fn related_window(ctx: &egui::Context, cx: &mut Ctx, r: &mut Related) -> bool {
                 Col::money("total", "Tot. documento", 120.0, |d: &&DocSummary| d.total).total(),
                 Col::money("open", "Da saldare", 110.0, |d: &&DocSummary| d.open_amount).total(),
             ];
-            ui.horizontal(|ui| {
+            super::theme::split_row(ui, "parties:810", |ui| {
                 egui::ComboBox::from_id_salt("rel_kind").width(220.0).selected_text(r.kind.map(|k| k.plural()).unwrap_or("Tutti i documenti")).show_ui(ui, |ui| {
                     ui.selectable_value(&mut r.kind, None, "Tutti i documenti");
                     for k in &kinds {
@@ -807,10 +807,9 @@ fn related_window(ctx: &egui::Context, cx: &mut Ctx, r: &mut Related) -> bool {
                     }
                 });
                 ui.label(theme::muted(format!("{} documenti · doppio clic per aprire", list.len())));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                }, |ui| {
                     r.grid.toolbar(ui, cx.store, cx.msgs, &cols, &list, "Documenti");
                 });
-            });
             let h = ui.available_height();
             r.grid.version = r.docs.version.wrapping_mul(31).wrapping_add(r.kind.map(|k| k as u64 + 1).unwrap_or(0));
             let ev = r.grid.show(ui, cx.store, &cols, &list, |d| d.id, h, false, 24.0);

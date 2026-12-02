@@ -25,6 +25,14 @@ pub struct State {
     codes: super::Cache<(), std::collections::HashMap<String, i64>>,
 }
 
+impl State {
+    /// Nei test: statistiche su una scheda precisa.
+    #[cfg(test)]
+    pub fn on_tab(tab: u8) -> Self {
+        State { tab, ..Default::default() }
+    }
+}
+
 impl Default for State {
     fn default() -> Self {
         let today = chrono::Local::now().date_naive();
@@ -167,11 +175,9 @@ fn breakdown(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, gen: u64) {
         cols.push(Col::text("abc", "Classe ABC", 80.0, move |r: &StatRow| abc.get(&r.key).map(|x| x.0.to_string()).unwrap_or_default()).group());
         cols.push(Col::new("abc_cum", "Cumulato %", 90.0, move |r: &StatRow| abc2.get(&r.key).map(|x| Val::Num(x.1, 1)).unwrap_or(Val::Text(String::new()))).right());
     }
-    ui.horizontal(|ui| {
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+    super::theme::split_row(ui, "stats:179", |_| {}, |ui| {
             st.grid.toolbar(ui, cx.store, cx.msgs, &cols, &rows, "Statistiche");
         });
-    });
     let h = ui.available_height() - 4.0;
     st.grid.version = rows_version;
     st.grid.show(ui, cx.store, &cols, &rows, |r| {

@@ -145,7 +145,7 @@ fn edit_window(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
     let Some((c, initial)) = &mut st.editing else { return };
     let mut close = false;
     let today = chrono::Local::now().date_naive();
-    egui::Window::new(c.kind.label()).collapsible(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ui.ctx(), |ui| {
+    crate::ui::theme::window(c.kind.label()).collapsible(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ui.ctx(), |ui| {
         egui::Grid::new("card_form").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
             ui.label("Codice");
             ui.add(egui::TextEdit::singleline(&mut c.code).desired_width(180.0).hint_text("automatico o letto col lettore"));

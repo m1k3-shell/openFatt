@@ -180,13 +180,12 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
         Col::money("cost", "Costo", 85.0, |r: &&StockRow| r.product.cost).hidden(),
         Col::money("value", "Valore", 100.0, |r: &&StockRow| r.value).total(),
     ];
-    ui.horizontal(|ui| {
-        let value: Decimal = rows.iter().filter(|r| st.grid.accepts(&cols, r)).map(|r| r.value).sum();
+    let value: Decimal = rows.iter().filter(|r| st.grid.accepts(&cols, r)).map(|r| r.value).sum();
+    super::theme::split_row(ui, "stock:186", |ui| {
         ui.label(RichText::new(format!("{} articoli gestiti · valore al costo € {}", rows.len(), eur(value))).color(GRAY));
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        }, |ui| {
             st.grid.toolbar(ui, cx.store, cx.msgs, &cols, &rows, "Magazzino");
         });
-    });
     if let (Some(id), true) = (st.selected, st.grid.selected.is_empty()) {
         st.grid.select_only(id);
     }
@@ -297,12 +296,11 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
             }
         }),
     ];
-    ui.horizontal(|ui| {
+    super::theme::split_row(ui, "stock:301", |ui| {
         ui.label(RichText::new(if selected.is_some() { "Movimenti dell'articolo selezionato" } else { "Ultimi movimenti" }).strong());
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        }, |ui| {
             st.moves_grid.toolbar(ui, cx.store, cx.msgs, &cols, &moves_rc, "Movimenti di magazzino");
         });
-    });
     let h = ui.available_height() - 4.0;
     st.moves_grid.version = st.moves.version;
     st.moves_grid.show(ui, cx.store, &cols, &moves_rc, |r| r.0.id, h, false, 22.0);
@@ -320,7 +318,7 @@ fn manage_window(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, warehouses: &[
         return;
     }
     let mut open = true;
-    egui::Window::new("Magazzini").open(&mut open).default_width(560.0).collapsible(false).show(ui.ctx(), |ui| {
+    crate::ui::theme::window("Magazzini").open(&mut open).default_width(560.0).collapsible(false).show(ui.ctx(), |ui| {
         egui::Grid::new("whs").striped(true).num_columns(5).show(ui, |ui| {
             for h in ["Nome", "Indirizzo", "Predefinito", "Attivo", ""] {
                 ui.strong(h);
@@ -402,7 +400,7 @@ fn reorder_window(ctx: &egui::Context, cx: &mut Ctx, st: &mut State) {
     let mut close = false;
     let mut create = false;
     let mut change: Option<(usize, i64)> = None;
-    egui::Window::new(format!("{}  Riordino degli articoli sotto scorta", super::theme::icon::SHOPPING_CART))
+    crate::ui::theme::window(format!("{}  Riordino degli articoli sotto scorta", super::theme::icon::SHOPPING_CART))
         .id(egui::Id::new("reorder_window"))
         .collapsible(false)
         .resizable(true)

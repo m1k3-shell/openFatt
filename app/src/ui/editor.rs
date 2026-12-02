@@ -69,6 +69,15 @@ enum DocTab {
     Options,
 }
 
+impl Editor {
+    /// Nei test: apre la scheda numero `i` (righe, pagamento, trasporto, note, indirizzi,
+    /// proprietà della fattura elettronica, opzioni).
+    #[cfg(test)]
+    pub fn set_tab_index(&mut self, i: usize) {
+        self.tab = [DocTab::Lines, DocTab::Payment, DocTab::Transport, DocTab::Notes, DocTab::Addresses, DocTab::FeProps, DocTab::Options][i % 7];
+    }
+}
+
 fn group_of(k: DocKind) -> DocGroup {
     match k {
         DocKind::Quote => DocGroup::Quotes,
@@ -488,7 +497,19 @@ impl Editor {
         let can_fe = self.doc.kind.is_fiscal() && self.doc.status == DocStatus::Issued && self.fe_status.is_none() && !purchase && !self.doc.legacy_fe;
         let can_save = !locked && self.doc.status != DocStatus::Cancelled;
         let saved = self.doc.id != 0 && !self.dirty;
-        ui.horizontal(|ui| {
+        // Salva, Emetti e Chiudi a destra; se la finestra è stretta scendono sulla riga sotto
+        // invece di finire sopra gli altri comandi. Le loro azioni si eseguono dopo la barra.
+        let draft = self.doc.status == DocStatus::Draft;
+        let frozen = self.in_batch || self.doc.due_dates.iter().any(|d| !d.paid.is_zero() || !d.writeoff.is_zero());
+        let dirty = self.dirty;
+        #[derive(PartialEq)]
+        enum Main {
+            Close,
+            Issue,
+            Save,
+        }
+        let mut main = None;
+        theme::split_row(ui, "doc_actions", |ui| {
             ui.spacing_mut().item_spacing.x = 3.0;
             if theme::ghost(ui, true, icon::PRINTER, "Stampa").on_hover_text("Anteprima di stampa in PDF").clicked() {
                 self.open_pdf(cx);
@@ -668,27 +689,38 @@ impl Editor {
                     cx.nav.push(Nav::OpenDocument(self.doc.id));
                 }
             });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if theme::ghost(ui, true, icon::X, "Chiudi").clicked() {
-                    if self.dirty {
-                        self.confirm_close = true;
-                    } else {
-                        cx.nav.push(Nav::CloseEditor);
-                    }
+        }, |ui| {
+            ui.spacing_mut().item_spacing.x = 3.0;
+            if theme::ghost(ui, true, icon::X, "Chiudi").clicked() {
+                main = Some(Main::Close);
+            }
+            if draft {
+                if theme::primary_enabled(ui, can_save || frozen, icon::CHECK, "Emetti").on_hover_text("Conferma il documento: muove il magazzino e permette la fattura elettronica").clicked() {
+                    main = Some(Main::Issue);
                 }
-                if self.doc.status == DocStatus::Draft {
-                    let frozen = self.in_batch || self.doc.due_dates.iter().any(|d| !d.paid.is_zero() || !d.writeoff.is_zero());
-                    if theme::primary_enabled(ui, can_save || frozen, icon::CHECK, "Emetti").on_hover_text("Conferma il documento: muove il magazzino e permette la fattura elettronica").clicked() {
-                        self.issue(cx);
-                    }
-                    if theme::button_enabled(ui, can_save, icon::FLOPPY_DISK, "Salva").on_hover_text("Ctrl+S: registra numero, dati e scadenze").clicked() && self.save(cx) {
-                        cx.msgs.ok("Documento salvato");
-                    }
-                } else if self.dirty && theme::primary_enabled(ui, can_save, icon::FLOPPY_DISK, "Salva").on_hover_text("Ctrl+S").clicked() && self.save(cx) {
+                if theme::button_enabled(ui, can_save, icon::FLOPPY_DISK, "Salva").on_hover_text("Ctrl+S: registra numero, dati e scadenze").clicked() {
+                    main = Some(Main::Save);
+                }
+            } else if dirty && theme::primary_enabled(ui, can_save, icon::FLOPPY_DISK, "Salva").on_hover_text("Ctrl+S").clicked() {
+                main = Some(Main::Save);
+            }
+        });
+        match main {
+            Some(Main::Close) => {
+                if self.dirty {
+                    self.confirm_close = true;
+                } else {
+                    cx.nav.push(Nav::CloseEditor);
+                }
+            }
+            Some(Main::Issue) => self.issue(cx),
+            Some(Main::Save) => {
+                if self.save(cx) {
                     cx.msgs.ok("Documento salvato");
                 }
-            });
-        });
+            }
+            None => {}
+        }
     }
 
     fn open_pdf(&self, cx: &mut Ctx) {
@@ -1495,7 +1527,9 @@ impl Editor {
             changed = true;
         }
 
-        ui.horizontal(|ui| {
+        // la scelta delle colonne si fa su una copia e si applica dopo la barra
+        let mut line_cols = self.cols;
+        super::theme::split_row(ui, "editor:1620", |ui| {
             ui.spacing_mut().item_spacing.x = 3.0;
             ui.label(theme::muted("Aggiungi riga:"));
             if theme::ghost(ui, true, icon::PENCIL_LINE, "Manuale").clicked() {
@@ -1585,22 +1619,21 @@ impl Editor {
                     self.tools.copy = Some(Default::default());
                 }
             });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            }, |ui| {
                 theme::tool_menu(ui, icon::COLUMNS, "Colonne", |ui| {
-                    let before = self.cols;
-                    let mut c = !self.cols.hide_cost;
-                    let mut n = !self.cols.hide_net;
-                    let mut m = !self.cols.hide_margin;
+                    let mut c = !line_cols.hide_cost;
+                    let mut n = !line_cols.hide_net;
+                    let mut m = !line_cols.hide_margin;
                     ui.checkbox(&mut c, "Prezzo di acquisto");
                     ui.checkbox(&mut n, "Prezzo netto scontato");
                     ui.checkbox(&mut m, "Margine");
-                    self.cols = LineCols { hide_cost: !c, hide_net: !n, hide_margin: !m };
-                    if before != self.cols {
-                        let _ = cx.store.set_setting("doc_line_columns", &self.cols);
-                    }
+                    line_cols = LineCols { hide_cost: !c, hide_net: !n, hide_margin: !m };
                 });
             });
-        });
+        if line_cols != self.cols {
+            self.cols = line_cols;
+            let _ = cx.store.set_setting("doc_line_columns", &self.cols);
+        }
         if changed {
             self.dirty = true;
             if self.doc.lines.iter().any(|l| l.vat.split) {
@@ -2102,7 +2135,7 @@ impl Editor {
         let Some((value, percent)) = self.tools.down_payment.as_mut() else { return };
         let mut close = false;
         let base = calc::compute(&self.doc).map(|t| t.taxable).unwrap_or_default();
-        egui::Window::new(format!("{}  Fattura d'acconto", icon::HAND_COINS)).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+        crate::ui::theme::window(format!("{}  Fattura d'acconto", icon::HAND_COINS)).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
             ui.label(RichText::new(format!("Acconto su {} n. {} del {} (imponibile € {}). La riga sarà \"Acconto su {} n. {} del {}\", divisa per aliquota; nella fattura di saldo l'acconto si detrae da solo.", self.doc.kind.label().to_lowercase(), self.doc.number_label(), self.doc.date.format("%d/%m/%Y"), eur(base), self.doc.kind.label().to_lowercase(), self.doc.number_label(), self.doc.date.format("%d/%m/%Y"))).color(GRAY));
             ui.add_space(6.0);
             ui.horizontal(|ui| {

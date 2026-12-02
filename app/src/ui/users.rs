@@ -128,7 +128,7 @@ pub fn settings_tab(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
 fn edit_window(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
     let Some((u, pw, pw2)) = &mut st.editing else { return };
     let mut close = false;
-    egui::Window::new(if u.id == 0 { "Nuovo utente" } else { "Utente" }).collapsible(false).default_width(520.0).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ui.ctx(), |ui| {
+    crate::ui::theme::window(if u.id == 0 { "Nuovo utente" } else { "Utente" }).collapsible(false).default_width(520.0).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ui.ctx(), |ui| {
         egui::Grid::new("user_form").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
             ui.label("Nome utente");
             ui.add(egui::TextEdit::singleline(&mut u.username).desired_width(180.0));
@@ -206,7 +206,7 @@ fn edit_window(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
 pub fn login_window(ctx: &egui::Context, store: &openfatt_store::Store, name: &mut String, pw: &mut String, error: &mut String) -> Option<User> {
     let mut out = None;
     egui::CentralPanel::default().frame(egui::Frame::new().fill(theme::GROUND)).show(ctx, |_| {});
-    egui::Window::new("Accesso").collapsible(false).resizable(false).title_bar(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+    crate::ui::theme::window("Accesso").collapsible(false).resizable(false).title_bar(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
         ui.set_width(340.0);
         ui.horizontal(|ui| {
             theme::mark(ui, 32.0);

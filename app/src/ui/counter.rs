@@ -353,7 +353,7 @@ fn poll_emission(ui: &egui::Ui, cx: &mut Ctx, st: &mut State) {
 fn windows(ui: &egui::Ui, cx: &mut Ctx, st: &mut State) {
     let mut close = false;
     if let Some((id, serial, z, n)) = &mut st.manual {
-        egui::Window::new("Estremi del documento commerciale").collapsible(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ui.ctx(), |ui| {
+        crate::ui::theme::window("Estremi del documento commerciale").collapsible(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ui.ctx(), |ui| {
             ui.label("Battere la vendita sul registratore telematico e riportare i dati stampati sul documento commerciale.");
             egui::Grid::new("manual_rt").num_columns(2).show(ui, |ui| {
                 ui.label("Matricola RT");
@@ -385,7 +385,7 @@ fn windows(ui: &egui::Ui, cx: &mut Ctx, st: &mut State) {
     }
     let mut close_inv = false;
     if let Some((id, party)) = &mut st.invoice {
-        egui::Window::new("Fattura per una vendita al banco").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ui.ctx(), |ui| {
+        crate::ui::theme::window("Fattura per una vendita al banco").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ui.ctx(), |ui| {
             ui.set_width(460.0);
             ui.label("La fattura riprende righe e data della vendita e riporta gli estremi del documento commerciale. La vendita esce dai corrispettivi del giorno (l'imposta va con la fattura); merce e incasso restano quelli del banco.");
             ui.add_space(6.0);
@@ -550,34 +550,39 @@ fn till(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
 /// Parte sinistra: campo del codice, categorie e tasselli degli articoli, tastierino.
 fn catalog(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, vats: &[VatCode]) {
     let t = theme::tint();
+    // pulsanti a destra, il campo del codice prende tutto lo spazio che resta (con una
+    // larghezza fissa, a finestra stretta finiva sopra i pulsanti)
     ui.horizontal(|ui| {
-        ui.label(RichText::new(icon::BARCODE).size(26.0).color(t.main));
-        let w = (ui.available_width() - 360.0).max(200.0);
-        let r = ui.add(egui::TextEdit::singleline(&mut st.code).desired_width(w).hint_text("Leggi il codice a barre o scrivi per cercare").font(egui::TextStyle::Heading).margin(egui::vec2(10.0, 7.0)));
-        if st.focus_code {
-            r.request_focus();
-            st.focus_code = false;
-        }
-        if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !st.code.trim().is_empty() {
-            enter_code(cx, st, vats);
-        }
-        if !st.code.is_empty() && theme::icon_button(ui, icon::X, "Cancella la ricerca").clicked() {
-            st.code.clear();
-            st.focus_code = true;
-        }
-        if theme::ghost(ui, true, icon::PLUS, "Voce libera").on_hover_text("Riga senza articolo: descrizione e prezzo a mano").clicked() {
-            let v = vats.iter().find(|v| v.code == "22").map(VatRef::from_code).unwrap_or_default();
-            st.cart.push(DocLine { description: "Vendita".into(), qty: Decimal::ONE, vat: v, ..Default::default() });
-            st.sel = Some(st.cart.len() - 1);
-        }
-        if theme::ghost(ui, !st.cart.is_empty(), icon::TRASH, "Svuota").on_hover_text("Toglie tutte le righe e ricomincia la vendita").clicked() {
-            // l'invio in corso al registratore della vendita precedente non va perso
-            *st = State { tab: st.tab, touch: st.touch, cat: std::mem::take(&mut st.cat), last: st.last.take(), pending: st.pending.take(), manual: st.manual.take(), ..Default::default() };
-        }
-        ui.scope(|ui| {
-            theme::tool_visuals(ui);
-            ui.toggle_value(&mut st.touch, RichText::new(format!("{}  Tastierino", icon::NUMPAD)).family(theme::medium_family()))
-                .on_hover_text("Tastierino numerico a video per schermi touch: quantità, prezzo, sconto e contanti");
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.scope(|ui| {
+                theme::tool_visuals(ui);
+                ui.toggle_value(&mut st.touch, RichText::new(format!("{}  Tastierino", icon::NUMPAD)).family(theme::medium_family()))
+                    .on_hover_text("Tastierino numerico a video per schermi touch: quantità, prezzo, sconto e contanti");
+            });
+            if theme::ghost(ui, !st.cart.is_empty(), icon::TRASH, "Svuota").on_hover_text("Toglie tutte le righe e ricomincia la vendita").clicked() {
+                // l'invio in corso al registratore della vendita precedente non va perso
+                *st = State { tab: st.tab, touch: st.touch, cat: std::mem::take(&mut st.cat), last: st.last.take(), pending: st.pending.take(), manual: st.manual.take(), ..Default::default() };
+            }
+            if theme::ghost(ui, true, icon::PLUS, "Voce libera").on_hover_text("Riga senza articolo: descrizione e prezzo a mano").clicked() {
+                let v = vats.iter().find(|v| v.code == "22").map(VatRef::from_code).unwrap_or_default();
+                st.cart.push(DocLine { description: "Vendita".into(), qty: Decimal::ONE, vat: v, ..Default::default() });
+                st.sel = Some(st.cart.len() - 1);
+            }
+            if !st.code.is_empty() && theme::icon_button(ui, icon::X, "Cancella la ricerca").clicked() {
+                st.code.clear();
+                st.focus_code = true;
+            }
+            let w = (ui.available_width() - 40.0).max(80.0);
+            let hint = if w >= 420.0 { "Leggi il codice a barre o scrivi per cercare" } else { "Codice o ricerca" };
+            let r = ui.add(egui::TextEdit::singleline(&mut st.code).desired_width(w).hint_text(hint).font(egui::TextStyle::Heading).margin(egui::vec2(10.0, 7.0))).on_hover_text("Leggi il codice a barre o scrivi per cercare: Invio aggiunge l'articolo");
+            if st.focus_code {
+                r.request_focus();
+                st.focus_code = false;
+            }
+            if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !st.code.trim().is_empty() {
+                enter_code(cx, st, vats);
+            }
+            ui.label(RichText::new(icon::BARCODE).size(26.0).color(t.main));
         });
     });
     ui.add_space(10.0);
@@ -880,11 +885,15 @@ fn bill(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, vats: &[VatCode]) {
     ui.add_space(10.0);
 
     // --- in basso: riga scelta, pagamento, cliente, chiusura ---
+    // a finestra bassa la parte del pagamento scorre (lasciando spazio allo scontrino e a
+    // "Chiudi vendita"): nulla finisce sotto la barra di stato
+    let pay_max = (ui.available_height() - 180.0).max(48.0);
     egui::TopBottomPanel::bottom("banco_pagamento")
         .resizable(false)
         .show_separator_line(false)
         .frame(egui::Frame::new().inner_margin(egui::Margin { top: 8, ..Default::default() }))
         .show_inside(ui, |ui| {
+            egui::ScrollArea::vertical().id_salt("banco_pagamento_scorre").max_height(pay_max).auto_shrink([false, true]).show(ui, |ui| {
             line_editor(ui, cx, st, vats);
             let gap = 8.0;
             ui.spacing_mut().item_spacing.x = gap;
@@ -1008,6 +1017,8 @@ fn bill(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, vats: &[VatCode]) {
                     }
                 });
             });
+            });
+            // "Chiudi vendita" resta sempre visibile, fuori dalla parte che scorre
             ui.add_space(6.0);
             let busy = st.pending.is_some();
             // articolo con varianti toccato nel catalogo: la variante si sceglie nella riga
@@ -1325,11 +1336,9 @@ fn sales(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
         }),
     ];
     st.sales_grid.name = "banco-vendite";
-    ui.horizontal(|ui| {
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+    super::theme::split_row(ui, "counter:1334", |_| {}, |ui| {
             st.sales_grid.toolbar(ui, cx.store, cx.msgs, &cols, &list, "Vendite al banco");
         });
-    });
     if list.is_empty() {
         ui.label(RichText::new("Nessuna vendita nel periodo").color(GRAY));
     }

@@ -222,7 +222,7 @@ Si consiglia una copia di sicurezza prima di procedere.", path.display())
 fn preview_windows(ctx: &egui::Context, cx: &mut Ctx, st: &mut State) {
     let mut close = false;
     if let Some(docs) = &st.preview_docs {
-        egui::Window::new("Anteprima importazione Easyfatt-XML").default_size([760.0, 520.0]).show(ctx, |ui| {
+        crate::ui::theme::window("Anteprima importazione Easyfatt-XML").default_size([760.0, 520.0]).show(ctx, |ui| {
             ui.label(format!("{} documenti nel file. I soggetti sono riconosciuti per codice o partita IVA; quelli nuovi vengono creati.", docs.len()));
             egui::ScrollArea::vertical().max_height(380.0).show(ui, |ui| {
                 egui::Grid::new("imp").striped(true).num_columns(5).show(ui, |ui| {
@@ -291,7 +291,7 @@ fn preview_windows(ctx: &egui::Context, cx: &mut Ctx, st: &mut State) {
 
     let mut close = false;
     if let Some((items, warnings)) = &st.preview_parties {
-        egui::Window::new("Anteprima importazione anagrafiche").default_size([640.0, 460.0]).show(ctx, |ui| {
+        crate::ui::theme::window("Anteprima importazione anagrafiche").default_size([640.0, 460.0]).show(ctx, |ui| {
             ui.label(format!("{} soggetti da importare", items.len()));
             for w in warnings {
                 ui.label(RichText::new(w).small().color(RED));
@@ -331,7 +331,7 @@ fn preview_windows(ctx: &egui::Context, cx: &mut Ctx, st: &mut State) {
 
     let mut close = false;
     if let Some((items, warnings)) = &st.preview_products {
-        egui::Window::new("Anteprima importazione articoli").default_size([640.0, 460.0]).show(ctx, |ui| {
+        crate::ui::theme::window("Anteprima importazione articoli").default_size([640.0, 460.0]).show(ctx, |ui| {
             ui.label(format!("{} articoli da importare (i codici già presenti vengono aggiornati)", items.len()));
             for w in warnings {
                 ui.label(RichText::new(w).small().color(RED));
