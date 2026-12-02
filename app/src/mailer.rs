@@ -34,11 +34,26 @@ fn key(address: &str) -> String {
 pub fn load_password(address: &str) -> Option<String> {
     config::load_password(&key(address))
 }
-pub fn store_password(address: &str, pw: &str) -> Result<(), String> {
-    config::store_password(&key(address), pw)
-}
 pub fn delete_password(address: &str) {
     config::delete_password(&key(address))
+}
+
+fn smtp_server(acc: &SmtpAccount) -> String {
+    format!("{}:{}", acc.host.trim(), acc.port)
+}
+
+/// Password della casella email, solo verso il server con cui è stata salvata.
+pub fn smtp_password(acc: &SmtpAccount) -> Option<String> {
+    config::bound_password(&key(&acc.address), &smtp_server(acc))
+}
+
+pub fn save_smtp_password(acc: &SmtpAccount, pw: &str) -> Result<(), String> {
+    config::save_bound_password(&key(&acc.address), &smtp_server(acc), pw)
+}
+
+/// Server di prima, se la password della casella email era legata a un altro server.
+pub fn smtp_server_changed(acc: &SmtpAccount) -> Option<String> {
+    config::server_changed(&key(&acc.address), &smtp_server(acc))
 }
 
 /// Un messaggio pronto da rivedere e inviare.
@@ -254,7 +269,7 @@ pub fn account_for(store: &Store, via_pec: bool) -> Result<(SmtpAccount, Option<
         cfg.mode = MailMode::Pec;
     }
     let acc = cfg.account(&pec).map_err(|e| e.to_string())?;
-    let pw = if cfg.mode == MailMode::Pec { config::load_password(&pec.address) } else { load_password(&acc.address) };
+    let pw = if cfg.mode == MailMode::Pec { config::pec_password(&pec) } else { smtp_password(&acc) };
     Ok((acc, pw))
 }
 

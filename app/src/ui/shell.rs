@@ -695,6 +695,14 @@ pub fn status_bar(ui: &mut Ui, store: Option<&Store>, pec_busy: Option<&str>, pe
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.label(small(&format!("openFatt {}", env!("CARGO_PKG_VERSION"))));
+            // utente collegato: Esci blocca il programma e chiede di nuovo l'accesso
+            if let Some(user) = store.map(|s| s.current_user()).filter(|u| !u.is_empty()) {
+                let esci = RichText::new(format!("{} Esci", icon::SIGN_OUT)).size(12.0).color(theme::tint().dark);
+                if ui.add(egui::Label::new(esci).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Blocca il programma: per continuare serve di nuovo nome e password (il lavoro aperto resta)").clicked() {
+                    nav.push(Nav::Lock);
+                }
+                ui.label(RichText::new(format!("{} {}", icon::USER, user)).size(12.0).color(INK));
+            }
             // sostegno allo sviluppo: sempre visibile, discreto
             let kofi = RichText::new(format!("{} Sostieni openFatt", icon::HEART)).size(12.0).color(Color32::from_rgb(0xd9, 0x3f, 0x5c));
             if ui.add(egui::Label::new(kofi).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(format!("openFatt è gratuito: se ti è utile puoi sostenerne lo sviluppo con una donazione su Ko-fi ({})", crate::services::KOFI_URL)).clicked() {

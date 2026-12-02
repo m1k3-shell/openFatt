@@ -276,6 +276,7 @@ impl Store {
     /// `credit_due_ids`: scadenze delle note di credito (di solito tutte quelle aperte di una
     /// nota); l'importo compensato le chiude nell'ordine dato.
     pub fn compensate(&self, credit_due_ids: &[i64], date: NaiveDate, allocations: &[Allocation], notes: &str) -> Result<i64> {
+        let _g = self.need(crate::Area::Accounting)?;
         let credits = self.dues_by_id(credit_due_ids)?;
         if credits.is_empty() || credits.len() != credit_due_ids.len() {
             return Err(StoreError::NotFound("scadenza della nota di credito".into()));
@@ -374,6 +375,7 @@ impl Store {
     /// Registra un incasso/pagamento su una scadenza, con movimento di prima nota.
     /// `writeoff` chiude la scadenza registrando la differenza come abbuono esplicito.
     pub fn pay_due(&self, due_id: i64, date: NaiveDate, amount: Decimal, account: &str, writeoff: bool) -> Result<()> {
+        let _g = self.need(crate::Area::Accounting)?;
         let due = self.dues_by_id(&[due_id])?.pop().ok_or_else(|| StoreError::NotFound("scadenza".into()))?;
         let mp_code = if account.eq_ignore_ascii_case("cassa") { "MP01".to_string() } else { due.mp_code.clone() };
         self.register_payment(&NewPayment {
@@ -392,6 +394,7 @@ impl Store {
     /// quota minore lascia il residuo da saldare (acconto), a meno di chiuderla con abbuono.
     /// Restituisce il numero della registrazione.
     pub fn register_payment(&self, p: &NewPayment) -> Result<i64> {
+        let _g = self.need(crate::Area::Accounting)?;
         let allocs: Vec<&Allocation> = p.allocations.iter().filter(|a| a.amount > Decimal::ZERO || a.writeoff).collect();
         if allocs.is_empty() {
             return Err(StoreError::Invalid("Indicare l'importo incassato o pagato su almeno una scadenza".into()));
@@ -483,6 +486,7 @@ impl Store {
     /// Annulla una registrazione: le scadenze tornano con il residuo di prima e i movimenti
     /// di prima nota collegati vengono eliminati.
     pub fn cancel_payment(&self, id: i64) -> Result<()> {
+        let _g = self.need(crate::Area::Accounting)?;
         let allocs: Vec<(i64, i64, Decimal, Decimal)> = {
             let mut st = self.conn().prepare("SELECT id, due_id, amount, writeoff FROM payment_allocations WHERE payment_id = ?1")?;
             let rows = st.query_map([id], |r| Ok((r.get(0)?, r.get(1)?, dec_from_sql(r.get(2)?), dec_from_sql(r.get(3)?))))?;
@@ -527,6 +531,7 @@ impl Store {
     /// Annulla tutti i pagamenti di una scadenza (eliminando i movimenti collegati). Le
     /// registrazioni che coprivano anche altre scadenze restano per quelle.
     pub fn unpay_due(&self, due_id: i64) -> Result<()> {
+        let _g = self.need(crate::Area::Accounting)?;
         let allocs: Vec<(i64, i64, Decimal)> = {
             let mut st = self.conn().prepare("SELECT id, payment_id, amount FROM payment_allocations WHERE due_id = ?1")?;
             let rows = st.query_map([due_id], |r| Ok((r.get(0)?, r.get(1)?, dec_from_sql(r.get(2)?))))?;
@@ -561,6 +566,7 @@ impl Store {
     /// scadenza ci sono già pagamenti, la parte pagata resta alla data originale e il residuo
     /// diventa una nuova scadenza.
     pub fn reschedule_residual(&self, due_id: i64, date: NaiveDate) -> Result<()> {
+        let _g = self.need(crate::Area::Accounting)?;
         let due = self.dues_by_id(&[due_id])?.pop().ok_or_else(|| StoreError::NotFound("scadenza".into()))?;
         let residual = due.residual();
         if residual <= Decimal::ZERO {
@@ -655,6 +661,7 @@ impl Store {
     }
 
     pub fn add_cash_entry(&self, e: &CashEntry) -> Result<i64> {
+        let _g = self.need(crate::Area::Accounting)?;
         if e.account.trim().is_empty() {
             return Err(StoreError::Invalid("Indicare il conto (cassa, banca, ...)".into()));
         }
@@ -667,6 +674,7 @@ impl Store {
     }
 
     pub fn delete_cash_entry(&self, id: i64) -> Result<()> {
+        let _g = self.need(crate::Area::Accounting)?;
         let linked: Option<(Option<i64>, Option<i64>)> = self.conn().query_row("SELECT due_date_id, payment_id FROM cash_entries WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
         if let Some((due, payment)) = linked {
             if due.is_some() || payment.is_some() {

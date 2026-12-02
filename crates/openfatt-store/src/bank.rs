@@ -140,6 +140,7 @@ impl Store {
     /// Le scadenze devono essere aperte, del tipo giusto e non già presentate.
     #[allow(clippy::too_many_arguments)]
     pub fn create_batch(&self, kind: BankKind, year: i32, number: i64, date: NaiveDate, file_name: &str, content: &str, items: &[(i64, Decimal, String)]) -> Result<BankBatch> {
+        let _g = self.need(crate::Area::Accounting)?;
         if items.is_empty() {
             return Err(StoreError::Invalid("Distinta senza voci".into()));
         }
@@ -238,6 +239,7 @@ impl Store {
     /// Annulla una distinta (es. file mai caricato): le scadenze tornano da presentare.
     /// Non ammesso se sono già stati registrati incassi o pagamenti sulle sue scadenze.
     pub fn cancel_batch(&self, id: i64) -> Result<()> {
+        let _g = self.need(crate::Area::Accounting)?;
         let (b, items) = self.batch(id)?;
         if b.status == BatchStatus::Cancelled {
             return Ok(());
@@ -253,6 +255,7 @@ impl Store {
     /// Registra l'incasso (Ri.Ba./SDD) o il pagamento (bonifici) di tutte le voci aperte
     /// della distinta, alla data indicata, sul conto indicato. Restituisce il numero di voci.
     pub fn settle_batch(&self, id: i64, date: NaiveDate, account: &str) -> Result<usize> {
+        let _g = self.need(crate::Area::Accounting)?;
         let (b, items) = self.batch(id)?;
         if b.status == BatchStatus::Cancelled {
             return Err(StoreError::Invalid("Distinta annullata".into()));
@@ -271,6 +274,7 @@ impl Store {
     /// Ricevuta o addebito tornato insoluto: annulla l'eventuale incasso registrato e
     /// rimette la scadenza tra quelle da presentare.
     pub fn mark_batch_item_unpaid(&self, item_id: i64, note: &str) -> Result<()> {
+        let _g = self.need(crate::Area::Accounting)?;
         let row: Option<(i64, i64)> = self.conn().query_row("SELECT batch_id, due_id FROM bank_batch_items WHERE id = ?1", [item_id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
         let (batch_id, due_id) = row.ok_or_else(|| StoreError::NotFound("voce di distinta".into()))?;
         let tx = self.begin()?;

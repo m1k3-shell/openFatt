@@ -196,6 +196,7 @@ impl Store {
     /// Registra la fattura elettronica generata per un documento (sostituisce una
     /// precedente versione non ancora inviata).
     pub fn create_outgoing_einvoice(&self, doc: &Document, file_name: &str, xml: &str, fattura: &FatturaElettronica) -> Result<EInvoice> {
+        let _g = self.need(crate::Area::EInvoice)?;
         if doc.status != DocStatus::Issued {
             return Err(StoreError::Invalid("Il documento deve essere emesso".into()));
         }
@@ -301,6 +302,7 @@ impl Store {
     }
 
     pub fn mark_einvoice_sent(&self, id: i64, channel_note: &str) -> Result<()> {
+        let _g = self.need(crate::Area::EInvoice)?;
         self.conn().execute(
             "UPDATE einvoices SET status = 'INVIATA', sent_at = ?1, updated_at = ?1, last_message = ?2 WHERE id = ?3 AND status IN ('DA_INVIARE','INVIATA')",
             params![now_sql(), channel_note, id],
@@ -312,6 +314,7 @@ impl Store {
     /// Applica una notifica SdI. Restituisce l'id della fattura aggiornata, oppure None
     /// se la notifica era già stata acquisita o non corrisponde a nessuna fattura.
     pub fn apply_notification(&self, notification_file: &str, n: &Notification, raw: &[u8]) -> Result<Option<i64>> {
+        let _g = self.need(crate::Area::EInvoice)?;
         let already: Option<i64> = self.conn().query_row("SELECT id FROM einvoice_events WHERE file_name = ?1", [notification_file], |r| r.get(0)).optional()?;
         if already.is_some() {
             return Ok(None);
@@ -322,6 +325,11 @@ impl Store {
         let Some((inv_id, _)) = candidates.into_iter().find(|(_, f)| stem(f) == target_stem) else {
             return Ok(None);
         };
+        // lo SdI dà un solo identificativo per file: una notifica con un altro numero non è sua
+        let known: String = self.conn().query_row("SELECT COALESCE(sdi_id, '') FROM einvoices WHERE id = ?1", [inv_id], |r| r.get(0))?;
+        if !known.trim().is_empty() && !n.sdi_id.trim().is_empty() && known.trim() != n.sdi_id.trim() {
+            return Err(StoreError::Invalid(format!("notifica ignorata: IdentificativoSdI {} diverso da quello della fattura ({})", n.sdi_id.trim(), known.trim())));
+        }
         let new_status = match n.kind {
             NotificationKind::Delivered => Some(EInvoiceStatus::Delivered),
             NotificationKind::Rejected => Some(EInvoiceStatus::Rejected),
@@ -361,6 +369,7 @@ impl Store {
 
     /// Acquisisce una fattura ricevuta. Restituisce None se già presente (stesso file o contenuto).
     pub fn import_incoming(&self, file_name: &str, xml: &[u8], original: Option<&[u8]>, f: &FatturaElettronica, sdi_id: &str) -> Result<Option<i64>> {
+        let _g = self.need(crate::Area::EInvoice)?;
         let hash = sha256_hex(xml);
         let dup: Option<i64> = self
             .conn()
@@ -397,6 +406,7 @@ impl Store {
 
     /// Registra una fattura ricevuta come documento di acquisto (crea il fornitore se nuovo).
     pub fn register_incoming(&self, einvoice_id: i64) -> Result<Vec<i64>> {
+        let _g = self.need(crate::Area::EInvoice)?;
         let e = self.einvoice(einvoice_id)?;
         if e.direction != Direction::In {
             return Err(StoreError::Invalid("Non è una fattura ricevuta".into()));
@@ -580,6 +590,7 @@ impl Store {
     /// Associa la versione firmata (.p7m) a una fattura da inviare. Il contenuto firmato
     /// deve coincidere byte per byte con l'XML generato.
     pub fn attach_signed_file(&self, id: i64, p7m: &[u8]) -> Result<EInvoice> {
+        let _g = self.need(crate::Area::EInvoice)?;
         let e = self.einvoice(id)?;
         if e.direction != Direction::Out || e.status != EInvoiceStatus::ToSend {
             return Err(StoreError::Invalid("Si può firmare solo una fattura emessa non ancora inviata".into()));
@@ -602,6 +613,7 @@ impl Store {
 
     /// Rimuove la firma (prima dell'invio), tornando all'XML semplice.
     pub fn remove_signature(&self, id: i64) -> Result<()> {
+        let _g = self.need(crate::Area::EInvoice)?;
         let e = self.einvoice(id)?;
         if e.status != EInvoiceStatus::ToSend {
             return Err(StoreError::Invalid("La fattura è già stata inviata".into()));
@@ -613,6 +625,7 @@ impl Store {
     }
 
     pub fn delete_einvoice(&self, id: i64) -> Result<()> {
+        let _g = self.need(crate::Area::EInvoice)?;
         let e = self.einvoice(id)?;
         if e.direction == Direction::Out && !matches!(e.status, EInvoiceStatus::ToSend | EInvoiceStatus::Rejected) {
             return Err(StoreError::Invalid("Una fattura trasmessa allo SdI non può essere eliminata".into()));

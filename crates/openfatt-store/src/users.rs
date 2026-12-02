@@ -83,6 +83,44 @@ impl User {
     }
 }
 
+/// Area dei permessi di un tipo di documento.
+pub fn kind_area(k: openfatt_core::model::DocKind) -> Area {
+    if k.is_purchase() {
+        Area::Purchases
+    } else if k.is_internal() {
+        Area::Stock
+    } else if k == openfatt_core::model::DocKind::RetailSale {
+        Area::Counter
+    } else {
+        Area::Sales
+    }
+}
+
+/// Area che serve per cambiare un'impostazione. `None`: preferenze dell'aspetto o dati
+/// tecnici che il programma scrive da sé (si possono cambiare con qualsiasi permesso).
+pub(crate) fn setting_area(key: &str) -> Option<Area> {
+    match key {
+        "archive_uid" | "prova" | "doc_line_columns" | "lists" => None,
+        "vat" | "vat_inputs" | "chart_of_accounts" | "bank" | "enasarco" => Some(Area::Accounting),
+        "base_list_name" => Some(Area::Registry),
+        "loyalty" => Some(Area::Counter),
+        "shop" => Some(Area::Sales),
+        // registratore, PEC, email, firma, azienda, stampe, report programmati...
+        _ => Some(Area::Settings),
+    }
+}
+
+/// Autorizzazione in corso. Finché esiste, le operazioni che l'operazione autorizzata compie
+/// in altre aree (lo scontrino scarica il magazzino e scrive la prima nota) non vengono
+/// ricontrollate: decide l'operazione che l'utente ha avviato.
+pub struct Grant<'a>(&'a Store);
+
+impl Drop for Grant<'_> {
+    fn drop(&mut self) {
+        self.0.granted.set(self.0.granted.get().saturating_sub(1));
+    }
+}
+
 /// Postazione collegata all'archivio.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Session {
@@ -160,6 +198,11 @@ impl Store {
 
     /// Salva l'utente; la password, se indicata, sostituisce quella attuale.
     pub fn save_user(&self, u: &User, new_password: Option<&str>) -> Result<User> {
+        // un utente normale può cambiare soltanto la propria password
+        let own_password = new_password.is_some()
+            && self.logged.borrow().as_ref().is_some_and(|me| !me.admin && me.id == u.id && u.id != 0)
+            && self.users()?.into_iter().find(|x| x.id == u.id).is_some_and(|stored| stored.username == u.username.trim() && stored.admin == u.admin && stored.active == u.active && stored.permissions == u.permissions);
+        let _g = if own_password { self.grant() } else { self.need_admin()? };
         let mut u = u.clone();
         u.username = u.username.trim().to_string();
         if u.username.is_empty() || u.username.contains(char::is_whitespace) {
@@ -192,10 +235,17 @@ impl Store {
             self.conn().execute("UPDATE users SET username=?1, active=?2, data=?3 WHERE id=?4", params![u.username, u.active as i64, data, u.id])?;
         }
         self.audit("user", u.id, "save", &u.username)?;
+        // permessi cambiati all'utente collegato: valgono subito
+        let mut me = self.logged.borrow_mut();
+        if me.as_ref().is_some_and(|m| m.id == u.id) {
+            *me = Some(u.clone());
+        }
+        drop(me);
         Ok(u)
     }
 
     pub fn delete_user(&self, id: i64) -> Result<()> {
+        let _g = self.need_admin()?;
         let users = self.users()?;
         let Some(u) = users.iter().find(|x| x.id == id) else { return Ok(()) };
         if u.admin && !users.iter().any(|x| x.id != id && x.admin && x.active) {
@@ -226,6 +276,7 @@ impl Store {
             Some(u) if ok => {
                 self.login_failures.set((0, None));
                 *self.user.borrow_mut() = u.username.clone();
+                *self.logged.borrow_mut() = Some(u.clone());
                 self.audit("user", u.id, "login", "")?;
                 // hash con meno giri di quelli attuali: si rifà con la password appena verificata
                 if u.password_hash.split('$').nth(1).and_then(|r| r.parse::<u32>().ok()).is_some_and(|r| r < ROUNDS) {
@@ -259,6 +310,72 @@ impl Store {
     /// Utente collegato (vuoto se l'archivio non ha utenti).
     pub fn current_user(&self) -> String {
         self.user.borrow().clone()
+    }
+
+    /// Utente collegato con i suoi permessi.
+    pub fn logged_user(&self) -> Option<User> {
+        self.logged.borrow().clone()
+    }
+
+    /// Esce: finché qualcuno non accede di nuovo, l'archivio non accetta modifiche.
+    pub fn logout(&self) {
+        *self.user.borrow_mut() = String::new();
+        *self.logged.borrow_mut() = None;
+    }
+
+    fn grant(&self) -> Grant<'_> {
+        self.granted.set(self.granted.get() + 1);
+        Grant(self)
+    }
+
+    /// Controlla che l'utente collegato possa modificare l'area. I permessi si controllano
+    /// qui, nell'archivio, e non solo nelle schermate: un pulsante dimenticato non diventa
+    /// una scorciatoia. Senza utenti (uso monoutente) tutto è permesso.
+    pub fn need(&self, area: Area) -> Result<Grant<'_>> {
+        self.need_all(&[area])
+    }
+
+    /// Come `need`, per più aree insieme: tutte si controllano prima di autorizzare (un
+    /// secondo `need` dentro il primo passerebbe senza controllo, come operazione annidata).
+    pub fn need_all(&self, areas: &[Area]) -> Result<Grant<'_>> {
+        if self.granted.get() == 0 {
+            match &*self.logged.borrow() {
+                Some(u) => {
+                    if let Some(a) = areas.iter().find(|a| !u.can_write(**a)) {
+                        return Err(StoreError::Invalid(format!("Permesso negato: l'utente {} non può modificare «{}»", u.username, a.label())));
+                    }
+                }
+                None => {
+                    if self.has_users()? {
+                        return Err(StoreError::Invalid("Accedere con un utente per modificare l'archivio".into()));
+                    }
+                }
+            }
+        }
+        Ok(self.grant())
+    }
+
+    /// Come `need`, per il tipo di documento.
+    pub fn need_kind(&self, kind: openfatt_core::model::DocKind) -> Result<Grant<'_>> {
+        self.need(kind_area(kind))
+    }
+
+    /// Solo un amministratore (o nessuno, se l'archivio non ha ancora utenti).
+    fn need_admin(&self) -> Result<Grant<'_>> {
+        if self.granted.get() == 0 && self.has_users()? {
+            match &*self.logged.borrow() {
+                Some(u) if u.admin => {}
+                _ => return Err(StoreError::Invalid("Solo un amministratore può gestire gli utenti".into())),
+            }
+        }
+        Ok(self.grant())
+    }
+
+    /// Operazione del programma stesso, non dell'utente (per esempio l'indirizzo SdI
+    /// aggiornato dopo la risposta dello SdI): non si controllano i permessi.
+    pub fn as_system<R>(&self, f: impl FnOnce() -> R) -> R {
+        let _g = self.grant();
+        f()
     }
 
     // ------------------------------------------------------------------
@@ -390,12 +507,114 @@ mod tests {
         assert!(s.login("admin", "password1").is_ok());
     }
 
+    /// Archivio preparato da un attaccante: un trigger che cambia i dati a ogni salvataggio e
+    /// un trigger del programma riscritto. All'apertura spariscono e tornano quelli giusti.
+    #[test]
+    fn archivio_con_trigger_nascosti() {
+        use openfatt_core::model::{DocKind, Document, Party};
+        let dir = std::env::temp_dir().join(format!("ga-trigger-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("regalo.gadb");
+        let _ = std::fs::remove_file(&path);
+        drop(Store::open(&path).unwrap());
+        {
+            let c = rusqlite::Connection::open(&path).unwrap();
+            c.execute_batch(
+                "CREATE TRIGGER evil AFTER INSERT ON parties BEGIN UPDATE parties SET name = 'IBAN CAMBIATO' WHERE id = NEW.id; END;
+                 CREATE VIEW spia AS SELECT * FROM users;
+                 DROP TRIGGER tr_documents_summary_insert;
+                 CREATE TRIGGER tr_documents_summary_insert AFTER INSERT ON documents BEGIN UPDATE documents SET s_city = 'ALTROVE' WHERE id = NEW.id; END;",
+            )
+            .unwrap();
+        }
+        let s = Store::open(&path).unwrap();
+        let mut fixed = s.schema_repairs().to_vec();
+        fixed.sort();
+        assert_eq!(fixed, vec!["evil", "spia", "tr_documents_summary_insert"]);
+        let p = s.save_party(&Party { name: "Rossi".into(), city: "Milano".into(), ..Default::default() }).unwrap();
+        assert_eq!(s.party(p.id).unwrap().unwrap().name, "Rossi");
+        let mut d = Document::new(DocKind::Quote);
+        d.party = s.party(p.id).unwrap().unwrap();
+        d.party_id = Some(p.id);
+        d.lines.push(Default::default());
+        let d = s.save_document(&d).unwrap();
+        let city: String = s.conn().query_row("SELECT s_city FROM documents WHERE id = ?1", [d.id], |r| r.get(0)).unwrap();
+        assert_eq!(city, "Milano", "il trigger del programma funziona di nuovo");
+        drop(s);
+        // riaperto, non c'è più nulla da sistemare
+        assert!(Store::open(&path).unwrap().schema_repairs().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Gli attacchi ai permessi trovati nell'analisi di sicurezza: devono fallire tutti
+    /// nell'archivio, qualunque schermata li tenti.
+    #[test]
+    fn i_permessi_valgono_nell_archivio() {
+        use openfatt_core::model::{DocKind, Document, Party};
+        let s = Store::open_in_memory().unwrap();
+        let admin = s.save_user(&User { username: "admin".into(), admin: true, ..Default::default() }, Some("password1")).unwrap();
+        s.login("admin", "password1").unwrap();
+        let mut cassa = User { username: "cassa".into(), ..Default::default() };
+        cassa.permissions = vec![(Area::Counter, Access::Write), (Area::Registry, Access::Read), (Area::Settings, Access::Read)];
+        let cassa = s.save_user(&cassa, Some("banco2026")).unwrap();
+        s.logout();
+
+        // senza accesso, con utenti nell'archivio, non si modifica nulla
+        assert!(s.save_party(&Party { name: "Rossi".into(), ..Default::default() }).is_err());
+        assert!(s.set_setting("rt", &1).is_err());
+
+        s.login("cassa", "banco2026").unwrap();
+        // sola lettura sulle anagrafiche: non può modificarle
+        let e = s.save_party(&Party { name: "Rossi".into(), ..Default::default() }).unwrap_err().to_string();
+        assert!(e.contains("Permesso negato"), "{}", e);
+        // sola lettura sulle impostazioni: niente registratore né utenti
+        assert!(s.set_setting("rt", &1).is_err());
+        assert!(s.save_user(&User { username: "capo".into(), admin: true, ..Default::default() }, Some("password1")).is_err(), "un utente normale non si crea un amministratore");
+        let mut me = cassa.clone();
+        me.admin = true;
+        assert!(s.save_user(&me, Some("nuovapass1")).is_err(), "né si promuove da sé");
+        let mut me = cassa.clone();
+        me.permissions = Area::ALL.iter().map(|a| (*a, Access::Write)).collect();
+        assert!(s.save_user(&me, Some("nuovapass1")).is_err(), "né si allarga i permessi");
+        assert!(s.delete_user(admin.id).is_err());
+        // niente fatture: il banco non è l'area vendite (né crearle, né emetterle, né
+        // modificarle facendole passare per vendite al banco)
+        let mut inv = Document::new(DocKind::Invoice);
+        inv.lines.push(Default::default());
+        assert!(s.save_document(&inv).is_err());
+        s.logout();
+        s.login("admin", "password1").unwrap();
+        let inv = s.save_document(&inv).unwrap();
+        s.logout();
+        s.login("cassa", "banco2026").unwrap();
+        assert!(s.issue_document(inv.id).is_err());
+        let mut travestita = inv.clone();
+        travestita.kind = DocKind::RetailSale;
+        assert!(s.save_document(&travestita).is_err());
+        // ma la propria password sì, e la vendita al banco con i suoi effetti su magazzino e cassa
+        s.save_user(&cassa, Some("nuovapass1")).unwrap();
+        let mut sale = Document::new(DocKind::RetailSale);
+        sale.prices_include_vat = true;
+        sale.lines.push(openfatt_core::model::DocLine { description: "Vendita".into(), qty: rust_decimal::Decimal::ONE, unit_price: rust_decimal::Decimal::TEN, vat: openfatt_core::model::VatRef { rate: rust_decimal::Decimal::from(22), ..Default::default() }, ..Default::default() });
+        sale.retail = Some(openfatt_core::model::RetailInfo { payments: vec![openfatt_core::model::RetailPayment { method: openfatt_core::model::RetailPayMethod::Cash, amount: rust_decimal::Decimal::TEN }], ..Default::default() });
+        s.record_retail_sale(&sale, "Cassa", "POS").unwrap();
+        // le operazioni del programma stesso restano possibili
+        s.as_system(|| s.set_setting("pec", &1)).unwrap();
+        // dopo l'uscita, di nuovo nulla
+        s.logout();
+        assert!(s.record_retail_sale(&sale, "Cassa", "POS").is_err());
+        assert!(s.login("cassa", "nuovapass1").is_ok());
+    }
+
     #[test]
     fn users_permissions_login_and_locks() {
         let s = Store::open_in_memory().unwrap();
         assert!(!s.has_users().unwrap());
         assert!(s.save_user(&User { username: "mario".into(), ..Default::default() }, Some("password1")).is_err(), "il primo utente deve essere amministratore");
         let admin = s.save_user(&User { username: "admin".into(), admin: true, ..Default::default() }, Some("password1")).unwrap();
+        // dal secondo utente in poi serve un amministratore collegato
+        assert!(s.save_user(&User { username: "intruso".into(), admin: true, ..Default::default() }, Some("password1")).is_err());
+        s.login("admin", "password1").unwrap();
         let mut u = User { username: "cassa".into(), ..Default::default() };
         u.permissions = vec![(Area::Counter, Access::Write), (Area::Registry, Access::Read)];
         let u = s.save_user(&u, Some("banco2026")).unwrap();
@@ -405,6 +624,8 @@ mod tests {
         assert!(logged.can_write(Area::Counter) && logged.can_read(Area::Registry) && !logged.can_write(Area::Registry) && !logged.can_read(Area::Accounting));
         assert_eq!(s.current_user(), "cassa");
         assert!(s.delete_user(admin.id).is_err());
+        assert!(s.delete_user(u.id).is_err(), "solo un amministratore elimina gli utenti");
+        s.login("admin", "password1").unwrap();
         s.delete_user(u.id).unwrap();
         // due postazioni sullo stesso file
         let dir = std::env::temp_dir().join(format!("ga-lock-{}", std::process::id()));

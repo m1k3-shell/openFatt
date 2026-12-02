@@ -11,6 +11,9 @@ use aes_gcm::{Aes256Gcm, Nonce};
 
 const MAGIC: &[u8; 6] = b"OFBK1\n";
 const ITERATIONS: u32 = 600_000;
+/// Giri accettati leggendo una copia (oltre: file non valido).
+const MIN_ITERATIONS: u32 = 100_000;
+const MAX_ITERATIONS: u32 = 10_000_000;
 const CHUNK: usize = 1 << 20;
 
 fn cipher(password: &str, salt: &[u8], iterations: u32) -> Result<Aes256Gcm, String> {
@@ -93,7 +96,13 @@ pub fn decrypt_file(src: &Path, dst: &Path, password: &str) -> Result<(), String
     r.read_exact(&mut salt).map_err(|_| bad())?;
     r.read_exact(&mut iters).map_err(|_| bad())?;
     r.read_exact(&mut prefix).map_err(|_| bad())?;
-    let c = cipher(password, &salt, u32::from_be_bytes(iters))?;
+    // il numero di giri viene dal file: uno enorme bloccherebbe il programma (copia preparata
+    // ad arte), uno minimo indebolirebbe la chiave
+    let iterations = u32::from_be_bytes(iters);
+    if !(MIN_ITERATIONS..=MAX_ITERATIONS).contains(&iterations) {
+        return Err(bad());
+    }
+    let c = cipher(password, &salt, iterations)?;
     let mut w = BufWriter::new(File::create(dst).map_err(|e| e.to_string())?);
     let mut counter = 0u32;
     let mut len = [0u8; 4];
@@ -120,4 +129,31 @@ pub fn decrypt_file(src: &Path, dst: &Path, password: &str) -> Result<(), String
     }
     let f = w.into_inner().map_err(|e| e.to_string())?;
     f.sync_all().map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Copia cifrata preparata ad arte: quattro miliardi di giri bloccherebbero il ripristino.
+    #[test]
+    fn giri_fuori_misura_rifiutati_subito() {
+        let dir = std::env::temp_dir().join(format!("ofbk-giri-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (src, enc, out) = (dir.join("a.gadb"), dir.join("a.ofbk"), dir.join("b.gadb"));
+        std::fs::write(&src, b"dati dell'archivio").unwrap();
+        encrypt_file(&src, &enc, "parola-segreta").unwrap();
+        decrypt_file(&enc, &out, "parola-segreta").unwrap();
+        assert_eq!(std::fs::read(&out).unwrap(), b"dati dell'archivio");
+        let good = std::fs::read(&enc).unwrap();
+        for giri in [u32::MAX, 1] {
+            let mut bad = good.clone();
+            bad[22..26].copy_from_slice(&giri.to_be_bytes());
+            std::fs::write(&enc, &bad).unwrap();
+            let t = std::time::Instant::now();
+            assert!(decrypt_file(&enc, &out, "parola-segreta").is_err());
+            assert!(t.elapsed().as_secs() < 2, "rifiuto immediato");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

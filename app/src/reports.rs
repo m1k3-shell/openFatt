@@ -216,8 +216,16 @@ pub fn run_scheduled(store: &Store, today: chrono::NaiveDate) -> (Vec<String>, V
     let mut done = Vec::new();
     let mut errors = Vec::new();
     let list = store.scheduled_reports().unwrap_or_default();
+    // le cartelle vengono dall'archivio condiviso: si scrive solo in quelle autorizzate su
+    // questo computer (una cartella di rete di un estraneo riceverebbe i dati contabili)
+    let folders: Vec<String> = list.iter().filter(|r| r.enabled).map(|r| r.folder.trim().to_string()).collect();
+    let blocked = crate::postazione::report_folders_check(&folders);
     for (i, r) in list.iter().enumerate() {
         let Some((from, to)) = r.due(today) else { continue };
+        if blocked.contains(&r.folder.trim().to_string()) {
+            errors.push(format!("{}: la cartella {} non è autorizzata su questo computer (Strumenti > Operazioni di fine anno > Report programmati: controllarla e salvare)", r.kind.label(), r.folder.trim()));
+            continue;
+        }
         let dir = std::path::PathBuf::from(r.folder.trim());
         if let Err(e) = std::fs::create_dir_all(&dir) {
             errors.push(format!("{}: {}", dir.display(), e));

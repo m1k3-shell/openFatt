@@ -69,6 +69,7 @@ fn esc(s: &str) -> String {
 impl Store {
     /// Prepara il pacchetto ZIP delle fatture elettroniche (emesse e ricevute) dell'anno.
     pub fn conservation_package(&self, year: i32) -> Result<ConservationPackage> {
+        let _g = self.need(crate::Area::EInvoice)?;
         let company = self.company()?;
         let cs = self.conservation_settings()?;
         let mut buf = std::io::Cursor::new(Vec::new());
@@ -176,6 +177,7 @@ impl Store {
 
     /// Segna il pacchetto come consegnato al conservatore (con il riferimento della ricevuta).
     pub fn mark_conservation_delivered(&self, id: i64, note: &str) -> Result<()> {
+        let _g = self.need(crate::Area::EInvoice)?;
         self.conn().execute("UPDATE conservation SET status = 'CONSEGNATO', note = ?1 WHERE id = ?2", params![note, id])?;
         self.audit("conservation", id, "delivered", note)?;
         Ok(())

@@ -104,6 +104,24 @@ pub fn settings_tab(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
             }
         });
     }
+    if !users.is_empty() {
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.label("Blocca il programma su questo computer dopo");
+            let mut m = crate::postazione::lock_minutes();
+            let before = m;
+            egui::ComboBox::from_id_salt("lock_minutes").selected_text(if m == 0 { "mai".to_string() } else { format!("{} minuti", m) }).show_ui(ui, |ui| {
+                for v in [5, 10, 15, 30, 60, 0] {
+                    ui.selectable_value(&mut m, v, if v == 0 { "mai".to_string() } else { format!("{} minuti", v) });
+                }
+            });
+            ui.label(RichText::new("di inattività").color(GRAY));
+            if m != before {
+                crate::postazione::set_lock_minutes(m);
+            }
+        });
+        ui.label(RichText::new("Per uscire subito: «Esci» in basso a destra. Il lavoro aperto resta; se accede un altro utente si riparte dalla schermata iniziale.").small().color(GRAY));
+    }
     edit_window(ui, cx, st);
 }
 

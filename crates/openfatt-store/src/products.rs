@@ -245,6 +245,7 @@ impl Store {
 
     /// Modifica più articoli insieme: tutte le modifiche o nessuna.
     pub fn update_products(&self, ids: &[i64], f: impl Fn(&mut Product)) -> Result<usize> {
+        let _g = self.need(crate::Area::Registry)?;
         let tx = self.begin()?;
         let mut n = 0;
         for id in ids {
@@ -260,6 +261,7 @@ impl Store {
     }
 
     pub fn save_product(&self, p: &Product) -> Result<Product> {
+        let _g = self.need(crate::Area::Registry)?;
         let mut p = p.clone();
         p.code = p.code.trim().to_string();
         if p.code.is_empty() {
@@ -325,6 +327,7 @@ impl Store {
     }
 
     pub fn delete_product(&self, id: i64) -> Result<()> {
+        let _g = self.need(crate::Area::Registry)?;
         let used: i64 = self.conn().query_row(
             "SELECT (SELECT COUNT(*) FROM doc_lines WHERE product_id = ?1) + (SELECT COUNT(*) FROM stock_moves WHERE product_id = ?1)",
             [id],
@@ -597,6 +600,7 @@ impl Store {
 
     /// Movimento manuale (rettifica inventario, carico iniziale, ...).
     pub fn add_manual_stock_move(&self, m: &StockMove) -> Result<i64> {
+        let _g = self.need(crate::Area::Stock)?;
         if m.qty.is_zero() {
             return Err(StoreError::Invalid("Quantità nulla".into()));
         }
@@ -624,6 +628,7 @@ impl Store {
 
     /// Porta la giacenza del magazzino al valore indicato, con la causale scelta.
     pub fn adjust_stock(&self, product_id: i64, counted: Decimal, date: chrono::NaiveDate, warehouse: &str, reason: &str) -> Result<Option<i64>> {
+        let _g = self.need(crate::Area::Stock)?;
         let warehouse = self.resolve_warehouse(warehouse)?;
         let current = self.stock_in(product_id, &warehouse)?;
         let diff = counted - current;
@@ -639,6 +644,7 @@ impl Store {
     }
 
     pub fn delete_manual_stock_move(&self, id: i64) -> Result<()> {
+        let _g = self.need(crate::Area::Stock)?;
         let n = self.conn().execute("DELETE FROM stock_moves WHERE id = ?1 AND document_id IS NULL", [id])?;
         if n == 0 {
             return Err(StoreError::Invalid("Solo i movimenti manuali si eliminano qui; gli altri seguono il documento".into()));

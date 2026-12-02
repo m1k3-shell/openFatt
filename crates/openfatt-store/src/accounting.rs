@@ -311,6 +311,7 @@ impl Store {
     /// Giroconto fra due conti finanziari (prelievo, versamento in banca, ricarica della
     /// carta): due movimenti collegati che si annullano, fuori da entrate e uscite.
     pub fn transfer(&self, from: &str, to: &str, date: NaiveDate, amount: Decimal, description: &str) -> Result<()> {
+        let _g = self.need(crate::Area::Accounting)?;
         if from.trim().is_empty() || to.trim().is_empty() || from.trim().eq_ignore_ascii_case(to.trim()) {
             return Err(StoreError::Invalid("Indicare due conti diversi".into()));
         }
@@ -328,6 +329,7 @@ impl Store {
 
     /// Elimina un movimento libero; per un giroconto anche il movimento gemello.
     pub fn delete_cash_entry_linked(&self, id: i64) -> Result<()> {
+        let _g = self.need(crate::Area::Accounting)?;
         let link: Option<String> = self.conn().query_row("SELECT link FROM cash_entries WHERE id = ?1", [id], |r| r.get(0)).optional()?.flatten();
         let tx = self.begin()?;
         match link.filter(|l| l.starts_with("giro:")) {
@@ -345,6 +347,7 @@ impl Store {
 
     /// Saldo iniziale di un conto alla data (sostituisce quello già inserito).
     pub fn set_opening_balance(&self, account: &str, date: NaiveDate, amount: Decimal) -> Result<()> {
+        let _g = self.need(crate::Area::Accounting)?;
         if account.trim().is_empty() {
             return Err(StoreError::Invalid("Indicare il conto".into()));
         }
@@ -525,6 +528,7 @@ impl Store {
 
     /// Registra un versamento F24: movimento di prima nota (voce "Imposte") e registro.
     pub fn record_f24(&self, date: NaiveDate, account: &str, items: &[F24Item]) -> Result<i64> {
+        let _g = self.need(crate::Area::Accounting)?;
         let total: Decimal = items.iter().map(|i| i.amount).sum();
         if items.is_empty() || total <= Decimal::ZERO {
             return Err(StoreError::Invalid("Il modello F24 non ha importi".into()));
@@ -557,6 +561,7 @@ impl Store {
 
     /// Annulla un versamento F24 e il suo movimento di prima nota.
     pub fn delete_f24(&self, id: i64) -> Result<()> {
+        let _g = self.need(crate::Area::Accounting)?;
         let entry: Option<Option<i64>> = self.conn().query_row("SELECT cash_entry_id FROM f24_payments WHERE id = ?1", [id], |r| r.get(0)).optional()?;
         let tx = self.begin()?;
         if let Some(Some(e)) = entry {
@@ -684,6 +689,7 @@ impl Store {
     /// Registra le righe confermate: incassi e pagamenti sulle scadenze, movimenti liberi con
     /// la voce scelta. Le righe già registrate si saltano. Restituisce quante ne ha scritte.
     pub fn apply_reconciliation(&self, account: &str, lines: &[ReconLine]) -> Result<usize> {
+        let _g = self.need(crate::Area::Accounting)?;
         let tx = self.begin()?;
         let mut n = 0;
         for r in lines {

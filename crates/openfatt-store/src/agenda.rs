@@ -136,6 +136,7 @@ impl Store {
     }
 
     pub fn save_agenda_item(&self, a: &AgendaItem) -> Result<AgendaItem> {
+        let _g = self.need(crate::Area::Analysis)?;
         if a.title.trim().is_empty() {
             return Err(StoreError::Invalid("Indicare l'oggetto".into()));
         }
@@ -155,6 +156,7 @@ impl Store {
     }
 
     pub fn delete_agenda_item(&self, id: i64) -> Result<()> {
+        let _g = self.need(crate::Area::Analysis)?;
         self.conn().execute("DELETE FROM agenda WHERE id = ?1", [id])?;
         Ok(())
     }
@@ -192,6 +194,7 @@ impl Store {
     }
 
     pub fn save_card(&self, c: &Card) -> Result<Card> {
+        let _g = self.need(crate::Area::Counter)?;
         let mut c = c.clone();
         c.code = c.code.trim().to_string();
         if c.code.is_empty() {
@@ -230,6 +233,7 @@ impl Store {
     /// Registra un movimento: punti o credito positivi = accredito, negativi = utilizzo.
     /// Il saldo non può andare sotto zero e una carta scaduta o disattivata non si usa.
     pub fn add_card_move(&self, card_id: i64, date: NaiveDate, points: Decimal, amount: Decimal, document_id: Option<i64>, note: &str) -> Result<i64> {
+        let _g = self.need(crate::Area::Counter)?;
         let card = self.cards(None, "")?.into_iter().find(|c| c.id == card_id).ok_or_else(|| StoreError::NotFound("carta".into()))?;
         if (points < Decimal::ZERO || amount < Decimal::ZERO) && (!card.active || card.expiry.map(|e| e < date).unwrap_or(false)) {
             return Err(StoreError::Invalid(format!("La carta {} è scaduta o non attiva", card.code)));

@@ -65,6 +65,7 @@ impl Store {
 
     /// Inserisce o aggiorna un magazzino. La ridenominazione aggiorna movimenti e documenti.
     pub fn save_warehouse(&self, w: &Warehouse) -> Result<Warehouse> {
+        let _g = self.need(crate::Area::Stock)?;
         let mut w = w.clone();
         w.name = w.name.trim().to_string();
         if w.name.is_empty() {
@@ -110,6 +111,7 @@ impl Store {
     }
 
     pub fn delete_warehouse(&self, id: i64) -> Result<()> {
+        let _g = self.need(crate::Area::Stock)?;
         let w = self.warehouses()?.into_iter().find(|w| w.id == id).ok_or_else(|| StoreError::NotFound("magazzino".into()))?;
         if w.is_default {
             return Err(StoreError::Invalid("Il magazzino predefinito non si può eliminare".into()));

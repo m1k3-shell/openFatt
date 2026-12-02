@@ -157,6 +157,14 @@ fn f11_duplicate_notification_is_ignored() {
     assert_eq!(e.status, EInvoiceStatus::Delivered);
     assert_eq!(e.sdi_id, "999");
     assert_eq!(s.einvoice_events(e.id).unwrap().len(), 1);
+    // scarto falso con un altro IdentificativoSdI: lo SdI ne dà uno solo per file
+    let ns = r#"<?xml version="1.0"?><types:NotificaScarto xmlns:types="http://www.fatturapa.gov.it/sdi/messaggi/v1.0" versione="1.0">
+      <IdentificativoSdI>123456</IdentificativoSdI><NomeFile>IT06363391001_00001.xml</NomeFile>
+      <DataOraRicezione>2026-05-01T10:00:00Z</DataOraRicezione><ListaErrori><Errore><Codice>00200</Codice><Descrizione>x</Descrizione></Errore></ListaErrori>
+      <MessageId>2</MessageId></types:NotificaScarto>"#;
+    let n = openfatt_fatturapa::notify::parse_notification(ns).unwrap();
+    assert!(s.apply_notification("IT06363391001_00001_NS_001.xml", &n, ns.as_bytes()).is_err());
+    assert_eq!(s.einvoice(e.id).unwrap().status, EInvoiceStatus::Delivered);
 }
 
 #[test]

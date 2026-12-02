@@ -2473,6 +2473,7 @@ dependencies = [
  "rust_decimal_macros",
  "serde",
  "serde_json",
+ "sha2",
  "ureq",
  "windows-sys 0.59.0",
 ]

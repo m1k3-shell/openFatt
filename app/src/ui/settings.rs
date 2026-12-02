@@ -423,7 +423,7 @@ fn pec(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
     ui.horizontal(|ui| {
         if ui.button("\u{E248} Salva").clicked() {
             if cx.msgs.check(cx.store.set_setting("pec", c), "Impostazioni PEC salvate").is_some() && !st.pec_password.is_empty() {
-                match config::store_password(&c.address, &st.pec_password) {
+                match config::save_pec_password(c, &st.pec_password) {
                     Ok(_) => cx.msgs.ok("Password memorizzata nel Gestore credenziali di Windows"),
                     Err(e) => cx.msgs.err(format!("Password non memorizzata: {}", e)),
                 }
@@ -431,7 +431,8 @@ fn pec(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
             }
         }
         if ui.button("\u{EB56} Prova connessione").clicked() {
-            let pw = if st.pec_password.is_empty() { config::load_password(&c.address).unwrap_or_default() } else { st.pec_password.clone() };
+            // con la password salvata solo verso i server con cui è stata salvata
+            let pw = if st.pec_password.is_empty() { config::pec_password(c).unwrap_or_default() } else { st.pec_password.clone() };
             if pw.is_empty() {
                 cx.msgs.warn("Inserire la password");
             } else {

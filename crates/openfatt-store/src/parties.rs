@@ -83,6 +83,7 @@ impl Store {
     /// Inserisce o aggiorna. In aggiornamento la versione deve coincidere con quella salvata.
     /// Modifica più soggetti insieme: tutte le modifiche o nessuna.
     pub fn update_parties(&self, ids: &[i64], f: impl Fn(&mut Party)) -> Result<usize> {
+        let _g = self.need(crate::Area::Registry)?;
         let tx = self.begin()?;
         let mut n = 0;
         for id in ids {
@@ -98,6 +99,7 @@ impl Store {
     }
 
     pub fn save_party(&self, p: &Party) -> Result<Party> {
+        let _g = self.need(crate::Area::Registry)?;
         let mut p = p.clone();
         if p.display_name().is_empty() {
             return Err(StoreError::Invalid("Indicare la ragione sociale oppure nome e cognome".into()));
@@ -136,6 +138,7 @@ impl Store {
     }
 
     pub fn delete_party(&self, id: i64) -> Result<()> {
+        let _g = self.need(crate::Area::Registry)?;
         let used: i64 = self.conn().query_row("SELECT COUNT(*) FROM documents WHERE party_id = ?1", [id], |r| r.get(0))?;
         if used > 0 {
             return Err(StoreError::Invalid(format!(

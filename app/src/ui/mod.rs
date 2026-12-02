@@ -260,6 +260,8 @@ pub enum Screen {
 /// Richieste di navigazione o di lavoro prodotte dalle schermate.
 pub enum Nav {
     Go(Screen),
+    /// Esce: il programma resta aperto e chiede di nuovo nome e password.
+    Lock,
     OpenDocument(i64),
     NewDocument(DocKind),
     EditDocument(openfatt_core::model::Document),
@@ -423,18 +425,9 @@ pub fn screen_area(s: Screen) -> openfatt_store::Area {
     }
 }
 
-/// Area dei permessi di un tipo di documento.
+/// Area dei permessi di un tipo di documento (la stessa regola dell'archivio).
 pub fn kind_area(k: DocKind) -> openfatt_store::Area {
-    use openfatt_store::Area;
-    if k.is_purchase() {
-        Area::Purchases
-    } else if k.is_internal() {
-        Area::Stock
-    } else if k == DocKind::RetailSale {
-        Area::Counter
-    } else {
-        Area::Sales
-    }
+    openfatt_store::kind_area(k)
 }
 
 /// Titolo della schermata: la barra della sezione.

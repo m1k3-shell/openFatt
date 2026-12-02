@@ -115,3 +115,25 @@ Richiesta: migliorare l'aspetto della vendita al banco, prendendo spunto (senza 
 - Un codice di sole cifre che non corrisponde a nessun articolo (lettura del lettore) dà «non trovato», come prima: la ricerca per somiglianza vale solo per il testo scritto a mano. *Svuota* non interrompe più l'invio al registratore della vendita appena chiusa.
 - Il test ha trovato un difetto, ora corretto: la riga della descrizione nel riquadro della riga era più larga dello spazio disponibile e tagliava il bordo destro del conto.
 - Catture controllate a vista: cassa con tre righe, riga scelta e tastierino; schede *Vendite* e *Corrispettivi*.
+
+## Analisi di sicurezza
+
+Richiesta: analizzare il programma come farebbe un attaccante, trovare tutte le falle possibili, scrivere un report su cosa migliorare e implementare le difese per tutelare i clienti.
+
+Il report completo è in [sicurezza-2026-12-01.md](sicurezza-2026-12-01.md): undici punti deboli, nove corretti e due raccomandazioni.
+
+| ID | Gravità | Punto debole | Stato |
+|---|---|---|---|
+| A1 | Critica | Programma del registratore indicato nell'archivio eseguito da ogni cassa | corretto: autorizzazione su ogni PC |
+| A2 | Alta | «Sola lettura» non rispettata; chi vede le Impostazioni si crea un amministratore | corretto: permessi controllati nell'archivio |
+| A3 | Alta | Documenti nuovi senza controllo dei permessi | corretto |
+| A4 | Alta | Password PEC ed email dirottabili cambiando il server nell'archivio | corretto: password legata al server |
+| A5 | Alta | Notifiche SdI e fatture accettate da qualunque mittente PEC | corretto: solo dallo SdI certificato, il resto da controllare |
+| A6 | Media | Report programmati verso una cartella esterna | corretto: cartelle autorizzate su ogni PC |
+| A7 | Media | Nessun blocco né «Esci» | corretto |
+| A8 | Media | Archivio con trigger nascosti | corretto |
+| A9 | Bassa | Copia cifrata che blocca il ripristino | corretto |
+| A10 | Bassa | Registro delle operazioni modificabile | raccomandazione |
+| A11 | Bassa | Chiave degli aggiornamenti non protetta | raccomandazione |
+
+**Verifiche**: 299 test automatici, tutti superati, collaudo compreso. Undici test nuovi rifanno gli attacchi e controllano che falliscano.

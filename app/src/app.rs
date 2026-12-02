@@ -90,6 +90,10 @@ pub struct OpenFattApp {
     user: Option<openfatt_store::User>,
     login: (String, String, String),
     needs_login: bool,
+    /// Ultimo movimento di mouse o tastiera (per il blocco dopo inattività).
+    last_input: std::time::Instant,
+    /// Utente che ha bloccato il programma (o è stato bloccato): se accede un altro, si riparte.
+    locked_from: Option<String>,
     heartbeat: std::time::Instant,
     pec_tx: Sender<PecJobResult>,
     pec_rx: Receiver<PecJobResult>,
@@ -144,6 +148,8 @@ impl OpenFattApp {
             user: None,
             login: Default::default(),
             needs_login: false,
+            last_input: std::time::Instant::now(),
+            locked_from: None,
             heartbeat: std::time::Instant::now(),
             scripted: ScriptedClicks::from_env(),
             backups: crate::backups::Manager::load(),
@@ -496,6 +502,12 @@ impl OpenFattApp {
                 if !self.needs_login {
                     let _ = s.start_session(&host);
                 }
+                if !s.schema_repairs().is_empty() {
+                    self.msgs.warn(format!(
+                        "L'archivio conteneva istruzioni SQL che non sono del programma ({}): sono state tolte. Se l'archivio arriva da fuori, controllare i dati.",
+                        s.schema_repairs().join(", ")
+                    ));
+                }
                 self.backups.on_archive_open(&s);
                 // report programmati arrivati a scadenza
                 let (files, errs) = crate::reports::run_scheduled(&s, chrono::Local::now().date_naive());
@@ -539,7 +551,7 @@ impl OpenFattApp {
             return Some(p.clone());
         }
         let cfg = services::pec_config(store);
-        config::load_password(&cfg.address)
+        config::pec_password(&cfg)
     }
 
     fn start_pec(&mut self, action: PendingPec) {
@@ -554,6 +566,13 @@ impl OpenFattApp {
             return;
         }
         let Some(pw) = self.password(store) else {
+            if let Some(old) = config::server_changed(&cfg.address, &config::pec_server(&cfg)) {
+                self.msgs.warn(format!(
+                    "I server PEC indicati nell'archivio ({}) non sono quelli con cui è stata salvata la password ({}): la password salvata non viene usata. Inserirla solo se il cambio è voluto.",
+                    config::pec_server(&cfg),
+                    old
+                ));
+            }
             self.password_prompt = Some((action, String::new(), true));
             return;
         };
@@ -584,7 +603,9 @@ impl OpenFattApp {
             match r {
                 PecJobResult::Sent { einvoice_id, result } => match result {
                     Ok(note) => {
-                        let _ = store.mark_einvoice_sent(einvoice_id, &note);
+                        // invio autorizzato quando è partito: si annota anche se nel frattempo
+                        // il programma è stato bloccato
+                        let _ = store.as_system(|| store.mark_einvoice_sent(einvoice_id, &note));
                         self.msgs.ok(format!("{}. Le notifiche SdI arriveranno nella casella PEC.", note));
                     }
                     Err(e) => {
@@ -594,11 +615,22 @@ impl OpenFattApp {
                 },
                 PecJobResult::Fetched(result) => match result {
                     Ok(msgs) => {
-                        let sum = services::process_inbound(store, msgs);
-                        if sum.errors.is_empty() {
+                        // lettura autorizzata quando è partita: le notifiche si acquisiscono
+                        // anche se nel frattempo il programma è stato bloccato
+                        let sum = store.as_system(|| services::process_inbound(store, msgs));
+                        if sum.errors.is_empty() && sum.untrusted.is_empty() {
                             self.msgs.ok(sum.text());
                         } else {
                             self.msgs.err(sum.text());
+                        }
+                        if !sum.untrusted.is_empty() {
+                            self.msgs.dialog = Some((
+                                "Messaggi PEC da controllare".into(),
+                                format!(
+                                    "Questi messaggi contengono file che sembrano notifiche SdI o fatture, ma il gestore PEC non certifica che arrivino dallo SdI. Potrebbero essere falsi (per esempio una finta ricevuta di consegna, o una fattura con un IBAN diverso): non sono stati acquisiti.\n\n{}\n\nSe si è certi che siano legittimi, importare i file da Fatture elettr. > Importa.",
+                                    sum.untrusted.join("\n")
+                                ),
+                            ));
                         }
                     }
                     Err(e) => {
@@ -631,10 +663,50 @@ impl OpenFattApp {
         self.badges.invalidate();
     }
 
+    /// L'utente collegato può fare questa operazione? Se no, lo dice e restituisce false.
+    /// (L'archivio ricontrolla comunque ogni modifica: qui si evita di aprire finestre inutili.)
+    fn allowed(&mut self, area: openfatt_store::Area, write: bool) -> bool {
+        let Some(u) = &self.user else { return true };
+        let ok = if write { u.can_write(area) } else { u.can_read(area) };
+        if !ok {
+            self.msgs.err(format!("L'utente {} non ha il permesso{}: {}", u.username, if write { " di modifica" } else { "" }, area.label()));
+        }
+        ok
+    }
+
+    /// Blocca il programma: lavoro aperto intatto, ma serve di nuovo l'accesso.
+    fn lock(&mut self, reason: &str) {
+        let Some(store) = &self.store else { return };
+        if self.needs_login || !store.has_users().unwrap_or(false) {
+            return;
+        }
+        self.locked_from = self.user.take().map(|u| u.username);
+        store.logout();
+        self.session_password = None;
+        self.login = (self.locked_from.clone().unwrap_or_default(), String::new(), reason.to_string());
+        self.needs_login = true;
+    }
+
     fn handle_nav_once(&mut self) {
+        use openfatt_store::Area;
         let navs: Vec<Nav> = std::mem::take(&mut self.nav);
         for n in navs {
+            // permessi delle vie d'ingresso che non passano da una schermata
+            let need = match &n {
+                Nav::NewDocument(k) => Some((ui::kind_area(*k), true)),
+                Nav::EditDocument(d) => Some((ui::kind_area(d.kind), true)),
+                Nav::PecSend(_) | Nav::PecFetch => Some((Area::EInvoice, true)),
+                Nav::PecTest(..) | Nav::MailTest(..) => Some((Area::Settings, true)),
+                Nav::PayDue(_) | Nav::DocumentPayment(..) | Nav::EditorPayment(_) => Some((Area::Accounting, true)),
+                _ => None,
+            };
+            if let Some((area, write)) = need {
+                if !self.allowed(area, write) {
+                    continue;
+                }
+            }
             match n {
+                Nav::Lock => self.lock("Programma bloccato: accedere di nuovo"),
                 Nav::Go(s) => {
                     if s != Screen::Editor && self.screen == Screen::Editor && self.editor.as_ref().map(|e| e.dirty).unwrap_or(false) {
                         self.msgs.warn("Il documento aperto ha modifiche non salvate: salvarlo o chiuderlo");
@@ -981,15 +1053,42 @@ impl eframe::App for OpenFattApp {
             }
         }
         ctx.request_repaint_after(std::time::Duration::from_secs(60));
+        // blocco dopo inattività (minuti scelti su questo computer, 0 = mai)
+        // (prima si guarda quanto è durata l'inattività, poi si contano gli eventi di adesso:
+        // riaprendo la finestra dopo ore arrivano subito eventi che azzererebbero il conto)
+        let minutes = crate::postazione::lock_minutes();
+        if minutes > 0 && self.user.is_some() && !self.needs_login && self.last_input.elapsed().as_secs() >= minutes as u64 * 60 {
+            self.lock(&format!("Programma bloccato dopo {} minuti di inattività", minutes));
+        }
+        if ctx.input(|i| !i.events.is_empty() || i.pointer.is_moving()) {
+            self.last_input = std::time::Instant::now();
+        }
         if self.needs_login {
             if let Some(store) = &self.store {
                 let (n, p, e) = &mut self.login;
                 if let Some(u) = ui::users::login_window(ctx, store, n, p, e) {
                     let host = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "postazione".into());
-                    let _ = store.start_session(&host);
+                    let same = self.locked_from.take().is_some_and(|prev| prev.eq_ignore_ascii_case(&u.username));
+                    if !same {
+                        // un altro utente: niente documenti o scontrini lasciati a metà dal precedente
+                        if let Some(e) = &self.editor {
+                            let _ = store.release_lock("document", e.doc.id);
+                        }
+                        self.editor = None;
+                        self.screen = Screen::Home;
+                        let _ = store.start_session(&host);
+                    }
                     self.msgs.ok(format!("Benvenuto, {}", if u.full_name.is_empty() { u.username.clone() } else { u.full_name.clone() }));
                     self.user = Some(u);
                     self.needs_login = false;
+                    self.last_input = std::time::Instant::now();
+                    if !same {
+                        // lo scontrino in invio al registratore resta seguito: altrimenti la
+                        // vendita resterebbe "da emettere" e si potrebbe emettere due volte
+                        let carry = self.counter.carry_over();
+                        self.reset_states();
+                        self.counter = carry;
+                    }
                 }
                 return;
             }
@@ -1095,7 +1194,13 @@ impl eframe::App for OpenFattApp {
         let mut cancel = false;
         if let Some((_, pw, remember)) = &mut self.password_prompt {
             egui::Window::new("Password PEC").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
-                ui.label("Inserire la password della casella PEC:");
+                if let Some(store) = &self.store {
+                    let c = services::pec_config(store);
+                    ui.label(format!("Inserire la password della casella PEC {}.", c.address));
+                    ui.label(egui::RichText::new(format!("Verrà mandata solo ai server {} (lettura) e {} (invio). Se non sono quelli del proprio gestore PEC, annullare e controllare Opzioni > PEC.", c.imap_host.trim(), c.smtp_host.trim())).small().color(theme::MUTED));
+                } else {
+                    ui.label("Inserire la password della casella PEC:");
+                }
                 let r = ui.add(egui::TextEdit::singleline(pw).password(true).desired_width(260.0));
                 ui.checkbox(remember, "Ricorda nel Gestore credenziali di Windows");
                 ui.horizontal(|ui| {
@@ -1116,8 +1221,7 @@ impl eframe::App for OpenFattApp {
                 if !pw.is_empty() {
                     if remember {
                         if let Some(store) = &self.store {
-                            let addr = services::pec_config(store).address;
-                            if let Err(e) = config::store_password(&addr, &pw) {
+                            if let Err(e) = config::save_pec_password(&services::pec_config(store), &pw) {
                                 self.msgs.warn(format!("Password non memorizzata: {}", e));
                             }
                         }

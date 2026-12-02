@@ -60,7 +60,7 @@ pub use import_easyfatt::EasyfattImport;
 pub use openfatt_fbread::Dump as EasyfattDump;
 pub use imports::{MetelImport, ShopImport};
 pub use stats::{abc_classes, month_label, FlowRow, StatBy, StatRow};
-pub use users::{hash_password, verify_password, Access, Area, Session, User, SESSION_TIMEOUT_SECS};
+pub use users::{hash_password, kind_area, verify_password, Access, Area, Grant, Session, User, SESSION_TIMEOUT_SECS};
 pub use yearend::{YearCheck, YearClosure};
 pub use agents::{Agent, CommissionRow, Settlement};
 pub use einvoices::{EInvoice, EInvoiceEvent, EInvoiceStatus, Direction};
@@ -139,6 +139,12 @@ pub struct Store {
     pub(crate) stat_docs: std::cell::RefCell<std::collections::HashMap<i64, (u64, std::sync::Arc<stats::StatDoc>)>>,
     /// Tentativi di accesso sbagliati di fila e fine dell'attesa obbligatoria.
     pub(crate) login_failures: std::cell::Cell<(u32, Option<std::time::Instant>)>,
+    /// Utente collegato con i suoi permessi: ogni modifica controlla l'area (vedi `need`).
+    pub(crate) logged: std::cell::RefCell<Option<User>>,
+    /// Operazioni autorizzate in corso: quelle annidate non si ricontrollano.
+    pub(crate) granted: std::cell::Cell<u32>,
+    /// Trigger e viste estranei tolti all'apertura (vedi `migrations::repair_schema`).
+    schema_repairs: Vec<String>,
 }
 
 /// Un archivio su una cartella di rete (\\server\cartella o unità di rete) non può usare
@@ -225,6 +231,11 @@ impl Store {
         Self::init(conn, path)
     }
 
+    /// Trigger e viste estranei o modificati tolti all'apertura (da segnalare all'utente).
+    pub fn schema_repairs(&self) -> &[String] {
+        &self.schema_repairs
+    }
+
     /// Archivio in memoria, per i test.
     pub fn open_in_memory() -> Result<Store> {
         let conn = Connection::open_in_memory()?;
@@ -251,8 +262,16 @@ impl Store {
             // (non su cartelle di rete, dove non è affidabile)
             let _ = conn.query_row("PRAGMA mmap_size = 268435456", [], |_| Ok(()));
         }
-        let mut s = Store { conn, path, savepoints: std::cell::Cell::new(0), user: Default::default(), session: Default::default(), network, vat_rows: Default::default(), stat_docs: Default::default(), login_failures: Default::default() };
+        let mut s = Store { conn, path, savepoints: std::cell::Cell::new(0), user: Default::default(), session: Default::default(), network, vat_rows: Default::default(), stat_docs: Default::default(), login_failures: Default::default(), logged: Default::default(), granted: Default::default(), schema_repairs: Vec::new() };
+        // un archivio può arrivare da fuori: SQLite in modalità difensiva (niente modifiche
+        // dirette allo schema) e senza fiducia nelle funzioni chiamate da trigger e viste
+        let _ = s.conn.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true);
+        let _ = s.conn.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false);
         migrations::migrate(&mut s.conn)?;
+        s.schema_repairs = migrations::repair_schema(&mut s.conn)?;
+        if !s.schema_repairs.is_empty() {
+            s.audit("schema", 0, "repair", &s.schema_repairs.join(", "))?;
+        }
         s.seed_defaults()?;
         s.seed_warehouses()?;
         Ok(s)
@@ -312,6 +331,10 @@ impl Store {
     }
 
     pub fn set_setting<T: Serialize>(&self, key: &str, value: &T) -> Result<()> {
+        let _g = match users::setting_area(key) {
+            Some(a) => Some(self.need(a)?),
+            None => None,
+        };
         let s = serde_json::to_string(value)?;
         self.conn.execute(
             "INSERT INTO settings(key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -396,6 +419,7 @@ impl Store {
     }
 
     pub fn set_counter(&self, name: &str, value: u64) -> Result<()> {
+        let _g = self.need(crate::Area::Settings)?;
         self.conn.execute(
             "INSERT INTO counters(name, value) VALUES (?1, ?2) ON CONFLICT(name) DO UPDATE SET value = excluded.value",
             params![name, value as i64],
@@ -538,6 +562,7 @@ impl Store {
     }
 
     pub fn save_vat_code(&self, v: &model::VatCode) -> Result<i64> {
+        let _g = self.need(crate::Area::Settings)?;
         if v.code.trim().is_empty() {
             return Err(StoreError::Invalid("Codice aliquota obbligatorio".into()));
         }
@@ -558,6 +583,7 @@ impl Store {
     }
 
     pub fn delete_vat_code(&self, id: i64) -> Result<()> {
+        let _g = self.need(crate::Area::Settings)?;
         self.conn.execute("DELETE FROM vat_codes WHERE id = ?1", [id])?;
         Ok(())
     }
@@ -580,6 +606,7 @@ impl Store {
     }
 
     pub fn save_payment_method(&self, p: &model::PaymentMethod) -> Result<i64> {
+        let _g = self.need(crate::Area::Settings)?;
         if p.name.trim().is_empty() {
             return Err(StoreError::Invalid("Nome del pagamento obbligatorio".into()));
         }
@@ -598,6 +625,7 @@ impl Store {
     }
 
     pub fn delete_payment_method(&self, id: i64) -> Result<()> {
+        let _g = self.need(crate::Area::Settings)?;
         self.conn.execute("DELETE FROM payment_methods WHERE id = ?1", [id])?;
         Ok(())
     }

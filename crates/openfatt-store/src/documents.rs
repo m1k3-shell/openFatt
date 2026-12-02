@@ -455,6 +455,15 @@ impl Store {
 
     /// Salva un documento (nuovo o esistente). Se è già emesso, ne rigenera gli effetti.
     pub fn save_document(&self, doc: &Document) -> Result<Document> {
+        // un documento esistente non si cambia "travestendolo" da un tipo permesso: servono
+        // i permessi sia del tipo nuovo sia di quello salvato
+        let mut areas = vec![crate::kind_area(doc.kind)];
+        if doc.id != 0 {
+            if let Ok(old) = self.document(doc.id) {
+                areas.push(crate::kind_area(old.kind));
+            }
+        }
+        let _g = self.need_all(&areas)?;
         let mut doc = doc.clone();
         if doc.id != 0 {
             if let Some(reason) = self.document_lock_reason(doc.id)? {
@@ -705,6 +714,7 @@ impl Store {
     /// Emette il documento: numera, storicizza i dati, genera scadenze e movimenti.
     pub fn issue_document(&self, id: i64) -> Result<Document> {
         let mut doc = self.document(id)?;
+        let _g = self.need_kind(doc.kind)?;
         if doc.status == DocStatus::Cancelled {
             return Err(StoreError::Invalid("Documento annullato".into()));
         }
@@ -784,6 +794,7 @@ impl Store {
 
     /// Riporta in bozza un documento emesso (se non trasmesso e senza pagamenti).
     pub fn revert_to_draft(&self, id: i64) -> Result<Document> {
+        let _g = { let k = self.document(id)?.kind; self.need_kind(k)? };
         if let Some(r) = self.document_lock_reason(id)? {
             return Err(StoreError::Invalid(format!("Impossibile riportare in bozza: {}", r)));
         }
@@ -815,6 +826,7 @@ impl Store {
 
     /// Annulla: il documento resta (con il suo numero) ma non produce effetti.
     pub fn cancel_document(&self, id: i64) -> Result<Document> {
+        let _g = { let k = self.document(id)?.kind; self.need_kind(k)? };
         if let Some(r) = self.document_lock_reason(id)? {
             return Err(StoreError::Invalid(format!("Impossibile annullare: {}", r)));
         }
@@ -832,6 +844,7 @@ impl Store {
     /// Elimina un documento. I documenti fiscali numerati si eliminano solo se sono
     /// l'ultimo numero del registro e non sono stati trasmessi.
     pub fn delete_document(&self, id: i64) -> Result<()> {
+        let _g = { let k = self.document(id)?.kind; self.need_kind(k)? };
         if let Some(r) = self.document_lock_reason(id)? {
             return Err(StoreError::Invalid(format!("Impossibile eliminare: {}", r)));
         }
@@ -893,6 +906,7 @@ impl Store {
     /// Note ad uso interno del documento (non vanno in stampa né nella fattura
     /// elettronica): si possono cambiare anche a documento emesso, dall'elenco.
     pub fn set_internal_notes(&self, id: i64, notes: &str) -> Result<()> {
+        let _g = { let k = self.document(id)?.kind; self.need_kind(k)? };
         let n = self.conn().execute("UPDATE documents SET data = json_set(data, '$.internal_notes', ?2) WHERE id = ?1", rusqlite::params![id, notes.trim()])?;
         if n == 0 {
             return Err(StoreError::NotFound(format!("documento {}", id)));
@@ -1098,6 +1112,7 @@ impl Store {
     /// Importa un documento storico così com'è (numero, stato emesso, scadenze e pagamenti
     /// del file d'origine). Non applica il controllo cronologico della numerazione.
     pub fn import_document(&self, doc: &Document) -> Result<Document> {
+        let _g = self.need_kind(doc.kind)?;
         let mut doc = doc.clone();
         doc.id = 0;
         doc.version = 0;
