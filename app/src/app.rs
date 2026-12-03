@@ -1506,6 +1506,10 @@ mod tests_dimensioni {
             }
             p.push(format!("contenuto oltre la finestra fino a {:.0}x{:.0} ({})", used.max.x, used.max.y, cut.iter().take(4).cloned().collect::<Vec<_>>().join(" | ")));
         }
+        let left = ui::headless::cut_on_the_left(&out.shapes);
+        if !left.is_empty() {
+            p.push(format!("tagliato a sinistra: {}", left.iter().take(4).cloned().collect::<Vec<_>>().join(" | ")));
+        }
         for (a, b) in ui::headless::overlaps_in_paint_order(&out.shapes, 1.5).into_iter().take(3) {
             p.push(format!("«{}» copre «{}»", a, b));
         }
@@ -1516,21 +1520,56 @@ mod tests_dimensioni {
     /// finestra il contenuto viene tagliato fuori o le scritte si coprono.
     #[test]
     fn si_adatta_a_ogni_dimensione() {
+        let report = check(&SIZES);
+        assert!(report.is_empty(), "{} problemi:\n{}", report.len(), report.join("\n"));
+    }
+
+    /// La stessa prova a una larghezza ogni 20 punti: certi difetti compaiono solo a misure
+    /// precise. Dura circa un minuto: `cargo test -p openfatt ogni_larghezza -- --ignored`.
+    #[test]
+    #[ignore = "lunga"]
+    fn si_adatta_a_ogni_larghezza() {
+        let sizes: Vec<(f32, f32)> = (0..=56).map(|i| (800.0 + 20.0 * i as f32, 700.0)).collect();
+        let report = check(&sizes);
+        assert!(report.is_empty(), "{} problemi:\n{}", report.len(), report.join("\n"));
+    }
+
+    fn check(sizes: &[(f32, f32)]) -> Vec<String> {
+        // una prova alla volta: la misura dello schermo (theme::window) è del programma intero
+        static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
         let mut report = Vec::new();
-        for (name, updates, setup) in cases() {
+        let all = cases();
+        println!("{} situazioni a {} dimensioni", all.len(), sizes.len());
+        for (name, updates, setup) in all {
             let ctx = egui::Context::default();
             theme::install(&ctx);
             let mut app = app_with(updates);
             setup(&mut app);
             let mut clock = 0.0_f64;
-            for (w, h) in SIZES {
-                let mut last = Vec::new();
-                for _ in 0..4 {
+            for &(w, h) in sizes {
+                let mut last: Vec<String> = Vec::new();
+                let mut place = Vec::new();
+                let mut boxes = Vec::new();
+                // qualche fotogramma in più: dopo un cambio di misura gli elenchi si assestano
+                for _ in 0..10 {
                     // il tempo avanza come in una finestra vera: animazioni e dissolvenze finiscono
                     clock += 1.0;
                     let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(w, h))), time: Some(clock), ..Default::default() };
                     let out = ctx.run(raw, |ctx| app.draw(ctx));
                     last = problems(&ctx, &out, w, h);
+                    // ferma: due fotogrammi di seguito mettono le stesse scritte nello stesso posto
+                    // (altrimenti sullo schermo sfarfalla)
+                    let now = ui::headless::places(&out.shapes);
+                    if let Some(s) = ui::headless::moved(&place, &now) {
+                        last.push(format!("non sta ferma: {}", s));
+                    }
+                    place = now;
+                    boxes = ui::headless::boxes_cut_on_the_right(&out.shapes);
+                }
+                // dove la schermata non scorre di lato (la cassa mai), pulsanti e campi si vedono interi
+                if w >= 1280.0 || name == "Banco cassa" || name.starts_with("Banco con") {
+                    last.extend(boxes.iter().map(|r| format!("bordo destro tagliato: {:.0},{:.0} largo {:.0} alto {:.0}", r.min.x, r.min.y, r.width(), r.height())));
                 }
                 if w >= 1280.0 && app.screen_overflow.x > 1.0 {
                     last.push(format!("scorre in orizzontale di {:.0} punti", app.screen_overflow.x));
@@ -1543,16 +1582,16 @@ mod tests_dimensioni {
                 }
             }
         }
-        assert!(report.is_empty(), "{} problemi:\n{}", report.len(), report.join("\n"));
+        report
     }
 
-    /// Diagnostica: le scritte che escono a destra della finestra (variabili OPENFATT_CASO, OPENFATT_W).
+    /// Diagnostica: le scritte che escono a destra della finestra o tagliate a sinistra (variabili OPENFATT_CASO, OPENFATT_W).
     #[test]
     #[ignore = "solo diagnostica"]
     fn chi_esce_a_destra() {
         let want = std::env::var("OPENFATT_CASO").unwrap_or_default();
         let w: f32 = std::env::var("OPENFATT_W").ok().and_then(|x| x.parse().ok()).unwrap_or(1280.0);
-        for (name, updates, setup) in cases().into_iter().filter(|(n, _, _)| want.split(',').any(|x| n == x)) {
+        for (name, updates, setup) in cases().into_iter().filter(|(n, _, _)| want.is_empty() || want.split(',').any(|x| n == x)) {
             let ctx = egui::Context::default();
             theme::install(&ctx);
             let mut app = app_with(updates);
@@ -1577,8 +1616,15 @@ mod tests_dimensioni {
                     eprintln!("RETT {} | {:>6.0} {:>6.0} {:>6.0} {:>6.0} | clip {:>6.0}", name, r.min.x, r.min.y, r.max.x, r.max.y, c.clip_rect.max.x);
                 }
             }
+            for r in ui::headless::boxes_cut_on_the_right(&out.shapes) {
+                eprintln!("DESTRA {} | {:>6.1} {:>6.1} {:>6.1} {:>6.1}", name, r.min.x, r.min.y, r.max.x, r.max.y);
+            }
             for c in &out.shapes {
+                let from = t.len();
                 ui::headless::texts(std::slice::from_ref(&c.shape), egui::Rect::EVERYTHING, &mut t);
+                for (s, r) in t[from..].iter().filter(|(_, r)| r.min.x < c.clip_rect.min.x - 1.0) {
+                    eprintln!("SINISTRA {} | {:>6.0} {:>6.0} {:>6.0} | ritaglio da {:>6.0} | {}", name, r.min.x, r.min.y, r.max.x, c.clip_rect.min.x, s.chars().take(60).collect::<String>());
+                }
             }
             for (s, r) in t.iter().filter(|(_, r)| r.max.x > w - 20.0) {
                 eprintln!("ESCE {} | {:>6.0} {:>6.0} {:>6.0} | {}", name, r.min.x, r.min.y, r.max.x, s.chars().take(60).collect::<String>());

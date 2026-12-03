@@ -81,7 +81,7 @@ pub use flow::{source_kinds, Includable, IncludeReport};
 pub use sdi::{SdiAction, SdiTask};
 pub use accounting::{sixteenth_after, stamp_schedule, stamp_tax_code, withholding_tax_code, StampQuarter, STAMP_DEFERRAL_LIMIT, AccountKind, CategoryTotal, ChartOfAccounts, F24Item, F24Payment, F24Proposal, LedgerAccount, ReconLine, ReconMatch, OPENING, TRANSFER};
 pub use reorder::{reorder_qty, ReorderLine};
-pub use credit::{credit_text, CreditStatus};
+pub use credit::{credit_text, CreditStatus, DueState, OpenDue, OpenPositions};
 pub use fiscal::{apply_regime, flat_vat, percipient_totals, EnasarcoSettings, EnasarcoUsage, EnasarcoYear, PercipientTotal, Regime, WithholdingRow, CASH_VAT_NOTE, FLAT_NO_WITHHOLDING_NOTE};
 
 pub use openfatt_core::model;

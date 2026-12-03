@@ -519,12 +519,30 @@ pub fn primary_enabled(ui: &mut Ui, enabled: bool, icon: &str, text: &str) -> Re
     if !enabled {
         return ui.add_enabled(false, button_widget(icon, text));
     }
+    room_for_text(ui, &label(icon, text));
     ui.scope(|ui| {
         let t = tint();
         flat_visuals(ui, t.main, mix(t.main, Color32::BLACK, 0.15), t.dark);
         ui.add(egui::Button::new(RichText::new(label(icon, text)).family(medium_family()).color(Color32::WHITE)).min_size(Vec2::new(0.0, 27.0)))
     })
     .inner
+}
+
+/// Nelle barre che vanno a capo: comincia una riga nuova se in questa non c'è più posto per un
+/// elemento largo `width`. Serve per i menu a tendina e per i pulsanti con colori propri, che
+/// stanno in un riquadro e da soli non cambiano riga (uscivano dal bordo).
+pub fn room_for(ui: &mut Ui, width: f32) {
+    let left = ui.available_size_before_wrap().x;
+    if ui.layout().main_wrap() && left < width && left < ui.max_rect().width() - 1.0 {
+        ui.end_row();
+    }
+}
+
+fn room_for_text(ui: &mut Ui, text: &str) {
+    if ui.layout().main_wrap() {
+        let w = ui.fonts(|f| f.layout_no_wrap(text.to_string(), FontId::new(14.0, medium_family()), INK).size().x);
+        room_for(ui, w + 2.0 * ui.spacing().button_padding.x);
+    }
 }
 
 /// Pulsante normale (bianco con bordo), alto 36.
@@ -576,6 +594,7 @@ pub fn ghost(ui: &mut Ui, enabled: bool, icon: &str, text: &str) -> Response {
     ghost_colored(ui, enabled, icon, text, INK)
 }
 pub fn ghost_colored(ui: &mut Ui, enabled: bool, icon: &str, text: &str, color: Color32) -> Response {
+    room_for_text(ui, &label(icon, text));
     ui.scope(|ui| {
         tool_visuals(ui);
         if enabled && color == INK {
@@ -590,6 +609,7 @@ pub fn ghost_colored(ui: &mut Ui, enabled: bool, icon: &str, text: &str, color: 
 
 /// Menu a tendina con l'aspetto dei pulsanti d'azione secondari (Etichette, Altro, Utilità...).
 pub fn tool_menu(ui: &mut Ui, icon: &str, text: &str, add_contents: impl FnOnce(&mut Ui)) {
+    room_for_text(ui, &format!("{}   v", label(icon, text)));
     ui.scope(|ui| {
         tool_visuals(ui);
         let mut j = colored_label(icon, text, INK);
@@ -620,12 +640,18 @@ pub fn split_row<R>(ui: &mut Ui, id_salt: impl std::hash::Hash, left: impl FnOnc
     let two_rows = lw > 0.0 && rw > 0.0 && lw + rw + gap > ui.available_width();
     // comandi a destra; sulla riga sotto vanno a capo a loro volta se da soli non entrano
     let wrap_right = two_rows && rw + 4.0 > ui.available_width();
+    // Una parte andata a capo occupa meno della sua larghezza naturale: se si ricordasse quella
+    // misura, al fotogramma dopo sembrerebbe entrare su una riga, e le due disposizioni si
+    // alternerebbero senza fine. Finché è a capo vale quindi la misura di prima.
+    let natural = |ui: &Ui, top: f32, width: f32, before: f32| if ui.cursor().top() > top + 1.0 { width.max(before) } else { width };
     let right_part = move |ui: &mut Ui| {
         // (andando a capo l'allineamento è in alto: al centro la riga occuperebbe tutta l'altezza)
         let layout = if wrap_right { egui::Layout::right_to_left(egui::Align::Min).with_main_wrap(true) } else { egui::Layout::right_to_left(egui::Align::Center) };
         ui.with_layout(layout, |ui| {
+            let top = ui.cursor().top();
             let out = right(ui);
-            (out, ui.min_rect().width())
+            let w = ui.min_rect().width();
+            (out, if wrap_right { natural(ui, top, w, rw) } else { w })
         })
         .inner
     };
@@ -633,8 +659,9 @@ pub fn split_row<R>(ui: &mut Ui, id_salt: impl std::hash::Hash, left: impl FnOnc
         let left_w = ui
             .horizontal_wrapped(|ui| {
                 let x0 = ui.min_rect().left();
+                let top = ui.cursor().top();
                 left(ui);
-                ui.min_rect().right() - x0
+                natural(ui, top, ui.min_rect().right() - x0, lw)
             })
             .inner;
         let (out, right_w) = if wrap_right { right_part(ui) } else { ui.horizontal(right_part).inner };
@@ -839,10 +866,11 @@ pub fn bar_chart(ui: &mut Ui, labels: &[String], values: &[f64], height: f32, fm
     if top <= max {
         top += step;
     }
-    let axis_w = 48.0;
+    let font = FontId::new(12.0, FontFamily::Proportional);
+    // spazio per l'importo più lungo della scala, altrimenti l'inizio restava tagliato
+    let axis_w = ui.fonts(|f| f.layout_no_wrap(fmt(top), font.clone(), MUTED).size().x).max(38.0) + 10.0;
     let label_h = 20.0;
     let plot = egui::Rect::from_min_max(egui::pos2(rect.left() + axis_w, rect.top() + 6.0), egui::pos2(rect.right(), rect.bottom() - label_h));
-    let font = FontId::new(12.0, FontFamily::Proportional);
     let mut t = 0.0;
     while t <= top + step / 2.0 {
         let y = plot.bottom() - (t / top) as f32 * plot.height();

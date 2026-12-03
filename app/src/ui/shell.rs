@@ -304,7 +304,15 @@ pub fn tool_bar(ui: &mut Ui, store: &Store, recent: &[PathBuf], search: &mut Sea
     let dock_w: f32 = ctx.data(|d| d.get_temp(egui::Id::new("dock").with("w"))).unwrap_or(1000.0);
     let dock_full: f32 = ctx.data(|d| d.get_temp(egui::Id::new("dock").with("w_full"))).unwrap_or(dock_w);
     let min_search = 120.0;
-    let compact = full.width() - left.width() - dock_full - 60.0 < min_search;
+    // si confronta sempre la forma con i nomi, anche mentre si mostrano le icone: quella a icone
+    // è più stretta anche a sinistra, e con la misura del momento le due forme si alternavano
+    let left_id = egui::Id::new("dock").with("left_full");
+    let was_compact: bool = ctx.data(|d| d.get_temp(compact_id())).unwrap_or(false);
+    if !was_compact {
+        ctx.data_mut(|d| d.insert_temp(left_id, left.width()));
+    }
+    let left_full: f32 = ctx.data(|d| d.get_temp(left_id)).unwrap_or(left.width());
+    let compact = full.width() - left_full - dock_full - 60.0 < min_search;
     ctx.data_mut(|d| d.insert_temp(compact_id(), compact));
     let search_w = (full.width() - left.width() - dock_w - 60.0).clamp(min_search.min(full.width() * 0.25).max(90.0), 230.0);
     let right = ui

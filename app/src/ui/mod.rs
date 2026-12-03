@@ -22,6 +22,7 @@ pub mod ledger;
 pub mod mail;
 pub mod parties;
 pub mod pinned;
+pub mod positions;
 #[cfg(test)]
 pub mod headless;
 pub mod payments;

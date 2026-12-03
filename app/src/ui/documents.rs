@@ -19,7 +19,7 @@ pub struct State {
     search: String,
     year: Option<i32>,
     year_checked: bool,
-    selected: BTreeSet<i64>,
+    pub(super) selected: BTreeSet<i64>,
     last_group: Option<DocGroup>,
     confirm: Option<(String, Action)>,
     issues: Option<(String, Vec<openfatt_fatturapa::Issue>)>,
@@ -92,6 +92,29 @@ impl Default for State {
 enum Action {
     Delete(Vec<i64>),
     Cancel(Vec<i64>),
+    Issue(Vec<i64>),
+}
+
+/// Emette le bozze nell'ordine dato.
+fn issue_all(cx: &mut Ctx, ids: &[i64]) {
+    for id in ids {
+        cx.msgs.check(cx.store.issue_document(*id), "Documento emesso");
+    }
+}
+
+/// Clienti bloccati, oltre il fido o con arretrati a cui queste bozze manderebbero merce.
+fn risky_customers(store: &openfatt_store::Store, drafts: &[&DocSummary]) -> Vec<String> {
+    let today = chrono::Local::now().date_naive();
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for d in drafts.iter().filter(|d| super::positions::ships(d.kind)) {
+        let Some(id) = d.party_id.filter(|id| seen.insert(*id)) else { continue };
+        let Some(p) = store.party(id).ok().flatten() else { continue };
+        if let Some(pos) = store.open_positions(&p, today, None).ok().filter(|x| x.urgent()) {
+            out.push(format!("{}: {}", p.display_name(), pos.problems().join("; ")));
+        }
+    }
+    out
 }
 
 /// Genera la fattura elettronica di uno o più documenti emessi.
@@ -139,6 +162,7 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, group: DocGroup) {
                             cx.msgs.check(cx.store.cancel_document(id), "Documento annullato");
                         }
                     }
+                    Action::Issue(ids) => issue_all(cx, &ids),
                 }
                 st.selected.clear();
                 st.confirm = None;
@@ -536,8 +560,13 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, group: DocGroup) {
                 if !drafts.is_empty() && theme::ghost(ui, true, icon::CHECK, "Emetti").clicked() {
                     let mut sorted = drafts.clone();
                     sorted.sort_by_key(|d| (d.date, d.id));
-                    for d in sorted {
-                        cx.msgs.check(cx.store.issue_document(d.id), "Documento emesso");
+                    let ids: Vec<i64> = sorted.iter().map(|d| d.id).collect();
+                    let risky = risky_customers(cx.store, &sorted);
+                    if risky.is_empty() {
+                        issue_all(cx, &ids);
+                    } else {
+                        let more = if risky.len() > 6 { format!("\n\ne altri {} clienti", risky.len() - 6) } else { String::new() };
+                        st.confirm = Some((format!("Clienti con posizioni aperte:\n\n{}{}\n\nEmettere comunque?", risky.iter().take(6).cloned().collect::<Vec<_>>().join("\n\n"), more), Action::Issue(ids)));
                     }
                 }
                 let fiscal: Vec<i64> = selected.iter().filter(|d| d.kind.is_fiscal() && d.status == DocStatus::Issued && (d.fe_status.is_none() || d.fe_status.as_deref() == Some("SCARTATA"))).map(|d| d.id).collect();

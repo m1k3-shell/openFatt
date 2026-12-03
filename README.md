@@ -17,7 +17,8 @@ openFatt è gratuito e open source. Se ti è utile, puoi sostenerne lo sviluppo 
 **Anagrafiche e articoli**
 - Clienti e fornitori con controllo di P.IVA, codice fiscale, codice destinatario e IBAN; referenti con ruolo; condizioni di pagamento, listino e sconti abituali; agente; dichiarazioni d'intento con plafond; carta fedeltà; allegati.
 - **Sedi tipizzate** (legale, operativa, amministrativa, destinazioni della merce): la destinazione proposta compare da sola nei DDT, le altre si scelgono dal documento.
-- **Fido e clienti bloccati**: esposizione (scadenze aperte meno note di credito) e scaduto nella scheda; scegliendo il cliente e all'emissione il programma avvisa e chiede conferma se il cliente è bloccato o il fido è superato.
+- **Fido e clienti bloccati**: esposizione (scadenze aperte meno note di credito) e scaduto nella scheda; all'emissione il programma chiede conferma se il cliente è bloccato o il fido è superato.
+- **Avviso sulle posizioni aperte**: aprendo un preventivo, un ordine, un DDT o una fattura per un cliente con insoluti, scadenze non pagate, fido superato o blocco, una finestra elenca le scadenze prima di preparare la merce. Sotto il nome del cliente resta una fascia con il riepilogo, anche al Banco. Prima di emettere un documento che fa uscire merce si chiede conferma, se l'avviso non è già stato letto in quel documento.
 - **Ritenute abituali del cliente** (ritenuta d'acconto 20%, agente di commercio): proposte nelle nuove fatture e parcelle.
 - Articoli e servizi: listini multipli, scaglioni, condizioni per cliente; varianti (taglia/colore) con codici a barre; lotti e scadenze; numeri di serie; foto e allegati; pezzi per confezione; contributo ambientale (RAEE, pile...); **gruppi di articoli** (kit) e **prodotti con distinta base**.
 - Importazione di listini **Metel** (materiale elettrico), di articoli dalla **fattura elettronica del fornitore**, CSV ed Easyfatt-XML.
@@ -233,7 +234,7 @@ Al primo avvio si crea un archivio vuoto oppure un **archivio dimostrativo** con
 
 ## Verifiche
 
-- **302 test automatici** (`cargo test --workspace`), tra cui gli esempi numerici dell'Elenco controlli SdI, la rilettura degli esempi ufficiali FatturaPA e delle notifiche SdI, il percorso completo sull'archivio dimostrativo, il ciclo SdI simulato con le notifiche ufficiali di esempio (scarto, mancata consegna, rifiuto della PA), la riconciliazione da estratti conto camt.053 sintetici.
+- **307 test automatici** (`cargo test --workspace`), tra cui gli esempi numerici dell'Elenco controlli SdI, la rilettura degli esempi ufficiali FatturaPA e delle notifiche SdI, il percorso completo sull'archivio dimostrativo, il ciclo SdI simulato con le notifiche ufficiali di esempio (scarto, mancata consegna, rifiuto della PA), la riconciliazione da estratti conto camt.053 sintetici.
 - **Collaudo completo** (`cargo test -p openfatt collaudo -- --nocapture`): percorre tutte le funzioni (righe speciali, valuta, dichiarazione d'intento, NSO, produzione, distinte bancarie, LIPE, agenti, statistiche, ricorrenti, carte, negozio online, utenti e blocchi, fine anno, conservazione, interscambio, copie di sicurezza) e salva i file prodotti in `target/collaudo` con un rapporto.
 - I file prodotti sono **validi contro gli schemi ufficiali**: fatture elettroniche (`tools/valida-xsd.ps1`, schema VFPR12 1.2.3), bonifici e SDD CBI (`tools/valida-cbi.ps1`), Comunicazione LIPE (`tools/valida-lipe.ps1`).
 - Codici a barre riletti con un decodificatore indipendente (ZXing); firme verificate con il validatore di .NET.

@@ -611,7 +611,7 @@ fn side_panel(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, role: PartyRole) 
                     ui.end_row();
                     lab(ui, "Indirizzo");
                     ui.horizontal(|ui| {
-                        if ui.add(egui::TextEdit::singleline(&mut p.address).desired_width(192.0)).changed() {
+                        if ui.add(egui::TextEdit::singleline(&mut p.address).desired_width(184.0)).changed() {
                             changed = true;
                         }
                         if ui.add(egui::TextEdit::singleline(&mut p.civic).desired_width(46.0).hint_text("n.")).changed() {

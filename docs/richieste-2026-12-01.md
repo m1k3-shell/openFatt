@@ -156,7 +156,7 @@ Segnalazione di un cliente: nelle Impostazioni le ultime schede (*Registratore d
 
 Richiesta: il programma deve adattarsi a qualsiasi dimensione dello schermo, senza sovrapposizioni.
 
-**Verifica**. Un test disegna l'intero programma, senza finestra, in 141 situazioni:
+**Verifica**. Un test disegna l'intero programma, senza finestra, in 127 situazioni:
 - tutte le schermate con tutte le loro schede;
 - il documento aperto in modifica, per sette tipi e sette schede;
 - le finestre che si aprono sopra (incasso, includi documenti, fatturazione differita, aspetto, accesso, password PEC, note fissate, messaggi, ricerca, avviso di nuova versione).
@@ -166,7 +166,7 @@ Ogni situazione è provata a 11 dimensioni, da 800 × 480 (un portatile 1366 × 
 - nessuna scritta deve coprirne un'altra;
 - dai 1280 punti di larghezza nessuna schermata deve scorrere in orizzontale, e dai 1000 di altezza nessuna in verticale.
 
-Al primo giro ha trovato 2684 problemi; ora zero. Il test gira con tutti gli altri a ogni `cargo test` e dura 3 secondi.
+Il test gira con tutti gli altri a ogni `cargo test`.
 
 | Voce | Cosa c'è |
 |---|---|
@@ -183,5 +183,31 @@ Al primo giro ha trovato 2684 problemi; ora zero. Il test gira con tutti gli alt
 
 **Verifiche**:
 - 302 test automatici, tutti superati.
-- Catture a dimensione normale di Home, Fatture, Banco con tastierino e Scadenzario: come prima.
+- Catture a dimensione normale di Home, Fatture e Banco con tastierino. Nel Banco però il bordo sinistro e quello destro del pagamento erano tagliati: corretti dopo la 0.1.23, vedi sotto.
 - Le dimensioni piccole sono verificate dal test; lo strumento delle catture non sa ridurre la finestra.
+
+## Avviso sulle posizioni aperte del cliente
+
+Richiesta: facendo un nuovo preventivo o documento, il programma deve avvisare se il cliente ha posizioni aperte (insoluti e simili), in tempo prima di inviare merce.
+
+| Situazione del cliente | Come avvisa |
+|---|---|
+| Cliente bloccato, RiBa o SDD insoluti, scadenze non pagate, fido superato | finestra all'apertura del documento, con l'elenco delle scadenze, e fascia rossa sotto il nome |
+| Importi in banca in attesa di esito, da incassare non ancora scaduti, DDT da fatturare, note di credito aperte | solo fascia grigia sotto il nome |
+| Nessuna posizione aperta | niente |
+
+- L'avviso guarda il documento, non la scelta del cliente: vale anche per i documenti creati dalla scheda cliente, duplicati o ricavati da un altro documento.
+- La finestra si apre una volta per bozza. Se c'è una nota fissata, aspetta che sia letta.
+- **Emetti** chiede conferma quando il documento fa uscire merce verso un cliente con arretrati, se l'avviso non è già stato letto in quel documento. Lo stesso dall'elenco, emettendo più bozze insieme.
+- Al **Banco** compare la sola fascia, quando c'è qualcosa di urgente.
+- Le note di credito aperte si tolgono dagli arretrati. Non avvisano le note di credito, le autofatture e gli acquisti.
+- Non chiedono conferma la fatturazione differita (la merce è già partita) e i documenti ricorrenti.
+
+**Difetti corretti lavorando a questa funzione**, presenti nella 0.1.23:
+- tutto il programma sfarfallava con la finestra larga circa 1310-1336 punti; *Clienti*, *Fornitori* e *Prodotti* anche ad altre larghezze;
+- Banco: bordo sinistro e bordo destro del pagamento tagliati; a 800 punti con il tastierino non c'era posto per gli articoli;
+- Magazzino: le due tabelle si scambiavano le larghezze delle colonne;
+- Statistiche: importi dell'asse del grafico tagliati;
+- scheda del cliente: campo del numero civico tagliato a destra.
+
+**Verifiche**: 307 test automatici, tutti superati. Il test delle dimensioni ora controlla anche le scritte tagliate a sinistra, i pulsanti e i campi tagliati a destra (dai 1280 punti di larghezza, alla cassa sempre: sotto, le altre schermate scorrono) e che la schermata stia ferma; una versione più lunga prova 57 larghezze, da 800 a 1920 punti.

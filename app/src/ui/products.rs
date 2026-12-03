@@ -1003,10 +1003,12 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
         st.grid.toolbar(ui, cx.store, cx.msgs, &cols, list, "Articoli");
         ui.add(egui::TextEdit::singleline(&mut st.search).hint_text(format!("{}  Cerca codice, descrizione, barcode", icon::MAGNIFYING_GLASS)).desired_width(230.0));
         ui.checkbox(&mut st.show_inactive, "non attivi");
+        theme::room_for(ui, 78.0);
         egui::ComboBox::from_id_salt("prod_mode").width(70.0).selected_text(if st.ivati { "Ivati" } else { "Netti" }).show_ui(ui, |ui| {
             ui.selectable_value(&mut st.ivati, false, "Netti");
             ui.selectable_value(&mut st.ivati, true, "Ivati");
         });
+        theme::room_for(ui, 138.0);
         egui::ComboBox::from_id_salt("prod_list").width(130.0).selected_text(&sel_name).show_ui(ui, |ui| {
             ui.selectable_value(&mut st.list_sel, None, &base_name);
             for l in lists.iter().filter(|l| l.active) {

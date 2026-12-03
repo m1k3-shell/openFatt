@@ -303,7 +303,9 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
         });
     let h = ui.available_height() - 4.0;
     st.moves_grid.version = st.moves.version;
-    st.moves_grid.show(ui, cx.store, &cols, &moves_rc, |r| r.0.id, h, false, 22.0);
+    // in un riquadro suo: due tabelle nello stesso riquadro condividono le maniglie con cui si
+    // allargano le colonne, e trascinarne una muoveva anche l'altra
+    ui.push_id("movimenti", |ui| st.moves_grid.show(ui, cx.store, &cols, &moves_rc, |r| r.0.id, h, false, 22.0));
     if let Some(d) = open_req.get() {
         cx.nav.push(Nav::OpenDocument(d));
     }
