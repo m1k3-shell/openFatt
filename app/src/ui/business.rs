@@ -82,7 +82,7 @@ fn recurring(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
             let tone = if !r.0.active { Tone::Neutral } else if r.0.next_date <= today { Tone::Warning } else { Tone::Positive };
             theme::pill(ui, state(&r.0), tone);
         }),
-        Col::text("act", "", 130.0, |_: &Row| String::new()).render(move |ui: &mut egui::Ui, r: &Row| {
+        Col::text("act", "", 160.0, |_: &Row| String::new()).render(move |ui: &mut egui::Ui, r: &Row| {
             if ui.small_button("Apri modello").clicked() {
                 open_ref.set(Some(r.0.template_id));
             }
