@@ -46,6 +46,14 @@ pub struct Alerts {
     current: Option<(PinRequest, Vec<PinnedNote>)>,
 }
 
+const SHOWING: &str = "nota_fissata_a_video";
+
+/// Una nota fissata è a video: gli altri avvisi aspettano che sia letta, per non averne due
+/// uno sopra l'altro.
+pub fn showing(ctx: &egui::Context, msgs: &Msgs) -> bool {
+    !msgs.pins.is_empty() || ctx.data(|d| d.get_temp(egui::Id::new(SHOWING))).unwrap_or(false)
+}
+
 impl Alerts {
     /// Accoda le cose appena aperte (una sola volta ciascuna).
     pub fn push(&mut self, reqs: Vec<PinRequest>) {
@@ -64,6 +72,12 @@ impl Alerts {
     }
 
     pub fn show(&mut self, ctx: &egui::Context, store: &Store, msgs: &mut Msgs) {
+        self.show_next(ctx, store, msgs);
+        let busy = self.current.is_some() || !self.queue.is_empty();
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new(SHOWING), busy));
+    }
+
+    fn show_next(&mut self, ctx: &egui::Context, store: &Store, msgs: &mut Msgs) {
         while self.current.is_none() && !self.queue.is_empty() {
             let r = self.queue.remove(0);
             match store.active_pinned_notes(r.entity, r.id) {
@@ -239,63 +253,7 @@ impl NotesDialog {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use eframe::egui::{epaint::Shape, pos2, vec2, Event, Pos2, Rect};
-
-    /// Posizione del testo indicato fra le forme disegnate.
-    fn find_text(shapes: &[Shape], text: &str) -> Option<Pos2> {
-        for s in shapes {
-            match s {
-                Shape::Text(t) if t.galley.text().contains(text) => return Some(t.pos + t.galley.rect.center().to_vec2()),
-                Shape::Vec(v) => {
-                    if let Some(p) = find_text(v, text) {
-                        return Some(p);
-                    }
-                }
-                _ => {}
-            }
-        }
-        None
-    }
-
-    /// Interfaccia senza finestra: si disegna, si legge cosa c'è e si clicca davvero.
-    struct Headless {
-        ctx: egui::Context,
-        shapes: Vec<Shape>,
-    }
-
-    impl Headless {
-        fn new() -> Self {
-            let ctx = egui::Context::default();
-            theme::install(&ctx);
-            Headless { ctx, shapes: Vec::new() }
-        }
-        fn frame(&mut self, events: Vec<Event>, draw: &mut dyn FnMut(&egui::Context)) {
-            let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0))), events, ..Default::default() };
-            let out = self.ctx.run(raw, |ctx| draw(ctx));
-            self.shapes = out.shapes.into_iter().map(|c| c.shape).collect();
-        }
-        fn settle(&mut self, draw: &mut dyn FnMut(&egui::Context)) {
-            // le finestre si ridimensionano e si ricentrano: si lasciano assestare
-            self.frame(vec![], draw);
-            self.frame(vec![], draw);
-        }
-        fn click(&mut self, text: &str, draw: &mut dyn FnMut(&egui::Context)) {
-            self.settle(draw);
-            let p = find_text(&self.shapes, text).unwrap_or_else(|| panic!("manca {}", text));
-            let btn = |pressed| Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
-            self.frame(vec![Event::PointerMoved(p)], draw);
-            self.frame(vec![btn(true)], draw);
-            self.frame(vec![btn(false)], draw);
-            self.settle(draw);
-        }
-        fn type_text(&mut self, text: &str, draw: &mut dyn FnMut(&egui::Context)) {
-            self.frame(vec![Event::Text(text.into())], draw);
-            self.settle(draw);
-        }
-        fn shows(&self, text: &str) -> bool {
-            find_text(&self.shapes, text).is_some()
-        }
-    }
+    use crate::ui::headless::Headless;
 
     #[test]
     fn avviso_ok_visionato_e_continua_segnalazione() {

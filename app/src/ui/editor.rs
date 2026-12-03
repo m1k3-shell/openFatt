@@ -46,6 +46,11 @@ pub struct Editor {
     /// Cliente bloccato o oltre il fido: avviso da confermare prima di emettere.
     credit_ask: Option<String>,
     credit_ok: bool,
+    /// Cliente di cui si sono già guardate le posizioni aperte, finestra che le mostra e
+    /// risposta «Ho visto».
+    pos_party: Option<i64>,
+    pos_open: bool,
+    pos_seen: bool,
 }
 
 /// Colonne facoltative delle righe, ricordate nell'archivio.
@@ -131,6 +136,9 @@ impl Editor {
             enasarco: None,
             credit_ask: None,
             credit_ok: false,
+            pos_party: None,
+            pos_open: false,
+            pos_seen: false,
         }
     }
 
@@ -362,12 +370,6 @@ impl Editor {
                 Err(e) => msgs.err(e.to_string()),
             }
         }
-        // cliente bloccato o oltre il fido
-        if changed_party && self.doc.kind.is_sale() && self.doc.status == DocStatus::Draft {
-            if let Ok(Some(w)) = store.credit_warning(&p, Decimal::ZERO, (self.doc.id != 0).then_some(self.doc.id)) {
-                msgs.warn(w);
-            }
-        }
         if self.doc.agent_id.is_none() && self.doc.kind.is_sale() {
             self.doc.agent_id = p.agent_id;
         }
@@ -393,6 +395,36 @@ impl Editor {
             let n = self.reprice_all(store);
             msgs.ok(format!("Prezzi di {} righe aggiornati secondo listino e condizioni di {}", n, self.doc.party.display_name()));
         }
+    }
+
+    /// Posizioni aperte del cliente di questa bozza. Guarda il documento e non la scelta del
+    /// cliente: così vale anche per quelli creati dalla scheda cliente, da un altro documento o
+    /// duplicati. Con arretrati apre l'avviso, una volta per documento.
+    fn positions(&mut self, ctx: &egui::Context, cx: &Ctx) -> Option<std::sync::Arc<openfatt_store::OpenPositions>> {
+        if !super::positions::relevant(self.doc.kind) || self.doc.status != DocStatus::Draft {
+            return None;
+        }
+        let party = self.doc.party_id?;
+        let mut pos = super::positions::of_party(ctx, cx.store, "documento", party, (self.doc.id != 0).then_some(self.doc.id));
+        // i DDT ripresi in questo documento si stanno fatturando adesso
+        let here = |d: &openfatt_store::PendingDdt| self.doc.lines.iter().any(|l| l.source_doc_id == Some(d.id));
+        if pos.to_invoice.iter().any(here) {
+            let mut p = (*pos).clone();
+            p.to_invoice.retain(|d| !here(d));
+            pos = std::sync::Arc::new(p);
+        }
+        // le bozze già viste non riaprono l'avviso ogni volta che si riprendono
+        let memory = egui::Id::new(("posizioni_viste", cx.store.path(), self.doc.id));
+        let known = self.doc.id != 0 && ctx.data(|d| d.get_temp::<i64>(memory)) == Some(party);
+        if self.pos_party != Some(party) {
+            self.pos_party = Some(party);
+            self.pos_seen = false;
+            self.pos_open = pos.urgent() && !known && self.lock.is_none();
+        }
+        if self.pos_seen && self.doc.id != 0 && !known {
+            ctx.data_mut(|d| d.insert_temp(memory, party));
+        }
+        Some(pos)
     }
 
     fn save(&mut self, cx: &mut Ctx) -> bool {
@@ -473,6 +505,17 @@ impl Editor {
             if let Ok(Some(w)) = cx.store.credit_warning(&live, amount, (self.doc.id != 0).then_some(self.doc.id)) {
                 self.credit_ask = Some(w);
                 return;
+            }
+            // merce in uscita verso chi ha insoluti o scadenze non pagate, se non lo si è già visto
+            if super::positions::ships(self.doc.kind) && !self.pos_seen {
+                let today = chrono::Local::now().date_naive();
+                if let Ok(pos) = cx.store.open_positions(&live, today, (self.doc.id != 0).then_some(self.doc.id)) {
+                    if pos.arrears() > Decimal::ZERO {
+                        self.pos_open = false;
+                        self.credit_ask = Some(format!("{}: {}", live.display_name(), pos.problems().join("; ")));
+                        return;
+                    }
+                }
             }
         }
         let frozen = self.in_batch || self.doc.due_dates.iter().any(|d| !d.paid.is_zero() || !d.writeoff.is_zero());
@@ -2402,6 +2445,16 @@ impl Editor {
         }
         self.payment_windows(ui.ctx(), cx);
         self.down_payment_window(ui.ctx(), cx);
+        let positions = self.positions(ui.ctx(), cx);
+        if let Some(pos) = positions.as_ref().filter(|_| self.pos_open && !super::pinned::showing(ui.ctx(), cx.msgs)) {
+            if let Some(a) = super::positions::window(ui.ctx(), &self.doc.party.display_name(), pos) {
+                self.pos_open = false;
+                self.pos_seen = true;
+                if let (super::positions::Answer::Card, Some(id)) = (a, self.doc.party_id) {
+                    super::quick::open(ui.ctx(), super::quick::Ref::Party(id));
+                }
+            }
+        }
         self.title_bar(ui, cx);
         if let super::linetools::LineAction::Changed = self.tools.show(ui.ctx(), cx.store, cx.msgs, &mut self.doc) {
             self.dirty = true;
@@ -2417,6 +2470,11 @@ impl Editor {
         }
         egui::TopBottomPanel::top("doc_head").show_separator_line(false).frame(egui::Frame::new().inner_margin(egui::Margin { left: 0, right: 0, top: 0, bottom: 4 })).show_inside(ui, |ui| {
             ui.add_enabled_ui(!locked, |ui| self.header_top(ui, cx));
+            if let Some(pos) = &positions {
+                if super::positions::band(ui, pos) {
+                    self.pos_open = true;
+                }
+            }
             if !internal {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;

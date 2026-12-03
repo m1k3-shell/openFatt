@@ -124,6 +124,9 @@ impl State {
             }
         }
         st.cash_given = Decimal::from(250);
+        // un cliente in ritardo con i pagamenti, per vedere anche l'avviso
+        let today = chrono::Local::now().date_naive();
+        st.party = store.parties(&Default::default()).unwrap_or_default().into_iter().find(|p| store.open_positions(p, today, None).is_ok_and(|x| x.urgent()));
         st
     }
 }
@@ -550,9 +553,10 @@ fn till(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
 /// Parte sinistra: campo del codice, categorie e tasselli degli articoli, tastierino.
 fn catalog(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, vats: &[VatCode]) {
     let t = theme::tint();
-    // pulsanti a destra, il campo del codice prende tutto lo spazio che resta (con una
-    // larghezza fissa, a finestra stretta finiva sopra i pulsanti)
+    // icona a sinistra, pulsanti a destra e il campo del codice in tutto lo spazio che resta
+    // (con una larghezza fissa, a finestra stretta finiva sopra i pulsanti)
     ui.horizontal(|ui| {
+        ui.label(RichText::new(icon::BARCODE).size(26.0).color(t.main));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.scope(|ui| {
                 theme::tool_visuals(ui);
@@ -572,7 +576,8 @@ fn catalog(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, vats: &[VatCode]) {
                 st.code.clear();
                 st.focus_code = true;
             }
-            let w = (ui.available_width() - 40.0).max(80.0);
+            // il margine interno del campo (10 + 10) è in più rispetto alla larghezza chiesta
+            let w = (ui.available_width() - 20.0).max(80.0);
             let hint = if w >= 420.0 { "Leggi il codice a barre o scrivi per cercare" } else { "Codice o ricerca" };
             let r = ui.add(egui::TextEdit::singleline(&mut st.code).desired_width(w).hint_text(hint).font(egui::TextStyle::Heading).margin(egui::vec2(10.0, 7.0))).on_hover_text("Leggi il codice a barre o scrivi per cercare: Invio aggiunge l'articolo");
             if st.focus_code {
@@ -582,7 +587,6 @@ fn catalog(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, vats: &[VatCode]) {
             if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !st.code.trim().is_empty() {
                 enter_code(cx, st, vats);
             }
-            ui.label(RichText::new(icon::BARCODE).size(26.0).color(t.main));
         });
     });
     ui.add_space(10.0);
@@ -605,6 +609,10 @@ fn catalog(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, vats: &[VatCode]) {
         st.cat = ALL.to_string();
     }
 
+    // a finestra stretta le categorie diventano un menu: accanto al tastierino non resterebbe
+    // spazio per gli articoli
+    let room = ui.available_width() - if st.touch { 262.0 } else { 0.0 };
+    let side_cats = room >= 190.0 + 170.0;
     if st.touch {
         egui::SidePanel::right("banco_tastierino")
             .resizable(false)
@@ -613,7 +621,7 @@ fn catalog(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, vats: &[VatCode]) {
             .frame(egui::Frame::new().inner_margin(egui::Margin { left: 12, ..Default::default() }))
             .show_inside(ui, |ui| keypad(ui, cx, st));
     }
-    if search.is_empty() && !cats.is_empty() {
+    if search.is_empty() && !cats.is_empty() && side_cats {
         egui::SidePanel::left("banco_categorie")
             .resizable(false)
             .exact_width(180.0)
@@ -636,6 +644,16 @@ fn catalog(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, vats: &[VatCode]) {
             });
     }
     egui::CentralPanel::default().frame(egui::Frame::new()).show_inside(ui, |ui| {
+        if search.is_empty() && !cats.is_empty() && !side_cats {
+            let shown = if st.cat == ALL { "Tutte le categorie" } else { st.cat.as_str() }.to_string();
+            egui::ComboBox::from_id_salt("banco_categoria").width((ui.available_width() - 8.0).max(60.0)).selected_text(shown).truncate().show_ui(ui, |ui| {
+                ui.selectable_value(&mut st.cat, ALL.to_string(), "Tutte le categorie");
+                for c in &cats {
+                    ui.selectable_value(&mut st.cat, c.clone(), c);
+                }
+            });
+            ui.add_space(4.0);
+        }
         let list: Vec<&Product> = if !search.is_empty() {
             found.iter().collect()
         } else {
@@ -659,7 +677,7 @@ fn catalog(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, vats: &[VatCode]) {
             let gap = 8.0;
             let avail = ui.available_width() - 4.0;
             let cols = ((avail + gap) / (150.0 + gap)).floor().max(1.0) as usize;
-            let w = (avail - gap * (cols as f32 - 1.0)) / cols as f32;
+            let w = ((avail - gap * (cols as f32 - 1.0)) / cols as f32).max(60.0);
             for row in list.chunks(cols).take(LIMIT.div_ceil(cols)) {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = gap;
@@ -917,6 +935,8 @@ fn bill(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, vats: &[VatCode]) {
                 for v in notes {
                     let r = ui.scope(|ui| {
                         theme::tool_visuals(ui);
+                        // nel pannello più stretto «100 €» con i margini normali allargava la riga
+                        ui.spacing_mut().button_padding.x = 2.0;
                         ui.add(egui::Button::new(RichText::new(format!("{} €", v)).size(15.0).family(theme::medium_family())).min_size(egui::vec2(w, 34.0)))
                     });
                     if r.inner.on_hover_text("Aggiunge la banconota ai contanti ricevuti").clicked() {
@@ -930,11 +950,13 @@ fn bill(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, vats: &[VatCode]) {
             });
             ui.add_space(6.0);
             ui.horizontal(|ui| {
+                // nel pannello più stretto i due campi da 90 non entrano
+                let w = if ui.available_width() < 390.0 { 80.0 } else { 90.0 };
                 ui.label("Contanti ricevuti");
-                widgets::dec_field(ui, "pos_cash", &mut st.cash_given, 90.0, 2);
+                widgets::dec_field(ui, "pos_cash", &mut st.cash_given, w, 2);
                 ui.add_space(6.0);
                 ui.label("Elettronico");
-                widgets::dec_field(ui, "pos_el", &mut st.electronic, 90.0, 2);
+                widgets::dec_field(ui, "pos_el", &mut st.electronic, w, 2);
             });
             ui.add_space(6.0);
             egui::Frame::new().fill(theme::RAISED).stroke(Stroke::new(1.0_f32, theme::BORDER)).corner_radius(8).inner_margin(egui::Margin::symmetric(14, 6)).show(ui, |ui| {
@@ -964,6 +986,13 @@ fn bill(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, vats: &[VatCode]) {
                     reprice_cart(cx.store, st);
                 }
             });
+            // solo quello che conviene sapere prima di consegnare la merce
+            if let Some(id) = st.party.as_ref().map(|p| p.id).filter(|id| *id != 0) {
+                let pos = super::positions::of_party(ui.ctx(), cx.store, "banco", id, None);
+                if pos.urgent() && super::positions::band(ui, &pos) {
+                    super::quick::open(ui.ctx(), super::quick::Ref::Party(id));
+                }
+            }
             let mut head = String::from("Carta o buono, lotteria, codice fiscale, reso");
             let set: Vec<&str> = [(!st.card_code.trim().is_empty(), "carta"), (!st.lottery_code.trim().is_empty(), "lotteria"), (!st.customer_tax_code.trim().is_empty(), "C.F."), (st.refund, "RESO")].iter().filter(|(on, _)| *on).map(|(_, s)| *s).collect();
             if !set.is_empty() {
@@ -1206,15 +1235,13 @@ fn line_editor(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, vats: &[VatCode]
         let l = &mut st.cart[i];
         ui.horizontal(|ui| {
             ui.label(RichText::new(icon::PENCIL_SIMPLE).size(16.0).color(t.main));
-            // spazio per i due pulsanti a icona (36 ciascuno) e le loro spaziature
-            let sp = ui.spacing().item_spacing.x;
-            ui.add(egui::TextEdit::singleline(&mut l.description).desired_width(ui.available_width() - 72.0 - 3.0 * sp));
-            if theme::icon_button(ui, icon::TRASH, "Togli la riga dallo scontrino").clicked() {
-                remove = true;
-            }
-            if theme::icon_button(ui, icon::X, "Chiudi").clicked() {
-                close = true;
-            }
+            // prima i pulsanti, da destra: la descrizione prende quello che resta (con una misura
+            // calcolata la riga era più larga del pannello e tagliava il bordo destro di tutto il resto)
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                close = theme::icon_button(ui, icon::X, "Chiudi").clicked();
+                remove = theme::icon_button(ui, icon::TRASH, "Togli la riga dallo scontrino").clicked();
+                ui.add(egui::TextEdit::singleline(&mut l.description).desired_width(f32::INFINITY));
+            });
         });
         ui.horizontal(|ui| {
             ui.label("Quantità");
