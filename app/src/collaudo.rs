@@ -417,7 +417,7 @@ fn collaudo_completo() {
     r.ok("Carte", "buono regalo speso in parte, saldo € 30");
     let json = r#"[{"id":9001,"number":"9001","currency":"EUR","date_created":"2026-11-01T10:00:00","billing":{"first_name":"Ada","last_name":"Lovelace","city":"Trento","email":"ada@example.com"},"line_items":[{"name":"Tavolo","sku":"TAV01","quantity":1,"total":"172.13","total_tax":"37.87"}]}]"#;
     let orders = openfatt_interop::shop::parse_woocommerce(json).unwrap();
-    let res = s.import_shop_orders(openfatt_interop::shop::ShopKind::WooCommerce, &orders).unwrap();
+    let res = s.import_shop_orders("negozio-1", "Negozio collaudo", &orders).unwrap();
     assert_eq!(res.created.len(), 1);
     r.ok("Negozio online", "ordine WooCommerce importato come ordine cliente");
 

@@ -10,6 +10,7 @@ pub mod cards;
 pub mod conservation;
 pub mod counter;
 pub mod deferred;
+pub mod donation;
 pub mod documents;
 pub mod editor;
 pub mod einvoices;

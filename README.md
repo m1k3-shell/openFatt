@@ -4,7 +4,7 @@
 
 Scritto in Rust, applicazione desktop nativa per Windows. Licenza **AGPL-3.0-or-later**.
 
-openFatt è gratuito e open source. Se ti è utile, puoi sostenerne lo sviluppo con una donazione su Ko-fi (il collegamento c'è anche nel programma: «Sostieni openFatt» in basso e in Opzioni):
+openFatt è gratuito e open source. Se ti è utile, puoi sostenerne lo sviluppo con una donazione su Ko-fi (il collegamento c'è anche nel programma: nell'invito che compare all'avvio, in «Sostieni openFatt» in basso e in Opzioni):
 
 [![ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/P4P02BM5IS)
 
@@ -145,7 +145,7 @@ openFatt è gratuito e open source. Se ti è utile, puoi sostenerne lo sviluppo 
 
 **Più utenti e negozi online**
 - Utenti con password e **permessi per area** (nessuno, lettura, modifica), registro delle operazioni firmato con l'utente, postazioni collegate, documento aperto altrove in sola lettura.
-- **WooCommerce** e **Shopify**: scarico degli ordini come ordini cliente, pubblicazione di prezzi e giacenze.
+- **Più negozi online** nello stesso archivio: **WooCommerce**, **Shopify**, **PrestaShop** e **Magento / Adobe Commerce**. Gli ordini diventano ordini cliente in bozza (tutte le pagine, mai due volte); su WooCommerce e Shopify si pubblicano anche gli articoli, aggiornando quelli già presenti con lo stesso codice. Quali piattaforme si possono collegare e perché: `docs/richieste-2026-12-14.md`.
 
 ## Dove sono i dati
 
@@ -234,7 +234,7 @@ Al primo avvio si crea un archivio vuoto oppure un **archivio dimostrativo** con
 
 ## Verifiche
 
-- **307 test automatici** (`cargo test --workspace`), tra cui gli esempi numerici dell'Elenco controlli SdI, la rilettura degli esempi ufficiali FatturaPA e delle notifiche SdI, il percorso completo sull'archivio dimostrativo, il ciclo SdI simulato con le notifiche ufficiali di esempio (scarto, mancata consegna, rifiuto della PA), la riconciliazione da estratti conto camt.053 sintetici.
+- **314 test automatici** (`cargo test --workspace`), tra cui gli esempi numerici dell'Elenco controlli SdI, la rilettura degli esempi ufficiali FatturaPA e delle notifiche SdI, il percorso completo sull'archivio dimostrativo, il ciclo SdI simulato con le notifiche ufficiali di esempio (scarto, mancata consegna, rifiuto della PA), la riconciliazione da estratti conto camt.053 sintetici.
 - **Collaudo completo** (`cargo test -p openfatt collaudo -- --nocapture`): percorre tutte le funzioni (righe speciali, valuta, dichiarazione d'intento, NSO, produzione, distinte bancarie, LIPE, agenti, statistiche, ricorrenti, carte, negozio online, utenti e blocchi, fine anno, conservazione, interscambio, copie di sicurezza) e salva i file prodotti in `target/collaudo` con un rapporto.
 - I file prodotti sono **validi contro gli schemi ufficiali**: fatture elettroniche (`tools/valida-xsd.ps1`, schema VFPR12 1.2.3), bonifici e SDD CBI (`tools/valida-cbi.ps1`), Comunicazione LIPE (`tools/valida-lipe.ps1`).
 - Codici a barre riletti con un decodificatore indipendente (ZXing); firme verificate con il validatore di .NET.
@@ -245,7 +245,7 @@ Al primo avvio si crea un archivio vuoto oppure un **archivio dimostrativo** con
 - Invio reale allo SdI e lettura di una casella PEC reale; invio email reale.
 - Firma con un certificato qualificato (le prove usano un certificato di test autofirmato, `crates/openfatt-sign/tests/data`).
 - Registratori telematici reali: i driver Epson e a modelli vanno collaudati sul modello in uso.
-- Caricamento delle distinte in un home banking reale, invio della LIPE all'Agenzia, ordini NSO reali da un intermediario PEPPOL, negozi WooCommerce/Shopify reali.
+- Caricamento delle distinte in un home banking reale, invio della LIPE all'Agenzia, ordini NSO reali da un intermediario PEPPOL, negozi WooCommerce, Shopify, PrestaShop e Magento reali (i collegamenti sono provati solo con risposte costruite sugli esempi della documentazione).
 - Più postazioni su una vera cartella di rete (provato con due connessioni sullo stesso file).
 - Importazione da Easyfatt su archivi reali diversi dai due dimostrativi e da versioni di Easyfatt con motore Firebird diverso dal 2.5.
 - Stampa dei moduli prestampati su una stampante e un modulo reali (va regolata la correzione dell'allineamento).
@@ -265,7 +265,7 @@ crates/openfatt-sign       firma digitale CAdES-BES (API di Windows)
 crates/openfatt-bank       Ri.Ba. CBI, SDD e bonifici SEPA in XML CBI
 crates/openfatt-pos        registratori telematici (INI, Epson XML, comandi a modelli, simulatore)
 crates/openfatt-pdf        stampe PDF, etichette, codici a barre
-crates/openfatt-interop    Easyfatt-XML, CSV, Excel, Metel, ordini NSO, WooCommerce/Shopify
+crates/openfatt-interop    Easyfatt-XML, CSV, Excel, Metel, ordini NSO, WooCommerce/Shopify/PrestaShop/Magento
 crates/openfatt-backup     copie di sicurezza verificate: disco, cartella cloud, WebDAV
 crates/openfatt-fbread     lettura in sola lettura degli archivi Firebird (lettore openfatt-easyfatt, 32 bit)
 app/                       applicazione desktop (egui)
@@ -280,7 +280,7 @@ openFatt è una **reimplementazione indipendente** («stanza pulita») delle fun
 | Fonte | Uso |
 |---|---|
 | Specifiche pubbliche dell'Agenzia delle Entrate (FatturaPA, SdI, LIPE) e del MEF (NSO) | formati, regole di calcolo e controlli |
-| Standard CBI, SEPA, Metel, UBL/PEPPOL, API pubbliche WooCommerce e Shopify | file e collegamenti |
+| Standard CBI, SEPA, Metel, UBL/PEPPOL, API pubbliche WooCommerce, Shopify, PrestaShop e Magento | file e collegamenti |
 | Formato pubblico Easyfatt-XML | importazione ed esportazione (interoperabilità) |
 | Interfaccia pubblica di Firebird e struttura dell'archivio letta dal catalogo del database | importazione dei propri dati da Easyfatt (interoperabilità, art. 64-quater L. 633/1941) |
 | Modello e istruzioni ufficiali IVA 2026 dell'Agenzia delle Entrate | prospetto della dichiarazione annuale |

@@ -70,21 +70,22 @@ pub struct Tint {
 /// Colori scelti dall'utente per le sezioni (finestra "Aspetto"); `None` = predefinito.
 static OVERRIDES: std::sync::RwLock<[Option<Color32>; 15]> = std::sync::RwLock::new([None; 15]);
 
-/// Dimensione della finestra del programma (aggiornata a ogni fotogramma): le finestre di
-/// dialogo la usano per non superarla.
-static SCREEN: std::sync::RwLock<(f32, f32)> = std::sync::RwLock::new((1920.0, 1080.0));
+// Dimensione della finestra del programma (aggiornata a ogni fotogramma): le finestre di
+// dialogo la usano per non superarla. È del thread che disegna (nel programma ce n'è uno
+// solo; nelle prove ognuna ha la sua finestra e non si disturbano a vicenda).
+thread_local! {
+    static SCREEN: std::cell::Cell<(f32, f32)> = const { std::cell::Cell::new((1920.0, 1080.0)) };
+}
 
 pub fn set_screen(size: Vec2) {
-    if let Ok(mut s) = SCREEN.write() {
-        *s = (size.x, size.y);
-    }
+    SCREEN.with(|s| s.set((size.x, size.y)));
 }
 
 /// Finestra di dialogo del programma. Sugli schermi grandi è una finestra normale; se lo
 /// schermo è basso o stretto non lo supera e il contenuto scorre al suo interno (altrimenti
 /// la parte in basso, con i pulsanti, finirebbe fuori dallo schermo).
 pub fn window<'a>(title: impl Into<egui::WidgetText>) -> egui::Window<'a> {
-    let (w, h) = SCREEN.read().map(|s| *s).unwrap_or((1920.0, 1080.0));
+    let (w, h) = SCREEN.with(|s| s.get());
     let small_h = h < 760.0;
     let small_w = w < 1100.0;
     // mai più grande dello schermo (al contenuto si aggiungono barra del titolo e margini)
