@@ -111,6 +111,8 @@ pub struct OpenFattApp {
     labels: ui::print::LabelDialog,
     mail_tx: Sender<MailJobResult>,
     mail_rx: Receiver<MailJobResult>,
+    /// Invito a sostenere il progetto, a ogni avvio finché non lo si chiude.
+    donation: bool,
 }
 
 impl OpenFattApp {
@@ -119,6 +121,9 @@ impl OpenFattApp {
         let mut app = Self::with_parts(AppConfig::load(), crate::updates::Checker::start(&cc.egui_ctx), crate::backups::Manager::load());
         crate::services::clean_temp_files();
         app.start_from_env();
+        // nei collaudi automatici che aprono una schermata precisa solo se chiesto
+        let screen = std::env::var("OPENFATT_SCREEN").ok();
+        app.donation = screen.as_deref() == Some("donazione") || !(cfg!(feature = "strumenti-prova") && screen.is_some());
         app
     }
 
@@ -179,6 +184,7 @@ impl OpenFattApp {
             labels: Default::default(),
             mail_tx,
             mail_rx,
+            donation: false,
         }
     }
 
@@ -1283,6 +1289,10 @@ impl OpenFattApp {
             self.pins.push(pins);
             self.pins.show(ctx, store, &mut self.msgs);
         }
+        // l'invito alla donazione aspetta l'accesso e le note fissate
+        if self.donation && !self.needs_login && !ui::pinned::showing(ctx, &self.msgs) && ui::donation::show(ctx) {
+            self.donation = false;
+        }
 
         // scorciatoie
         if self.store.is_some() {
@@ -1473,6 +1483,11 @@ mod tests_dimensioni {
             a.screen = Screen::Parties(PartyRole::Customer);
         }));
         add("Ricerca generale", Box::new(|a| a.search.text = "Rossi".into()));
+        add("Invito alla donazione", Box::new(|a| a.donation = true));
+        add("Negozi online con due negozi", Box::new(|a| {
+            ui::shop::demo_shops(a.store.as_ref().unwrap());
+            a.screen = Screen::Extra(Extra::Shop);
+        }));
         v.push(("Nuova versione disponibile".into(), Some("9.9.9"), go(Screen::Home)));
         v
     }
@@ -1487,6 +1502,37 @@ mod tests_dimensioni {
         if let Some(e) = &mut a.editor {
             e.set_tab_index(tab);
         }
+    }
+
+    /// L'invito a sostenere il progetto compare all'avvio (non sopra la richiesta di accesso)
+    /// e si chiude con il suo pulsante.
+    #[test]
+    fn invito_alla_donazione() {
+        let mut app = app_with(None);
+        app.donation = true;
+        app.needs_login = true;
+        let mut ui = ui::headless::Headless::new();
+        ui.settle(&mut |ctx| app.draw(ctx));
+        assert!(!ui.shows("Grazie di usare openFatt!"));
+        app.needs_login = false;
+        ui.settle(&mut |ctx| app.draw(ctx));
+        assert!(ui.shows("Grazie di usare openFatt!") && ui.shows("Fai una piccola donazione su Ko-fi"));
+        ui.click("Chiudi", &mut |ctx| app.draw(ctx));
+        assert!(!ui.shows("Grazie di usare openFatt!"));
+        assert!(!app.donation);
+        // nelle prove (e quindi senza avvio vero) non compare
+        let mut other = app_with(None);
+        ui.settle(&mut |ctx| other.draw(ctx));
+        assert!(!ui.shows("Grazie di usare openFatt!"));
+        // al primo avvio, senza archivio, compare sopra la schermata di benvenuto
+        let mut first = app_with(None);
+        first.store = None;
+        first.donation = true;
+        let mut ui = ui::headless::Headless::new();
+        ui.settle(&mut |ctx| first.draw(ctx));
+        assert!(ui.shows("Grazie di usare openFatt!"));
+        ui.click("Chiudi", &mut |ctx| first.draw(ctx));
+        assert!(!ui.shows("Grazie di usare openFatt!") && !first.donation);
     }
 
     /// Problemi di un fotogramma: contenuto oltre la finestra (tagliato) e scritte sovrapposte.
@@ -1535,7 +1581,7 @@ mod tests_dimensioni {
     }
 
     fn check(sizes: &[(f32, f32)]) -> Vec<String> {
-        // una prova alla volta: la misura dello schermo (theme::window) è del programma intero
+        // una prova alla volta (sono lunghe e disegnano centinaia di fotogrammi)
         static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
         let mut report = Vec::new();

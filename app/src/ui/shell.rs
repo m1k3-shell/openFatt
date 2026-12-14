@@ -495,7 +495,7 @@ pub fn tool_bar(ui: &mut Ui, store: &Store, recent: &[PathBuf], search: &mut Sea
                     if menu_item(ui, icon::GIFT, "Carte fedeltà e buoni", "") {
                         nav.push(Nav::Go(Screen::Extra(Extra::Cards)));
                     }
-                    if menu_item(ui, icon::STOREFRONT, "Negozio online", "") {
+                    if menu_item(ui, icon::STOREFRONT, "Negozi online", "") {
                         nav.push(Nav::Go(Screen::Extra(Extra::Shop)));
                     }
                     if menu_item(ui, icon::CALENDAR_X, "Operazioni di fine anno", "") {
