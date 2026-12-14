@@ -6,7 +6,7 @@ use rust_decimal::Decimal;
 use openfatt_core::model::{DocKind, DocLine, DocStatus, Document, Party, PartyRole, Product, RelatedDoc, VatRef};
 use openfatt_interop::metel::MetelList;
 use openfatt_interop::nso::NsoOrder;
-use openfatt_interop::shop::{ShopKind, ShopOrder};
+use openfatt_interop::shop::ShopOrder;
 
 use crate::{PartyFilter, Result, Store, StoreError};
 
@@ -160,9 +160,20 @@ impl Store {
 
     /// Importa gli ordini del negozio online come ordini cliente in bozza (prezzi IVA
     /// inclusa). I clienti si riconoscono dall'email; gli ordini già importati si saltano.
-    pub fn import_shop_orders(&self, kind: ShopKind, orders: &[ShopOrder]) -> Result<ShopImport> {
+    /// Ordini già importati da un negozio (`link`: chiave del negozio, vedi
+    /// `import_shop_orders`), per non rileggerne i dettagli.
+    pub fn shop_orders_known(&self, link: &str) -> Result<std::collections::HashSet<String>> {
+        let mut st = self.conn().prepare("SELECT remote_id FROM shop_links WHERE shop = ?1 AND entity = 'order'")?;
+        let ids = st.query_map([link], |r| r.get::<_, String>(0))?.collect::<std::result::Result<_, _>>()?;
+        Ok(ids)
+    }
+
+    /// Ordini di un negozio online come ordini cliente in bozza, una volta sola ciascuno.
+    /// `link` distingue i negozi (due negozi WooCommerce possono avere lo stesso numero
+    /// d'ordine), `name` è il nome mostrato nei documenti e nei clienti nuovi.
+    pub fn import_shop_orders(&self, link: &str, name: &str, orders: &[ShopOrder]) -> Result<ShopImport> {
         let _g = self.need(crate::Area::Sales)?;
-        let shop = kind.label();
+        let shop = link;
         let mut res = ShopImport::default();
         for o in orders {
             let known: i64 = self.conn().query_row("SELECT COUNT(*) FROM shop_links WHERE shop = ?1 AND entity = 'order' AND remote_id = ?2", rusqlite::params![shop, o.id], |r| r.get(0))?;
@@ -192,7 +203,7 @@ impl Store {
                         country: if o.customer.country.is_empty() { "IT".into() } else { o.customer.country.clone() },
                         email: o.customer.email.clone(),
                         phone: o.customer.phone.clone(),
-                        notes: format!("Cliente del negozio online ({})", shop),
+                        notes: format!("Cliente del negozio online ({})", name),
                         ..Default::default()
                     })?
                 }
@@ -202,7 +213,7 @@ impl Store {
             d.party_id = Some(party.id);
             d.party = party;
             d.prices_include_vat = true;
-            d.shop_order = format!("{} {}", shop, o.number);
+            d.shop_order = format!("{} {}", name, o.number);
             d.destination = o.shipping_address.clone();
             d.notes = [o.note.clone(), if o.payment_method.is_empty() { String::new() } else { format!("Pagamento: {}{}", o.payment_method, if o.paid { " (pagato)" } else { "" }) }].iter().filter(|x| !x.is_empty()).cloned().collect::<Vec<_>>().join("\n");
             if !o.currency.is_empty() && o.currency != "EUR" {
@@ -286,14 +297,20 @@ mod tests {
           "billing":{"first_name":"Luca","last_name":"Verdi","address_1":"Via Po 4","city":"Torino","postcode":"10121","country":"IT","email":"Luca@Example.com"},
           "line_items":[{"name":"Lampada da tavolo","sku":"LAM01","quantity":1,"total":"39.00","total_tax":"8.58"},{"name":"Altro","sku":"ZZZ","quantity":2,"total":"10.00","total_tax":"2.20"}]}]"#;
         let orders = openfatt_interop::shop::parse_woocommerce(json).unwrap();
-        let r = s.import_shop_orders(ShopKind::WooCommerce, &orders).unwrap();
+        let r = s.import_shop_orders("WooCommerce", "Negozio", &orders).unwrap();
         assert_eq!((r.created.len(), r.new_customers, r.unknown_skus.clone()), (1, 1, vec!["ZZZ".to_string()]));
         let d = s.document(r.created[0]).unwrap();
         assert!(d.prices_include_vat);
         assert_eq!(d.lines.len(), 3);
         let t = openfatt_core::calc::compute(&d).unwrap();
         assert_eq!(t.total, dec!(69.78));
-        let again = s.import_shop_orders(ShopKind::WooCommerce, &orders).unwrap();
+        let again = s.import_shop_orders("WooCommerce", "Negozio", &orders).unwrap();
         assert_eq!((again.created.len(), again.already), (0, 1));
+        assert_eq!(d.shop_order, "Negozio 727");
+        // lo stesso numero d'ordine da un secondo negozio è un altro ordine
+        assert!(s.shop_orders_known("WooCommerce").unwrap().contains("727"));
+        assert!(s.shop_orders_known("negozio-2").unwrap().is_empty());
+        let other = s.import_shop_orders("negozio-2", "Secondo negozio", &orders).unwrap();
+        assert_eq!((other.created.len(), other.already, other.new_customers), (1, 0, 0));
     }
 }

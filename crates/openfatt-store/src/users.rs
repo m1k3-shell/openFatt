@@ -104,7 +104,7 @@ pub(crate) fn setting_area(key: &str) -> Option<Area> {
         "vat" | "vat_inputs" | "chart_of_accounts" | "bank" | "enasarco" => Some(Area::Accounting),
         "base_list_name" => Some(Area::Registry),
         "loyalty" => Some(Area::Counter),
-        "shop" => Some(Area::Sales),
+        "shop" | "shops" => Some(Area::Sales),
         // registratore, PEC, email, firma, azienda, stampe, report programmati...
         _ => Some(Area::Settings),
     }
