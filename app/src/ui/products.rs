@@ -43,6 +43,9 @@ pub struct State {
     /// Note fissate: finestra aperta e ultimo articolo di cui si è mostrato l'avviso.
     pin_notes: Option<super::pinned::NotesDialog>,
     pin_seen: Option<i64>,
+    /// Codice a barre della scheda (pistola) e descrizione da attivare dopo la lettura.
+    barcode: super::barcode::Field,
+    focus_description: bool,
 }
 
 /// Prezzo di un listino nella scheda dell'articolo.
@@ -55,7 +58,7 @@ struct ListRow {
 
 impl Default for State {
     fn default() -> Self {
-        State { search: String::new(), selected: None, editing: None, confirm_delete: None, show_inactive: false, bulk_pct: Decimal::ZERO, bulk_open: false, grid: Grid::new("articoli"), multi: None, comp_search: String::new(), data: Default::default(), stock_cache: Default::default(), suppliers: Default::default(), attachments: None, photo: None, list_sel: None, ivati: false, list_prices: Default::default(), price_title: (String::new(), ""), panel: None, panel_dirty: false, panel_gen: 0, panel_tab: 0, panel_rows: Vec::new(), stock_info: Default::default(), pin_notes: None, pin_seen: None }
+        State { search: String::new(), selected: None, editing: None, confirm_delete: None, show_inactive: false, bulk_pct: Decimal::ZERO, bulk_open: false, grid: Grid::new("articoli"), multi: None, comp_search: String::new(), data: Default::default(), stock_cache: Default::default(), suppliers: Default::default(), attachments: None, photo: None, list_sel: None, ivati: false, list_prices: Default::default(), price_title: (String::new(), ""), panel: None, panel_dirty: false, panel_gen: 0, panel_tab: 0, panel_rows: Vec::new(), stock_info: Default::default(), pin_notes: None, pin_seen: None, barcode: Default::default(), focus_description: false }
     }
 }
 
@@ -145,6 +148,72 @@ fn combo_text(ui: &mut egui::Ui, id: &str, v: &mut String, options: &[String], w
         });
     });
     changed
+}
+
+/// Scheda di un articolo nuovo, con il campo del codice a barre pronto per la pistola.
+fn new_article(st: &mut State, vats: &[openfatt_core::model::VatCode], barcode: String) {
+    let filled = !barcode.is_empty();
+    st.panel = Some(Product { vat_id: vats.iter().find(|v| v.code == "22").map(|v| v.id), manage_stock: true, barcode, ..Default::default() });
+    st.panel_dirty = true;
+    st.panel_tab = 0;
+    st.panel_rows.clear();
+    st.selected = None;
+    st.grid.selected.clear();
+    st.barcode.focus = !filled;
+    st.focus_description = filled;
+}
+
+/// Invio nella ricerca (scritta o letta con la pistola): il codice a barre o il codice
+/// dell'articolo lo apre; un solo articolo trovato si apre; un codice numerico che non c'è
+/// apre un articolo nuovo con quel codice a barre.
+fn on_search_enter(cx: &mut Ctx, st: &mut State, vats: &[openfatt_core::model::VatCode], found: &[i64]) {
+    let code = st.search.trim().to_string();
+    let new_unsaved = st.panel.as_ref().is_some_and(|p| p.id == 0);
+    let open = |st: &mut State, id: i64| {
+        st.selected = Some(id);
+        st.grid.select_only(id);
+    };
+    if let Ok(Some(hit)) = cx.store.find_scanned(&code) {
+        if new_unsaved {
+            cx.msgs.warn(format!("{} è già l'articolo {} {}: prima salva o annulla l'articolo nuovo", code, hit.product.code, hit.product.description));
+            return;
+        }
+        st.search.clear();
+        open(st, hit.product.id);
+        return;
+    }
+    match found {
+        [id] if !new_unsaved => open(st, *id),
+        // solo un codice numerico come quelli delle etichette (EAN, UPC, GTIN): una parola
+        // scritta male non deve diventare un articolo
+        [] if (6..=14).contains(&code.len()) && code.bytes().all(|b| b.is_ascii_digit()) => {
+            match st.panel.as_mut().filter(|p| p.id == 0) {
+                // articolo nuovo ancora senza codice a barre: il codice letto è il suo
+                Some(p) if p.barcode.trim().is_empty() => {
+                    p.barcode = code.clone();
+                    st.panel_dirty = true;
+                    cx.msgs.ok(format!("Codice a barre {} nell'articolo nuovo", code));
+                }
+                Some(_) => {
+                    cx.msgs.warn("Prima salva o annulla l'articolo nuovo");
+                    return;
+                }
+                None => {
+                    if st.panel_dirty {
+                        if let Some(p) = st.panel.clone() {
+                            if save_panel(cx, &p, &mut st.panel_rows).is_none() {
+                                return;
+                            }
+                        }
+                    }
+                    new_article(st, vats, code.clone());
+                    cx.msgs.ok(format!("Nessun articolo con codice {}: nuovo articolo con questo codice a barre", code));
+                }
+            }
+            st.search.clear();
+        }
+        _ => {}
+    }
 }
 
 /// Scheda a destra dell'elenco: si modifica direttamente e si salva da sola
@@ -242,8 +311,25 @@ fn side_panel(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, vats: &[openfatt_
                     lab(ui, "Cod. prodotto");
                     changed |= ui.add(egui::TextEdit::singleline(&mut p.code).hint_text("automatico").desired_width(w)).changed();
                     ui.end_row();
+                    lab(ui, "Cod. a barre");
+                    let r = super::barcode::field(ui, &mut p.barcode, w, &mut st.barcode);
+                    changed |= r.changed();
+                    // Invio del lettore: si passa alla descrizione se è ancora da scrivere
+                    if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && p.description.trim().is_empty() {
+                        st.focus_description = true;
+                    }
+                    let focused = r.has_focus();
+                    ui.end_row();
+                    ui.label("");
+                    super::barcode::status(ui, cx.store, &p.barcode, p.id, focused, &mut st.barcode);
+                    ui.end_row();
                     lab(ui, "Descrizione");
-                    changed |= ui.add(egui::TextEdit::multiline(&mut p.description).desired_rows(3).desired_width(w)).changed();
+                    let r = ui.add(egui::TextEdit::multiline(&mut p.description).desired_rows(3).desired_width(w));
+                    changed |= r.changed();
+                    if st.focus_description {
+                        r.request_focus();
+                        st.focus_description = false;
+                    }
                     ui.end_row();
                     lab(ui, "Tipologia");
                     let current = if p.is_service { 2 } else if p.manage_stock { 0 } else { 1 };
@@ -415,9 +501,6 @@ fn side_panel(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, vats: &[openfatt_
                 egui::Grid::new("pr_car").num_columns(2).spacing([6.0, 4.0]).min_col_width(92.0).show(ui, |ui| {
                     lab(ui, "Produttore");
                     changed |= ui.add(egui::TextEdit::singleline(&mut p.producer).desired_width(w)).changed();
-                    ui.end_row();
-                    lab(ui, "Cod. a barre");
-                    changed |= ui.add(egui::TextEdit::singleline(&mut p.barcode).desired_width(w)).changed();
                     ui.end_row();
                     lab(ui, "Sito web");
                     changed |= ui.add(egui::TextEdit::singleline(&mut p.url).desired_width(w)).changed();
@@ -999,9 +1082,11 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
         Col::text("tracking", "Tracciabilità", 110.0, |p: &Product| p.tracking.label().to_string()).hidden().group(),
     ];
     let n_voci = format!("{} voci", list.len());
+    let mut search_enter = false;
     theme::title_row(ui, &[], "Prodotti", Some(theme::subline(&[(&n_voci, false)])), |ui| {
         st.grid.toolbar(ui, cx.store, cx.msgs, &cols, list, "Articoli");
-        ui.add(egui::TextEdit::singleline(&mut st.search).hint_text(format!("{}  Cerca codice, descrizione, barcode", icon::MAGNIFYING_GLASS)).desired_width(230.0));
+        let r = ui.add(egui::TextEdit::singleline(&mut st.search).hint_text(format!("{}  Cerca codice, descrizione, barcode", icon::MAGNIFYING_GLASS)).desired_width(230.0)).on_hover_text("Si può leggere anche il codice a barre con la pistola: Invio apre l'articolo; un codice numerico che non c'è crea un articolo nuovo con quel codice");
+        search_enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !st.search.trim().is_empty();
         ui.checkbox(&mut st.show_inactive, "non attivi");
         theme::room_for(ui, 78.0);
         egui::ComboBox::from_id_salt("prod_mode").width(70.0).selected_text(if st.ivati { "Ivati" } else { "Netti" }).show_ui(ui, |ui| {
@@ -1019,12 +1104,7 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
         egui::menu::menu_custom_button(ui, theme::button_widget(icon::PLUS, "Nuovo"), |ui| {
             if ui.button("Articolo").clicked() {
                 ui.close_menu();
-                st.panel = Some(Product { vat_id: vats.iter().find(|v| v.code == "22").map(|v| v.id), manage_stock: true, ..Default::default() });
-                st.panel_dirty = true;
-                st.panel_tab = 0;
-                st.panel_rows.clear();
-                st.selected = None;
-                st.grid.selected.clear();
+                new_article(st, &vats, String::new());
             }
             if ui.button("Servizio").clicked() {
                 ui.close_menu();
@@ -1081,6 +1161,11 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
             }
         });
     });
+    if search_enter {
+        // la pistola batte il codice e l'Invio insieme: l'elenco si rilegge con il codice letto
+        let ids: Vec<i64> = cx.store.products(&st.search, st.show_inactive).unwrap_or_default().iter().map(|p| p.id).collect();
+        on_search_enter(cx, st, &vats, &ids);
+    }
     egui::SidePanel::right("product_panel").resizable(false).exact_width(452.0).frame(egui::Frame::new().fill(theme::SURFACE).inner_margin(8)).show_inside(ui, |ui| theme::contained(ui, |ui| side_panel(ui, cx, st, &vats, &lists, &base_name, &stock_rc)));
     egui::CentralPanel::default().frame(egui::Frame::new().fill(theme::SURFACE)).show_inside(ui, |ui| {
         let avail = ui.available_height();
@@ -1213,4 +1298,113 @@ pub fn load_texture_full(ctx: &egui::Context, bytes: &[u8]) -> Option<egui::Text
     let img = img.to_rgba8();
     let ci = egui::ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw());
     Some(ctx.load_texture(format!("sfondo-{}", bytes.len()), ci, egui::TextureOptions::LINEAR))
+}
+
+
+#[cfg(any(test, feature = "strumenti-prova"))]
+pub(crate) fn with_new_article(store: &openfatt_store::Store, barcode: &str) -> State {
+    let mut st = State::default();
+    new_article(&mut st, &store.vat_codes().unwrap_or_default(), barcode.to_string());
+    st
+}
+
+#[cfg(test)]
+mod tests_lettore {
+    use super::*;
+    use crate::ui::headless::Headless;
+    use crate::ui::Msgs;
+
+    const EAN: &str = "8001234567897";
+
+    struct Bench {
+        store: openfatt_store::Store,
+        ui: Headless,
+        msgs: Msgs,
+        nav: Vec<super::super::Nav>,
+        st: State,
+    }
+
+    impl Bench {
+        fn new() -> Self {
+            Bench { store: openfatt_store::Store::open_in_memory().unwrap(), ui: Headless::new(), msgs: Msgs::default(), nav: Vec::new(), st: State::default() }
+        }
+        fn run(&mut self, what: &str, arg: &str) {
+            let (store, msgs, nav, st) = (&self.store, &mut self.msgs, &mut self.nav, &mut self.st);
+            let mut draw = |x: &egui::Context| {
+                egui::CentralPanel::default().show(x, |ui| show(ui, &mut Ctx { store, msgs: &mut *msgs, nav: &mut *nav }, &mut *st));
+            };
+            match what {
+                "scan" => self.ui.scan(arg, &mut draw),
+                "type" => self.ui.type_text(arg, &mut draw),
+                "click" => self.ui.click(arg, &mut draw),
+                _ => self.ui.settle(&mut draw),
+            }
+        }
+        fn panel(&self) -> &Product {
+            self.st.panel.as_ref().expect("scheda aperta")
+        }
+    }
+
+    /// Articolo nuovo: il campo del codice a barre è pronto, il codice letto con la pistola ci
+    /// entra e il suo Invio non salva né chiude l'articolo, ma passa alla descrizione.
+    #[test]
+    fn nuovo_articolo_con_la_pistola() {
+        let mut b = Bench::new();
+        b.st = with_new_article(&b.store, "");
+        b.run("settle", "");
+        assert!(b.ui.shows("Pronto: spara il codice con la pistola"));
+        b.run("scan", EAN);
+        assert_eq!(b.panel().barcode, EAN);
+        assert_eq!(b.panel().id, 0, "l'Invio del lettore non deve salvare");
+        assert!(b.st.panel_dirty);
+        assert!(b.store.products("", true).unwrap().is_empty());
+        assert!(b.ui.shows("EAN-13 valido"));
+        // dopo la lettura si scrive subito la descrizione
+        b.run("type", "Colla vinilica");
+        assert_eq!(b.panel().description, "Colla vinilica");
+        b.run("click", "Salva");
+        let saved = b.store.product_by_code(EAN).unwrap().expect("articolo salvato col codice a barre");
+        assert_eq!(saved.description, "Colla vinilica");
+
+        // un secondo articolo con lo stesso codice: avviso subito, non al salvataggio
+        b.st = with_new_article(&b.store, "");
+        b.run("settle", "");
+        b.run("scan", EAN);
+        assert!(b.ui.shows(&format!("Già usato da {} Colla vinilica", saved.code)));
+        // una lettura sbagliata
+        b.st = with_new_article(&b.store, "");
+        b.run("settle", "");
+        b.run("scan", "8001234567896");
+        assert!(b.ui.shows("Cifra di controllo sbagliata"));
+    }
+
+    /// Ricerca dei prodotti letta con la pistola: il codice noto apre l'articolo, quello che
+    /// non c'è apre un articolo nuovo con quel codice a barre.
+    #[test]
+    fn ricerca_con_la_pistola() {
+        let mut b = Bench::new();
+        let lamp = b.store.save_product(&Product { code: "LAM01".into(), description: "Lampada".into(), barcode: EAN.into(), ..Default::default() }).unwrap();
+        b.store.save_product(&Product { code: "SED01".into(), description: "Sedia".into(), ..Default::default() }).unwrap();
+        b.run("click", "Cerca codice, descrizione, barcode");
+        b.run("scan", EAN);
+        assert_eq!(b.st.selected, Some(lamp.id));
+        assert_eq!(b.panel().id, lamp.id);
+        assert!(b.st.search.is_empty());
+        // codice sconosciuto: articolo nuovo con il codice già scritto, pronto per la descrizione
+        b.run("click", "Cerca codice, descrizione, barcode");
+        b.run("scan", "96385074");
+        assert_eq!((b.panel().id, b.panel().barcode.as_str()), (0, "96385074"));
+        b.run("type", "Cacciavite");
+        assert_eq!(b.panel().description, "Cacciavite");
+        // una parola scritta a mano che trova un solo articolo lo apre
+        b.st = State::default();
+        b.run("click", "Cerca codice, descrizione, barcode");
+        b.run("scan", "Sedia");
+        assert_eq!(b.panel().code, "SED01");
+        // una parola scritta male non crea un articolo
+        b.st = State::default();
+        b.run("click", "Cerca codice, descrizione, barcode");
+        b.run("scan", "Sediaa");
+        assert!(b.st.panel.is_none() && b.st.search == "Sediaa");
+    }
 }

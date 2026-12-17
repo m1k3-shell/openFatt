@@ -125,7 +125,7 @@ impl Store {
                     if it.is_cancelled() {
                         p.active = false;
                     }
-                    if p.barcode.is_empty() && !it.ean.is_empty() {
+                    if p.barcode.is_empty() && !it.ean.is_empty() && self.barcode_owner(&it.ean, p.id)?.is_none() {
                         p.barcode = it.ean.clone();
                     }
                     p.supplier_id = p.supplier_id.or(supplier_id);
@@ -142,7 +142,7 @@ impl Store {
                         price: it.public_price,
                         cost,
                         vat_id: vat.vat_id,
-                        barcode: it.ean.clone(),
+                        barcode: if self.barcode_owner(&it.ean, 0)?.is_none() { it.ean.clone() } else { String::new() },
                         supplier_id,
                         supplier_code: it.code.clone(),
                         pack_size: if it.box_qty > Decimal::ONE { it.box_qty } else { Decimal::ZERO },

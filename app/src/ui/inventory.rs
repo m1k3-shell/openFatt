@@ -39,6 +39,10 @@ pub struct State {
     confirm_delete: bool,
     adding: Option<(Option<i64>, String, String, String, Decimal)>,
     focus_scan: bool,
+    /// Inventario per cui il campo del lettore è già stato reso pronto.
+    scan_session: Option<i64>,
+    /// Codice letto che non è in anagrafica.
+    unknown: Option<super::barcode::Unknown>,
 }
 
 impl Default for State {
@@ -61,6 +65,8 @@ impl Default for State {
             confirm_delete: false,
             adding: None,
             focus_scan: false,
+            scan_session: None,
+            unknown: None,
         }
     }
 }
@@ -283,9 +289,60 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
     });
 }
 
+/// Riga letta con la pistola, come conferma.
+fn scanned_text(l: &InventoryLine) -> String {
+    format!(
+        "{} {} {} → contati {}",
+        l.code,
+        l.description,
+        [l.variant.as_str(), l.lot.as_str(), l.serial.as_str()].iter().filter(|x| !x.is_empty()).cloned().collect::<Vec<_>>().join(" "),
+        fmt_it_trim(l.counted.unwrap_or_default(), 0, 3)
+    )
+}
+
+/// Codice letto in inventario: si conta; se non è in anagrafica si apre la finestra per
+/// creare l'articolo o assegnare il codice a uno esistente.
+fn read_code(cx: &mut Ctx, st: &mut State, session: i64, code: &str) {
+    let code = code.trim().to_string();
+    match cx.store.inventory_scan(session, &code, st.scan_qty) {
+        Ok(l) => st.last_scan = Some(scanned_text(&l)),
+        Err(openfatt_store::StoreError::NotFound(_)) if cx.store.find_scanned(&code).ok().flatten().is_none() => {
+            super::barcode::beep_error();
+            st.last_scan = None;
+            st.unknown = Some(super::barcode::Unknown::new(cx.store, &code, st.scan_qty));
+        }
+        Err(e) => {
+            super::barcode::beep_error();
+            cx.msgs.warn(e.to_string());
+        }
+    }
+}
+
 fn session_view(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, s: &openfatt_store::InventorySession) {
     let open = s.status == InventoryStatus::Open;
     add_line_window(ui, cx, st, s.id);
+    // codice sconosciuto: sistemato il codice (articolo nuovo o assegnato), la lettura si conta
+    if let Some(u) = st.unknown.as_mut().filter(|_| open) {
+        match u.show(ui.ctx(), cx.store, cx.msgs) {
+            Some(Some(p)) => {
+                let (code, qty) = (u.code.clone(), u.qty);
+                st.unknown = None;
+                match cx.store.inventory_scan(s.id, &code, qty) {
+                    Ok(l) => {
+                        cx.msgs.ok(format!("Codice {} assegnato a {} {}", code, p.code, p.description));
+                        st.last_scan = Some(scanned_text(&l));
+                    }
+                    Err(e) => cx.msgs.warn(e.to_string()),
+                }
+                st.focus_scan = true;
+            }
+            Some(None) => {
+                st.unknown = None;
+                st.focus_scan = true;
+            }
+            None => {}
+        }
+    }
     let lines = cx.store.inventory_lines(s.id).unwrap_or_default();
     let totals = cx.store.inventory_totals(s.id).unwrap_or_default();
 
@@ -434,35 +491,33 @@ fn session_view(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, s: &openfatt_st
         ui.label(format!("Valore inventario al costo € {}", eur(totals.stock_value)));
     });
 
-    // lettore di codici a barre
+    // lettore di codici a barre (pistola): il campo è pronto appena si apre l'inventario e
+    // torna pronto dopo ogni lettura
     if open {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Conteggio con lettore").strong());
-            let r = ui.add(egui::TextEdit::singleline(&mut st.scan).desired_width(220.0).hint_text("leggi codice a barre o seriale"));
-            if st.focus_scan {
+        if st.scan_session != Some(s.id) {
+            st.scan_session = Some(s.id);
+            st.focus_scan = true;
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(format!("{}  Conteggio con lettore", super::theme::icon::BARCODE)).strong());
+            let r = ui.add(egui::TextEdit::singleline(&mut st.scan).desired_width(220.0).hint_text("spara il codice a barre o il seriale"));
+            if st.focus_scan && st.unknown.is_none() {
                 r.request_focus();
                 st.focus_scan = false;
             }
             ui.label("quantità per lettura");
             widgets::dec_field(ui, "scan_qty", &mut st.scan_qty, 50.0, 3);
             if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !st.scan.trim().is_empty() {
-                match cx.store.inventory_scan(s.id, &st.scan, st.scan_qty) {
-                    Ok(l) => {
-                        st.last_scan = Some(format!(
-                            "{} {} {} → contati {}",
-                            l.code,
-                            l.description,
-                            [l.variant.as_str(), l.lot.as_str(), l.serial.as_str()].iter().filter(|x| !x.is_empty()).cloned().collect::<Vec<_>>().join(" "),
-                            fmt_it_trim(l.counted.unwrap_or_default(), 0, 3)
-                        ))
-                    }
-                    Err(e) => cx.msgs.warn(e.to_string()),
-                }
-                st.scan.clear();
+                let code = std::mem::take(&mut st.scan);
+                read_code(cx, st, s.id, &code);
                 st.focus_scan = true;
             }
             if let Some(l) = &st.last_scan {
                 ui.label(RichText::new(l).color(GREEN));
+            } else if r.has_focus() {
+                ui.label(RichText::new("Pronto: spara il codice con la pistola").color(GREEN));
+            } else {
+                ui.label(RichText::new("Clicca nel campo per leggere con la pistola").color(GRAY));
             }
         });
     }
@@ -579,10 +634,90 @@ pub fn cli(action: &str, archive: &str, number: &str, file: &str) -> Result<Stri
     }
 }
 
+#[cfg(any(test, feature = "strumenti-prova"))]
+impl State {
+    /// Inventario più recente con un codice letto sconosciuto (catture e prove delle dimensioni).
+    pub fn with_unknown(store: &openfatt_store::Store, code: &str, assign: bool) -> Self {
+        let mut st = State::latest(store);
+        let mut u = super::barcode::Unknown::new(store, code, Decimal::ONE);
+        if assign {
+            u = u.assigning("Sedia");
+        }
+        st.unknown = Some(u);
+        st
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use openfatt_core::dec;
+
+    fn draw(store: &openfatt_store::Store, ui: &mut crate::ui::headless::Headless, st: &mut State, msgs: &mut crate::ui::Msgs, what: &str, arg: &str) {
+        let mut nav = Vec::new();
+        let mut d = |x: &egui::Context| {
+            egui::CentralPanel::default().show(x, |ui| show(ui, &mut Ctx { store, msgs: &mut *msgs, nav: &mut nav }, &mut *st));
+        };
+        match what {
+            "scan" => ui.scan(arg, &mut d),
+            "type" => ui.type_text(arg, &mut d),
+            "click" => ui.click(arg, &mut d),
+            _ => ui.settle(&mut d),
+        }
+    }
+
+    /// Inventario con la pistola: il campo è pronto, ogni lettura conta; un codice che non è
+    /// in anagrafica si trasforma in un articolo nuovo o si assegna a uno esistente, e conta.
+    #[test]
+    fn inventario_con_la_pistola() {
+        let s = openfatt_store::Store::open_in_memory().unwrap();
+        let sedia = s.save_product(&openfatt_core::model::Product { code: "SED01".into(), description: "Sedia".into(), barcode: "96385074".into(), ..Default::default() }).unwrap();
+        s.save_product(&openfatt_core::model::Product { code: "TAV01".into(), description: "Tavolo".into(), ..Default::default() }).unwrap();
+        let sid = s.create_inventory(chrono::Local::now().date_naive(), "", "Prova", None).unwrap();
+        let (mut ui, mut st, mut msgs) = (crate::ui::headless::Headless::new(), State::latest(&s), crate::ui::Msgs::default());
+        let counted = |code: &str| s.inventory_lines(sid).unwrap().into_iter().find(|l| l.code == code).and_then(|l| l.counted);
+        draw(&s, &mut ui, &mut st, &mut msgs, "settle", "");
+        assert!(ui.shows("Pronto: spara il codice con la pistola"));
+        // codice noto: si conta, due letture fanno 2
+        draw(&s, &mut ui, &mut st, &mut msgs, "scan", "96385074");
+        draw(&s, &mut ui, &mut st, &mut msgs, "scan", "96385074");
+        assert_eq!(counted("SED01"), Some(dec!(2)));
+        assert!(ui.shows("SED01 Sedia") && ui.shows("contati 2"));
+        // codice sconosciuto: articolo nuovo, contato 1
+        draw(&s, &mut ui, &mut st, &mut msgs, "scan", "8001234567897");
+        assert!(ui.shows("Codice a barre sconosciuto") && st.unknown.is_some());
+        draw(&s, &mut ui, &mut st, &mut msgs, "type", "Colla vinilica");
+        draw(&s, &mut ui, &mut st, &mut msgs, "click", "Crea l'articolo");
+        assert!(st.unknown.is_none());
+        let colla = s.product_by_code("8001234567897").unwrap().expect("articolo creato");
+        assert_eq!((colla.description.as_str(), colla.manage_stock), ("Colla vinilica", true));
+        assert_eq!(counted(&colla.code), Some(dec!(1)));
+        // la lettura seguente lo trova già
+        draw(&s, &mut ui, &mut st, &mut msgs, "scan", "8001234567897");
+        assert_eq!(counted(&colla.code), Some(dec!(2)));
+        // codice sconosciuto assegnato al tavolo, che non aveva codice a barre
+        draw(&s, &mut ui, &mut st, &mut msgs, "scan", "036000291452");
+        draw(&s, &mut ui, &mut st, &mut msgs, "click", "Assegna a un articolo esistente");
+        draw(&s, &mut ui, &mut st, &mut msgs, "type", "Tavolo");
+        draw(&s, &mut ui, &mut st, &mut msgs, "click", &format!("{}Assegna", super::super::theme::icon::LINK));
+        assert_eq!(s.product_by_code("TAV01").unwrap().unwrap().barcode, "036000291452");
+        assert_eq!(counted("TAV01"), Some(dec!(1)));
+        // un articolo che ha già un codice: si sostituisce solo dopo la conferma
+        draw(&s, &mut ui, &mut st, &mut msgs, "scan", "4006381333931");
+        draw(&s, &mut ui, &mut st, &mut msgs, "click", "Assegna a un articolo esistente");
+        draw(&s, &mut ui, &mut st, &mut msgs, "type", "Tavolo");
+        draw(&s, &mut ui, &mut st, &mut msgs, "click", "Sostituisci il codice");
+        assert!(ui.shows("Il codice 036000291452 di TAV01 sarà sostituito da 4006381333931"));
+        assert_eq!(s.product_by_code("TAV01").unwrap().unwrap().barcode, "036000291452");
+        draw(&s, &mut ui, &mut st, &mut msgs, "click", &format!("{}  Sostituisci", super::super::theme::icon::CHECK));
+        assert_eq!(s.product_by_code("TAV01").unwrap().unwrap().barcode, "4006381333931");
+        assert_eq!(counted("TAV01"), Some(dec!(2)));
+        // annullando non si conta niente
+        draw(&s, &mut ui, &mut st, &mut msgs, "scan", "5901234123457");
+        draw(&s, &mut ui, &mut st, &mut msgs, "click", "Annulla");
+        assert!(st.unknown.is_none() && s.product_by_code("5901234123457").unwrap().is_none());
+        assert_eq!(s.product(sedia.id).unwrap().unwrap().barcode, "96385074");
+    }
 
     /// Il caso segnalato: l'esportazione per l'aggiornamento in Excel deve contenere anche gli
     /// articoli a giacenza zero, e il file compilato deve rientrare aggiornando le giacenze.

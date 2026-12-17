@@ -25,6 +25,7 @@ enum Tab {
     Fe,
     Sign,
     Rt,
+    Scanner,
     Carriers,
     Users,
 }
@@ -51,6 +52,10 @@ pub struct State {
     carriers: Option<Vec<openfatt_core::model::Carrier>>,
     scales: Option<Vec<openfatt_core::scan::ScaleRule>>,
     gs1_sep: Option<String>,
+    /// Prova del lettore: campo e ultimo codice arrivato con l'Invio.
+    scan_test: String,
+    scan_result: Option<String>,
+    scan_focus: bool,
 }
 
 pub fn show(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
@@ -79,6 +84,9 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
         ui.selectable_value(&mut st.tab, Tab::Fe, "Fattura elettronica");
         ui.selectable_value(&mut st.tab, Tab::Sign, "Firma digitale");
         ui.selectable_value(&mut st.tab, Tab::Rt, "Registratore di cassa");
+        if ui.selectable_value(&mut st.tab, Tab::Scanner, "Lettore e bilance").clicked() {
+            st.scan_focus = true;
+        }
         ui.selectable_value(&mut st.tab, Tab::Carriers, "Vettori");
         ui.selectable_value(&mut st.tab, Tab::Users, "Dati, utenti e postazioni");
     });
@@ -98,10 +106,66 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
         Tab::Rt => {
             let cfg = st.rt.get_or_insert_with(|| super::counter::rt_config(cx.store));
             super::counter::settings_tab(ui, cx, cfg);
-            ui.add_space(12.0);
+        }
+        Tab::Scanner => {
+            scanner_test(ui, cx, st);
+            ui.add_space(14.0);
             scale_rules(ui, cx, st);
         }
     });
+}
+
+/// Lettore di codici a barre (pistola): come si collega e una prova che mostra esattamente
+/// cosa arriva al programma.
+fn scanner_test(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
+    use super::theme::icon;
+    ui.label(RichText::new(format!("{}  Lettore di codici a barre (pistola)", icon::BARCODE)).strong());
+    ui.add(egui::Label::new(RichText::new("Le pistole USB, senza fili o Bluetooth funzionano come una tastiera: si collegano al computer e non serve installare niente nel programma. Il lettore deve essere in modalità tastiera (USB HID, quella di fabbrica di quasi tutti i modelli) e mandare Invio dopo il codice. Si legge nei campi dei codici: scheda dell'articolo, ricerca dei prodotti, inventario, banco e righe dei documenti.").color(GRAY)).wrap());
+    ui.add_space(6.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Prova il lettore");
+        let r = ui.add(egui::TextEdit::singleline(&mut st.scan_test).desired_width(260.0).hint_text("clicca qui e spara un codice"));
+        if st.scan_focus {
+            r.request_focus();
+            st.scan_focus = false;
+        }
+        if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            st.scan_result = Some(std::mem::take(&mut st.scan_test));
+            st.scan_focus = true;
+        }
+        if r.has_focus() && st.scan_test.is_empty() {
+            ui.label(RichText::new("Pronto: spara un codice").color(super::widgets::GREEN));
+        }
+    });
+    if !st.scan_test.is_empty() {
+        ui.label(RichText::new("Il codice è arrivato ma senza Invio finale: se resta così, il lettore va impostato per mandare Invio (suffisso «CR» o «Enter» nel manuale del lettore).").color(super::widgets::ORANGE));
+    }
+    if let Some(code) = st.scan_result.clone() {
+        let ok = |t: String| RichText::new(format!("{}  {}", icon::CHECK, t)).color(super::widgets::GREEN);
+        let bad = |t: String| RichText::new(format!("{}  {}", icon::WARNING, t)).color(super::theme::NEGATIVE);
+        egui::Frame::new().fill(super::theme::SURFACE).corner_radius(6).inner_margin(8).show(ui, |ui| {
+            ui.label(RichText::new(format!("«{}»", code)).monospace().size(15.0));
+            ui.label(ok(format!("Arrivati {} caratteri e l'Invio finale: il lettore funziona", code.chars().count())));
+            match openfatt_core::scan::gtin_check(&code) {
+                Some(true) => {
+                    ui.label(ok(format!("{} con la cifra di controllo giusta", openfatt_core::scan::gtin_name(&code))));
+                }
+                Some(false) => {
+                    ui.label(bad("La cifra di controllo non torna: rileggi il codice, o controlla le cifre stampate sotto le barre".into()));
+                }
+                None => {}
+            }
+            match cx.store.find_scanned(&code) {
+                Ok(Some(hit)) => {
+                    ui.label(ok(format!("È l'articolo {} {}", hit.product.code, hit.product.description)));
+                }
+                _ => {
+                    ui.label(RichText::new("Nessun articolo ha questo codice: lo si può dare a un articolo nella sua scheda o leggendolo in inventario.").color(GRAY));
+                }
+            }
+        });
+    }
+    ui.add(egui::Label::new(RichText::new("Se arrivano lettere o simboli diversi da quelli stampati sotto il codice, il lettore usa un'altra tastiera: va impostato sulla tastiera italiana (codici di configurazione nel manuale del lettore).").small().color(GRAY)).wrap());
 }
 
 /// Etichette delle bilance (EAN-13 a uso interno con peso o prezzo) per il banco, i
@@ -659,6 +723,7 @@ impl State {
             ("Fattura elettronica", Tab::Fe),
             ("Firma", Tab::Sign),
             ("Registratore", Tab::Rt),
+            ("Lettore", Tab::Scanner),
             ("Vettori", Tab::Carriers),
             ("Utenti", Tab::Users),
         ]
@@ -686,6 +751,9 @@ impl State {
     pub fn on_rt_tab() -> Self {
         State { tab: Tab::Rt, ..Default::default() }
     }
+    pub fn on_scanner_tab() -> Self {
+        State { tab: Tab::Scanner, scan_focus: true, ..Default::default() }
+    }
     pub fn on_mail_tab() -> Self {
         State { tab: Tab::Mail, ..Default::default() }
     }
@@ -699,6 +767,30 @@ impl State {
 mod tests {
     use super::*;
     use crate::ui::headless;
+
+    /// Prova del lettore: mostra cosa è arrivato, se c'era l'Invio, la cifra di controllo e
+    /// l'articolo che ha quel codice.
+    #[test]
+    fn prova_del_lettore() {
+        let store = openfatt_store::Store::open_in_memory().unwrap();
+        store.save_product(&openfatt_core::model::Product { code: "COL01".into(), description: "Colla".into(), barcode: "8001234567897".into(), ..Default::default() }).unwrap();
+        let mut st = State::on_scanner_tab();
+        let mut msgs = crate::ui::Msgs::default();
+        let mut nav = Vec::new();
+        let mut ui = headless::Headless::new();
+        let mut draw = |x: &egui::Context| {
+            egui::CentralPanel::default().show(x, |ui| show(ui, &mut Ctx { store: &store, msgs: &mut msgs, nav: &mut nav }, &mut st));
+        };
+        ui.settle(&mut draw);
+        assert!(ui.shows("Pronto: spara un codice"));
+        ui.scan("8001234567897", &mut draw);
+        assert!(ui.shows("Arrivati 13 caratteri e l'Invio finale"));
+        assert!(ui.shows("EAN-13 con la cifra di controllo giusta"));
+        assert!(ui.shows("È l'articolo COL01 Colla"));
+        // un lettore che non manda l'Invio
+        ui.type_text("ABC-123", &mut draw);
+        assert!(ui.shows("senza Invio finale"));
+    }
 
     /// Schede e pulsanti delle Impostazioni non si sovrappongono a nessuna larghezza
     /// (un cliente li vedeva uno sopra l'altro con la finestra più stretta).
