@@ -5,6 +5,7 @@ pub mod appearance;
 pub mod agents;
 pub mod backup;
 pub mod bank;
+pub mod barcode;
 pub mod business;
 pub mod cards;
 pub mod conservation;

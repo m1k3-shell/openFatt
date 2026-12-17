@@ -370,6 +370,20 @@ impl OpenFattApp {
                         Some(Screen::Settings)
                     }
                     "strumenti" => Some(Screen::Tools),
+                    "lettore" => {
+                        app.settings = ui::settings::State::on_scanner_tab();
+                        Some(Screen::Settings)
+                    }
+                    #[cfg(feature = "strumenti-prova")]
+                    "articolo-letto" => {
+                        app.products = ui::products::with_new_article(app.store.as_ref().unwrap(), "8001234567897");
+                        Some(Screen::Products)
+                    }
+                    #[cfg(feature = "strumenti-prova")]
+                    x if x.starts_with("inventario-codice") => {
+                        app.inventory = ui::inventory::State::with_unknown(app.store.as_ref().unwrap(), "8001234567897", x.ends_with("assegna"));
+                        Some(Screen::Inventory)
+                    }
                     "aspetto" => {
                         app.appearance.open = true;
                         Some(Screen::Home)
@@ -1427,6 +1441,22 @@ mod tests_dimensioni {
         }
         add("Magazzino", go(Screen::Stock));
         add("Inventario", go(Screen::Inventory));
+        add("Inventario aperto", Box::new(|a| {
+            a.inventory = ui::inventory::State::latest(a.store.as_ref().unwrap());
+            a.screen = Screen::Inventory;
+        }));
+        add("Inventario: codice sconosciuto", Box::new(|a| {
+            a.inventory = ui::inventory::State::with_unknown(a.store.as_ref().unwrap(), "8001234567897", false);
+            a.screen = Screen::Inventory;
+        }));
+        add("Inventario: assegna il codice", Box::new(|a| {
+            a.inventory = ui::inventory::State::with_unknown(a.store.as_ref().unwrap(), "8001234567897", true);
+            a.screen = Screen::Inventory;
+        }));
+        add("Prodotti: nuovo articolo letto", Box::new(|a| {
+            a.products = ui::products::with_new_article(a.store.as_ref().unwrap(), "8001234567896");
+            a.screen = Screen::Products;
+        }));
         for (n, _) in ui::settings::State::every_tab() {
             add(&format!("Impostazioni {}", n), Box::new(move |a| {
                 a.settings = ui::settings::State::every_tab().into_iter().find(|(x, _)| *x == n).unwrap().1;
