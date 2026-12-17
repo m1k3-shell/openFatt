@@ -399,4 +399,43 @@ mod tests {
         other.variants = VariantSpec { values1: vec!["U".into()], barcodes: vec![VariantBarcode { variant: "U".into(), barcode: "2000000000015".into() }], ..Default::default() };
         assert!(s.save_product(&other).is_err());
     }
+
+    /// Il codice a barre principale non si ripete: né su un altro articolo né su una variante.
+    #[test]
+    fn codice_a_barre_principale_univoco() {
+        let s = Store::open_in_memory().unwrap();
+        let a = s.save_product(&Product { code: "A".into(), description: "Colla".into(), barcode: " 8001234567897 ".into(), ..Default::default() }).unwrap();
+        // spazi letti col codice tolti
+        assert_eq!(a.barcode, "8001234567897");
+        assert_eq!(s.barcode_owner("8001234567897", 0).unwrap().map(|p| p.id), Some(a.id));
+        assert!(s.barcode_owner("8001234567897", a.id).unwrap().is_none());
+        // un secondo articolo con lo stesso codice: rifiutato, col nome del primo
+        let e = s.save_product(&Product { code: "B".into(), description: "Altra colla".into(), barcode: "8001234567897".into(), ..Default::default() }).unwrap_err().to_string();
+        assert!(e.contains("A Colla"), "{}", e);
+        // e nemmeno uguale al codice di una variante di un altro articolo
+        let mut v = Product { code: "C".into(), description: "Maglia".into(), ..Default::default() };
+        v.variants = VariantSpec { values1: vec!["M".into()], barcodes: vec![VariantBarcode { variant: "M".into(), barcode: "2000000000015".into() }], ..Default::default() };
+        let v = s.save_product(&v).unwrap();
+        assert_eq!(s.barcode_owner("2000000000015", 0).unwrap().map(|p| p.id), Some(v.id));
+        // archivio di prima con due articoli con lo stesso codice: restano modificabili, ma il
+        // codice non si può dare a un terzo né cambiare in uno già usato
+        let x = s.save_product(&Product { code: "X1".into(), description: "Primo".into(), ..Default::default() }).unwrap();
+        let y = s.save_product(&Product { code: "Y1".into(), description: "Secondo".into(), ..Default::default() }).unwrap();
+        s.conn().execute("UPDATE products SET barcode = '4006381333931', data = json_set(data, '$.barcode', '4006381333931') WHERE id IN (?1, ?2)", rusqlite::params![x.id, y.id]).unwrap();
+        let mut x = s.product(x.id).unwrap().unwrap();
+        x.price = dec!(9);
+        let x = s.save_product(&x).expect("il prezzo si cambia anche con il codice doppio di prima");
+        assert_eq!((x.barcode.as_str(), x.price), ("4006381333931", dec!(9)));
+        assert!(s.set_product_barcode(y.id, "2000000000015").is_err());
+        assert!(s.save_product(&Product { code: "Z1".into(), description: "Terzo".into(), barcode: "4006381333931".into(), ..Default::default() }).is_err());
+        assert!(s.save_product(&Product { code: "D".into(), description: "Altra".into(), barcode: "2000000000015".into(), ..Default::default() }).is_err());
+        // l'articolo stesso si salva di nuovo senza problemi, e il codice si può spostare
+        s.save_product(&a).unwrap();
+        let b = s.save_product(&Product { code: "B".into(), description: "Altra colla".into(), ..Default::default() }).unwrap();
+        assert!(s.set_product_barcode(b.id, "8001234567897").is_err());
+        let a = s.set_product_barcode(a.id, "").unwrap();
+        assert_eq!(a.barcode, "");
+        assert_eq!(s.set_product_barcode(b.id, "8001234567897").unwrap().barcode, "8001234567897");
+        assert_eq!(s.find_scanned("8001234567897").unwrap().unwrap().product.id, b.id);
+    }
 }

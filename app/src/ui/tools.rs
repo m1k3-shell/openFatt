@@ -346,8 +346,10 @@ fn preview_windows(ctx: &egui::Context, cx: &mut Ctx, st: &mut State) {
                     let vats = cx.store.vat_codes().unwrap_or_default();
                     let mut ok = 0;
                     let mut errors = Vec::new();
+                    let mut notes = Vec::new();
                     for (p, vat) in items {
                         let mut p = p.clone();
+                        let mut kept_barcode = String::new();
                         let v = vat.trim().trim_end_matches('%');
                         p.vat_id = vats
                             .iter()
@@ -358,16 +360,29 @@ fn preview_windows(ctx: &egui::Context, cx: &mut Ctx, st: &mut State) {
                             if let Ok(Some(existing)) = cx.store.product_by_code(&p.code) {
                                 p.id = existing.id;
                                 p.version = existing.version;
+                                kept_barcode = existing.barcode;
                             }
                         }
-                        match cx.store.save_product(&p) {
+                        let mut saved = cx.store.save_product(&p);
+                        // codice a barre già di un altro articolo: l'articolo si importa senza
+                        if saved.is_err() && !p.barcode.trim().is_empty() {
+                            if let Ok(Some(o)) = cx.store.barcode_owner(&p.barcode, p.id) {
+                                notes.push(format!("{}: il codice a barre {} è già di {} {}, importato senza", p.code, p.barcode.trim(), o.code, o.description));
+                                p.barcode = kept_barcode;
+                                saved = cx.store.save_product(&p);
+                            }
+                        }
+                        match saved {
                             Ok(_) => ok += 1,
                             Err(e) => errors.push(format!("{}: {}", p.code, e)),
                         }
                     }
-                    if errors.is_empty() {
+                    if errors.is_empty() && notes.is_empty() {
                         cx.msgs.ok(format!("{} articoli importati", ok));
+                    } else if errors.is_empty() {
+                        cx.msgs.warn(format!("{} articoli importati. Da controllare:\n{}", ok, notes.join("\n")));
                     } else {
+                        errors.extend(notes);
                         cx.msgs.err(format!("{} importati, errori:\n{}", ok, errors.join("\n")));
                     }
                     close = true;

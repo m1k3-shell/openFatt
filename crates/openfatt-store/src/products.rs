@@ -260,10 +260,49 @@ impl Store {
         Ok(n)
     }
 
+    /// Articolo (diverso da `except`) che usa già il codice a barre, come codice principale o
+    /// di una variante: due articoli con lo stesso codice renderebbero incerto il lettore.
+    pub fn barcode_owner(&self, code: &str, except: i64) -> Result<Option<Product>> {
+        let code = code.trim();
+        if code.is_empty() {
+            return Ok(None);
+        }
+        let id: Option<i64> = self
+            .conn()
+            .query_row(
+                "SELECT id FROM products WHERE barcode = ?1 AND id <> ?2
+                 UNION SELECT product_id FROM product_barcodes WHERE barcode = ?1 AND product_id <> ?2 LIMIT 1",
+                params![code, except],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match id {
+            Some(id) => self.product(id),
+            None => Ok(None),
+        }
+    }
+
+    /// Dà all'articolo il codice a barre letto (al posto di quello che aveva).
+    pub fn set_product_barcode(&self, id: i64, code: &str) -> Result<Product> {
+        let mut p = self.product(id)?.ok_or_else(|| StoreError::NotFound("articolo".into()))?;
+        p.barcode = code.trim().to_string();
+        self.save_product(&p)
+    }
+
     pub fn save_product(&self, p: &Product) -> Result<Product> {
         let _g = self.need(crate::Area::Registry)?;
         let mut p = p.clone();
         p.code = p.code.trim().to_string();
+        p.barcode = p.barcode.trim().to_string();
+        // si controlla solo un codice nuovo o cambiato: negli archivi di prima due articoli
+        // possono avere lo stesso codice, e devono restare modificabili
+        let stored: Option<Option<String>> = if p.id == 0 { None } else { self.conn().query_row("SELECT barcode FROM products WHERE id = ?1", params![p.id], |r| r.get(0)).optional()? };
+        let changed = stored.flatten().map(|b| b.trim() != p.barcode).unwrap_or(true);
+        if changed {
+            if let Some(o) = self.barcode_owner(&p.barcode, p.id)? {
+                return Err(StoreError::Invalid(format!("Il codice a barre {} è già usato da {} {}", p.barcode, o.code, o.description)));
+            }
+        }
         if p.code.is_empty() {
             p.code = format!("ART{:05}", self.next_counter("product_code")?);
         }

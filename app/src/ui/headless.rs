@@ -216,6 +216,13 @@ impl Headless {
         self.settle(draw);
     }
 
+    /// Lettura con la pistola: il lettore batte il codice e poi Invio, tutto di seguito.
+    pub fn scan(&mut self, code: &str, draw: &mut dyn FnMut(&egui::Context)) {
+        let key = |pressed| egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed, repeat: false, modifiers: Default::default() };
+        self.frame(vec![egui::Event::Text(code.into()), key(true), key(false)], draw);
+        self.settle(draw);
+    }
+
     pub fn type_text(&mut self, text: &str, draw: &mut dyn FnMut(&egui::Context)) {
         self.frame(vec![egui::Event::Text(text.into())], draw);
         self.settle(draw);

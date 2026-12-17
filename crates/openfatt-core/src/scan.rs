@@ -213,6 +213,28 @@ pub fn is_cset82(c: char) -> bool {
     c.is_ascii_alphanumeric() || "!\"%&'()*+,-./:;<=>?_".contains(c)
 }
 
+/// Cifra di controllo di un codice a barre letto: Some(true/false) per i codici GTIN (EAN-8,
+/// UPC-A, EAN-13, GTIN-14: solo cifre, 8, 12, 13 o 14), None per gli altri (codici interni,
+/// Code 128 o Code 39 con lettere), che non hanno una cifra di controllo da verificare.
+pub fn gtin_check(code: &str) -> Option<bool> {
+    let code = code.trim();
+    if !matches!(code.len(), 8 | 12 | 13 | 14) || !code.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some(gs1_check_ok(code))
+}
+
+/// Nome del tipo di codice a barre, per i messaggi.
+pub fn gtin_name(code: &str) -> &'static str {
+    match code.trim().len() {
+        8 => "EAN-8",
+        12 => "UPC-A",
+        13 => "EAN-13",
+        14 => "GTIN-14",
+        _ => "codice",
+    }
+}
+
 /// Codici GS1 generali (GTIN-14, SSCC): cifra di controllo modulo 10.
 pub fn gs1_check_ok(digits: &str) -> bool {
     if digits.len() < 2 || !digits.bytes().all(|b| b.is_ascii_digit()) {
@@ -422,5 +444,20 @@ mod tests {
         // separatore sostitutivo "|" non configurato: lettura rifiutata, non lotto "L1|3922..."
         assert!(parse(&format!("01{}10L1|392200750", gtin14), &[]).is_none());
         assert!(parse(&gtin13, &[]).is_none());
+    }
+
+    #[test]
+    fn cifra_di_controllo_dei_codici_letti() {
+        // EAN-13, EAN-8, UPC-A e GTIN-14 validi
+        for ok in ["8001234567897", "96385074", "036000291452", "18001234567894"] {
+            assert_eq!(gtin_check(ok), Some(true), "{}", ok);
+        }
+        // una cifra letta male
+        assert_eq!(gtin_check("8001234567896"), Some(false));
+        assert_eq!(gtin_name("8001234567897"), "EAN-13");
+        // codici interni e Code 128 con lettere: niente da verificare
+        assert_eq!(gtin_check("ART00012"), None);
+        assert_eq!(gtin_check("12345"), None);
+        assert_eq!(gtin_check(" 8001234567897 "), Some(true));
     }
 }
