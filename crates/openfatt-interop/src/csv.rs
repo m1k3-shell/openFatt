@@ -102,6 +102,7 @@ pub fn parties_from_csv(text: &str, role: PartyRole) -> CsvResult<Party> {
     }
     let get = |r: &Vec<String>, c: Option<usize>| c.and_then(|i| r.get(i)).map(|s| s.trim().to_string()).unwrap_or_default();
     for (i, r) in data.iter().enumerate() {
+        let sdi_code = get(r, c_sdi).to_uppercase();
         let mut p = Party {
             role,
             code: get(r, c_code),
@@ -117,7 +118,9 @@ pub fn parties_from_csv(text: &str, role: PartyRole) -> CsvResult<Party> {
             email: get(r, c_email),
             pec: get(r, c_pec),
             phone: get(r, c_tel),
-            sdi_code: get(r, c_sdi).to_uppercase(),
+            // codice ufficio di 6 caratteri: Pubblica Amministrazione (i privati ne hanno 7)
+            is_pa: sdi_code.len() == 6,
+            sdi_code,
             ..Default::default()
         };
         let country = get(r, c_country);
@@ -196,6 +199,15 @@ mod tests {
         assert_eq!(r.items[0].name, "Rossi; Bianchi srl");
         assert_eq!(r.items[0].vat_number, "12345678903");
         assert_eq!(r.items[0].city, "Trento");
+        assert!(r.warnings.is_empty());
+    }
+    /// Il codice ufficio di 6 caratteri indica la Pubblica Amministrazione; 7 caratteri o vuoto no.
+    #[test]
+    fn csv_parties_codice_destinatario_pa() {
+        let t = "Denominazione;Codice destinatario\nComune di Prova; ufabcd \nAlfa srl;ABC1234\nBeta srl;\n";
+        let r = parties_from_csv(t, PartyRole::Customer);
+        let got: Vec<_> = r.items.iter().map(|p| (p.sdi_code.as_str(), p.is_pa)).collect();
+        assert_eq!(got, [("UFABCD", true), ("ABC1234", false), ("", false)]);
         assert!(r.warnings.is_empty());
     }
     #[test]
