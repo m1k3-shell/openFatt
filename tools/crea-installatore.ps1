@@ -13,7 +13,10 @@ if (-not $match) { throw "Versione non trovata in Cargo.toml" }
 $version = $match.Matches[0].Groups[1].Value
 
 # Libreria C di Microsoft inclusa nel programma: deve partire anche su un Windows appena installato.
-$env:RUSTFLAGS = "-C target-feature=+crt-static"
+# Il compilatore scrive nel programma i percorsi dei sorgenti: quelli di questo computer (cartella
+# dell'utente e del progetto) si sostituiscono, non devono finire nel programma pubblicato.
+$cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE ".cargo" }
+$env:CARGO_ENCODED_RUSTFLAGS = @("-C", "target-feature=+crt-static", "--remap-path-prefix", "$cargoHome=cargo", "--remap-path-prefix", "$root=openFatt") -join [char]0x1f
 $env:CARGO_TARGET_DIR = Join-Path $root "target\dist"
 cargo build --release -p openfatt
 if ($LASTEXITCODE -ne 0) { throw "Compilazione non riuscita" }
@@ -24,7 +27,11 @@ if ($LASTEXITCODE -ne 0) { throw "Compilazione del lettore Easyfatt non riuscita
 $exe = Join-Path $env:CARGO_TARGET_DIR "release\openfatt.exe"
 $helper = Join-Path $env:CARGO_TARGET_DIR "i686-pc-windows-msvc\release\openfatt-easyfatt.exe"
 foreach ($f in $exe, $helper) {
-    if ([Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($f)) -match "(?i)vcruntime140") { throw "$f dipende ancora da VCRUNTIME140" }
+    $text = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($f))
+    if ($text -match "(?i)vcruntime140") { throw "$f dipende ancora da VCRUNTIME140" }
+    foreach ($path in $env:USERPROFILE, $root) {
+        if ($text -match "(?i)" + [regex]::Escape($path)) { throw "$f contiene percorsi di questo computer: $path" }
+    }
 }
 
 # La pagina della licenza vuole gli a capo di Windows.
