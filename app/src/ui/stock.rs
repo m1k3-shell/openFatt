@@ -7,7 +7,8 @@ use rust_decimal::Decimal;
 
 use super::grid::{Col, Grid, Val};
 use super::quick::{self, MoveKind, Ref};
-use super::widgets::{eur, GRAY, ORANGE, RED};
+use super::theme::{self, icon};
+use super::widgets::{self, eur, GRAY, GREEN, ORANGE, RED};
 use super::{Cache, Ctx, Nav};
 use openfatt_store::StockRow;
 
@@ -50,49 +51,71 @@ impl State {
     }
 }
 
-fn tracking_details(ui: &mut egui::Ui, cx: &mut Ctx, product_id: i64, warehouse: Option<&str>) {
-    let Ok(Some(p)) = cx.store.product(product_id) else { return };
-    let by_wh = cx.store.stock_by_warehouse(p.id).unwrap_or_default();
-    if p.variants.is_empty() && p.tracking == openfatt_core::model::Tracking::None && by_wh.len() < 2 {
-        return;
+/// Giacenze di un articolo divise per magazzino, variante, lotto e numero di serie.
+#[derive(Default)]
+struct Split {
+    warehouses: Vec<(String, Decimal)>,
+    /// None = l'articolo non ha varianti
+    variants: Option<Vec<(String, Decimal)>>,
+    lots: Option<Vec<openfatt_store::LotRow>>,
+    /// numero di serie e variante
+    serials: Option<Vec<(String, String)>>,
+}
+
+fn split_of(store: &openfatt_store::Store, id: i64, warehouse: Option<&str>) -> Option<Split> {
+    use openfatt_core::model::Tracking;
+    let p = store.product(id).ok().flatten()?;
+    let warehouses = store.stock_by_warehouse(id).unwrap_or_default();
+    if p.variants.is_empty() && p.tracking == Tracking::None && warehouses.len() < 2 {
+        return None;
     }
+    Some(Split {
+        warehouses,
+        variants: (!p.variants.is_empty()).then(|| store.stock_by_variant(id).unwrap_or_default()),
+        lots: (p.tracking == Tracking::Lot).then(|| store.lots_available(id, None, warehouse).unwrap_or_default()),
+        serials: (p.tracking == Tracking::Serial).then(|| store.serials_in_stock(id, warehouse).unwrap_or_default()),
+    })
+}
+
+/// Dettaglio dell'articolo scelto. Un articolo può avere centinaia di lotti o di numeri di serie:
+/// ogni elenco scorre nel suo spazio, così i movimenti restano sempre in vista.
+fn tracking_details(ui: &mut egui::Ui, cx: &mut Ctx, product_id: i64, warehouse: Option<&str>) {
+    const TALLEST: f32 = 104.0;
+    let key = (product_id, warehouse.map(str::to_string));
+    let (split, _) = super::memo(ui.ctx(), "stock_split", cx.store.generation(), key, || split_of(cx.store, product_id, warehouse));
+    let Some(d) = split.as_ref() else { return };
     let today = chrono::Local::now().date_naive();
+    let quantities = |ui: &mut egui::Ui, id: &str, title: &str, none: &str, rows: &[(String, Decimal)]| {
+        ui.vertical(|ui| {
+            ui.label(theme::medium(title));
+            egui::ScrollArea::vertical().id_salt((id, "area")).max_height(TALLEST).show(ui, |ui| {
+                egui::Grid::new(id).striped(true).num_columns(3).spacing([14.0, 4.0]).show(ui, |ui| {
+                    for (name, q) in rows {
+                        ui.label(if name.is_empty() { none } else { name.as_str() });
+                        widgets::right(ui, fmt_it_trim(*q, 0, 3));
+                        ui.end_row();
+                    }
+                });
+            });
+        });
+        ui.add_space(30.0);
+    };
     ui.horizontal_top(|ui| {
-        if by_wh.len() > 1 || warehouse.is_some() {
-            ui.vertical(|ui| {
-                ui.label(RichText::new("Giacenza per magazzino").strong());
-                egui::Grid::new("by_wh").striped(true).show(ui, |ui| {
-                    for (w, q) in &by_wh {
-                        ui.label(w);
-                        ui.label(fmt_it_trim(*q, 0, 3));
-                        ui.end_row();
-                    }
-                });
-            });
-            ui.add_space(30.0);
+        if d.warehouses.len() > 1 || warehouse.is_some() {
+            quantities(ui, "by_wh", "Giacenza per magazzino", "(senza magazzino)", &d.warehouses);
         }
-        if !p.variants.is_empty() {
-            ui.vertical(|ui| {
-                ui.label(RichText::new("Giacenza per variante").strong());
-                egui::Grid::new("by_var").striped(true).show(ui, |ui| {
-                    for (v, q) in cx.store.stock_by_variant(p.id).unwrap_or_default() {
-                        ui.label(if v.is_empty() { "(senza variante)".to_string() } else { v });
-                        ui.label(fmt_it_trim(q, 0, 3));
-                        ui.end_row();
-                    }
-                });
-            });
-            ui.add_space(30.0);
+        if let Some(rows) = &d.variants {
+            quantities(ui, "by_var", "Giacenza per variante", "(senza variante)", rows);
         }
-        match p.tracking {
-            openfatt_core::model::Tracking::Lot => {
-                ui.vertical(|ui| {
-                    ui.label(RichText::new("Lotti disponibili").strong());
-                    egui::Grid::new("lots").striped(true).show(ui, |ui| {
-                        for l in cx.store.lots_available(p.id, None, warehouse).unwrap_or_default() {
+        if let Some(lots) = &d.lots {
+            ui.vertical(|ui| {
+                ui.label(theme::medium(if lots.len() > 1 { format!("Lotti disponibili ({})", lots.len()) } else { "Lotti disponibili".to_string() }));
+                egui::ScrollArea::vertical().id_salt("lots_area").max_height(TALLEST).show(ui, |ui| {
+                    egui::Grid::new("lots").striped(true).num_columns(5).spacing([14.0, 4.0]).show(ui, |ui| {
+                        for l in lots {
                             ui.label(&l.lot);
                             ui.label(&l.variant);
-                            ui.label(fmt_it_trim(l.qty, 0, 3));
+                            widgets::right(ui, fmt_it_trim(l.qty, 0, 3));
                             match l.expiry {
                                 Some(e) => {
                                     let c = if e < today { RED } else if e <= today + chrono::Duration::days(30) { ORANGE } else { ui.visuals().text_color() };
@@ -106,62 +129,47 @@ fn tracking_details(ui: &mut egui::Ui, cx: &mut Ctx, product_id: i64, warehouse:
                         }
                     });
                 });
-            }
-            openfatt_core::model::Tracking::Serial => {
-                ui.vertical(|ui| {
-                    let list = cx.store.serials_in_stock(p.id, warehouse).unwrap_or_default();
-                    ui.label(RichText::new(format!("Numeri di serie a magazzino ({})", list.len())).strong());
+            });
+        }
+        if let Some(list) = &d.serials {
+            ui.vertical(|ui| {
+                ui.label(theme::medium(format!("Numeri di serie a magazzino ({})", list.len())));
+                egui::ScrollArea::vertical().id_salt("serials_area").max_height(TALLEST).show(ui, |ui| {
                     let text: Vec<String> = list.iter().map(|(s, v)| if v.is_empty() { s.clone() } else { format!("{} ({})", s, v) }).collect();
                     ui.label(text.join(", "));
                 });
-            }
-            openfatt_core::model::Tracking::None => {}
+            });
         }
     });
-    ui.separator();
+    ui.add_space(6.0);
 }
 
 pub fn show(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
-    super::title(ui, "Magazzino");
     let gen = cx.store.generation();
     let ctx = ui.ctx().clone();
     let (warehouses, _) = super::memo(&ctx, "warehouses", gen, (), || cx.store.warehouses().unwrap_or_default());
+    let mut reorder = false;
+    theme::title_row(ui, &[], "Magazzino", None, |ui| {
+        reorder = theme::button(ui, icon::SHOPPING_CART, "Riordina sotto scorta...").on_hover_text("Propone gli ordini a fornitore per riportare gli articoli alla scorta minima").clicked();
+        if warehouses.len() > 1 && theme::button(ui, icon::ARROWS_LEFT_RIGHT, "Trasferimento").on_hover_text("Sposta merce tra due magazzini").clicked() {
+            cx.nav.push(Nav::NewDocument(DocKind::StockTransfer));
+        }
+        if theme::button(ui, icon::WAREHOUSE, "Magazzini...").clicked() {
+            st.managing = true;
+        }
+    });
+    if reorder {
+        match cx.store.reorder_proposals() {
+            Ok(v) if v.is_empty() => cx.msgs.ok("Nessun articolo da riordinare: disponibilità e merce in arrivo coprono le scorte minime"),
+            Ok(v) => st.reorder = Some(v.into_iter().map(|l| (l.supplier_id.is_some(), l)).collect()),
+            Err(e) => cx.msgs.err(e.to_string()),
+        }
+    }
     manage_window(ui, cx, st, &warehouses);
     reorder_window(ui.ctx(), cx, st);
 
     st.grid.name = "magazzino";
     st.moves_grid.name = "magazzino-movimenti";
-    ui.horizontal(|ui| {
-        ui.add(egui::TextEdit::singleline(&mut st.search).hint_text("\u{E30C} articolo").desired_width(260.0));
-        ui.checkbox(&mut st.only_under_min, "solo sotto scorta");
-        if ui.button(format!("{}  Riordina sotto scorta...", super::theme::icon::SHOPPING_CART)).on_hover_text("Propone gli ordini a fornitore per riportare gli articoli alla scorta minima").clicked() {
-            match cx.store.reorder_proposals() {
-                Ok(v) if v.is_empty() => cx.msgs.ok("Nessun articolo da riordinare: disponibilità e merce in arrivo coprono le scorte minime"),
-                Ok(v) => st.reorder = Some(v.into_iter().map(|l| (l.supplier_id.is_some(), l)).collect()),
-                Err(e) => cx.msgs.err(e.to_string()),
-            }
-        }
-        let text = st.warehouse_filter.clone().unwrap_or_else(|| "Tutti i magazzini".into());
-        egui::ComboBox::from_id_salt("wh_filter").width(180.0).selected_text(text).show_ui(ui, |ui| {
-            ui.selectable_value(&mut st.warehouse_filter, None, "Tutti i magazzini");
-            for w in warehouses.iter() {
-                ui.selectable_value(&mut st.warehouse_filter, Some(w.name.clone()), &w.name);
-            }
-        });
-        if let Some(id) = st.selected {
-            for (kind, t) in [(MoveKind::Load, "Carica"), (MoveKind::Unload, "Scarica"), (MoveKind::Adjust, "Rettifica")] {
-                if ui.button(t).clicked() {
-                    quick::open_move(ui.ctx(), kind, id);
-                }
-            }
-        }
-        if warehouses.len() > 1 && ui.button("\u{E0A0} Trasferimento").on_hover_text("Sposta merce tra due magazzini").clicked() {
-            cx.nav.push(Nav::NewDocument(DocKind::StockTransfer));
-        }
-        if ui.button("\u{ECD4} Magazzini...").clicked() {
-            st.managing = true;
-        }
-    });
     let key = (super::settled(&ctx, "stock_search", &st.search), st.warehouse_filter.clone());
     let rows_rc = st.data.get(cx.store.generation(), &key, || cx.store.stock_report(&key.0, key.1.as_deref()).unwrap_or_default());
     let rows: Vec<&StockRow> = rows_rc.iter().filter(|r| !st.only_under_min || r.under_min).collect();
@@ -181,30 +189,54 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
         Col::money("value", "Valore", 100.0, |r: &&StockRow| r.value).total(),
     ];
     let value: Decimal = rows.iter().filter(|r| st.grid.accepts(&cols, r)).map(|r| r.value).sum();
-    super::theme::split_row(ui, "stock:186", |ui| {
-        ui.label(RichText::new(format!("{} articoli gestiti · valore al costo € {}", rows.len(), eur(value))).color(GRAY));
-        }, |ui| {
-            st.grid.toolbar(ui, cx.store, cx.msgs, &cols, &rows, "Magazzino");
-        });
+    theme::split_row(
+        ui,
+        "magazzino:elenco",
+        |ui| {
+            widgets::sized(ui, egui::TextEdit::singleline(&mut st.search).hint_text("\u{E30C} articolo"), 200.0);
+            let text = st.warehouse_filter.clone().unwrap_or_else(|| "Tutti i magazzini".into());
+            theme::room_for(ui, 160.0);
+            egui::ComboBox::from_id_salt("wh_filter").width(160.0).selected_text(text).show_ui(ui, |ui| {
+                ui.selectable_value(&mut st.warehouse_filter, None, "Tutti i magazzini");
+                for w in warehouses.iter() {
+                    ui.selectable_value(&mut st.warehouse_filter, Some(w.name.clone()), &w.name);
+                }
+            });
+            ui.checkbox(&mut st.only_under_min, "Solo sotto scorta");
+            ui.add(egui::Label::new(theme::muted(format!("{} · valore al costo € {}", widgets::count(rows.len(), "articolo gestito", "articoli gestiti"), eur(value)))).extend());
+        },
+        |ui| st.grid.toolbar(ui, cx.store, cx.msgs, &cols, &rows, "Magazzino"),
+    );
     if let (Some(id), true) = (st.selected, st.grid.selected.is_empty()) {
         st.grid.select_only(id);
     }
-    let h = ui.available_height() * 0.52;
+    // la stessa altezza con e senza il dettaglio sotto: se cambiasse alla scelta di un articolo,
+    // la riga appena scelta in fondo all'elenco sparirebbe
+    // (con il percorso di un lotto aperto l'elenco gli lascia il posto)
+    let h = if st.trace.is_some() { (ui.available_height() - 210.0) * 0.4 } else { ui.available_height() * 0.45 };
+    st.grid.min_body = if st.trace.is_some() { 120.0 } else { 0.0 };
     st.grid.version = st.data.version.wrapping_mul(2).wrapping_add(st.only_under_min as u64);
+    st.grid.empty = if !st.search.trim().is_empty() {
+        "Nessun articolo trovato"
+    } else if st.only_under_min {
+        "Nessun articolo sotto la scorta minima"
+    } else {
+        "Nessun articolo con la gestione del magazzino"
+    };
     st.grid.show(ui, cx.store, &cols, &rows, |r| r.product.id, h, false, 22.0);
     st.selected = st.grid.single();
 
-    ui.separator();
+    ui.add_space(6.0);
     if let Some(id) = st.selected {
         tracking_details(ui, cx, id, st.warehouse_filter.as_deref());
     }
-    ui.horizontal(|ui| {
-        ui.label(RichText::new("Tracciabilità").strong());
-        let r = ui.add(egui::TextEdit::singleline(&mut st.trace_code).hint_text("lotto o numero di serie").desired_width(180.0));
-        if ui.button("Cerca").clicked() || (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(theme::medium("Tracciabilità"));
+        let r = widgets::sized(ui, egui::TextEdit::singleline(&mut st.trace_code).hint_text("lotto o numero di serie"), 180.0);
+        if theme::button(ui, icon::MAGNIFYING_GLASS, "Cerca").clicked() || (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
             st.trace = Some(cx.store.trace(&st.trace_code).unwrap_or_default());
         }
-        ui.separator();
+        ui.add_space(8.0);
         if st.expiring_days == 0 {
             st.expiring_days = 30;
         }
@@ -215,39 +247,38 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
     });
     let mut close_trace = false;
     if let Some(rows) = &st.trace {
-        egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(format!("Percorso di '{}': {} movimenti", st.trace_code.trim(), rows.len())).strong());
-                if ui.small_button("chiudi").clicked() {
-                    close_trace = true;
-                }
-            });
-            egui::Grid::new("trace").striped(true).num_columns(7).show(ui, |ui| {
-                for h in ["Data", "Articolo", "Variante", "Lotto / serie", "Quantità", "Documento", "Soggetto"] {
-                    ui.strong(h);
-                }
-                ui.end_row();
-                for r in rows {
-                    ui.label(r.date.format("%d/%m/%Y").to_string());
-                    ui.label(format!("{} {}", r.product_code, r.product_description));
-                    ui.label(&r.variant);
-                    ui.label(format!("{}{}", r.lot, if r.serial.is_empty() { String::new() } else { format!(" S/N {}", r.serial) }));
-                    ui.label(RichText::new(fmt_it_trim(r.qty, 0, 3)).color(if r.qty.is_sign_negative() { RED } else { egui::Color32::from_rgb(20, 120, 50) }));
-                    match r.document_id {
-                        Some(d) => {
-                            if ui.link(&r.reason).clicked() {
-                                cx.nav.push(Nav::OpenDocument(d));
+        let title = format!("Percorso di «{}»: {}", st.trace_code.trim(), widgets::count(rows.len(), "movimento", "movimenti"));
+        theme::card(ui, &title, |ui| close_trace = theme::ghost(ui, true, icon::X, "Chiudi").clicked(), |ui| {
+            if rows.is_empty() {
+                ui.label(theme::muted("Nessun movimento con questo lotto o numero di serie."));
+                return;
+            }
+            egui::ScrollArea::vertical().id_salt("trace_area").max_height(150.0).show(ui, |ui| {
+                egui::Grid::new("trace").striped(true).num_columns(7).spacing([16.0, 5.0]).show(ui, |ui| {
+                    widgets::heads(ui, &["Data", "Articolo", "Variante", "Lotto / serie", ">Quantità", "Documento", "Soggetto"]);
+                    for r in rows {
+                        ui.label(r.date.format("%d/%m/%Y").to_string());
+                        ui.label(widgets::truncate(&format!("{} {}", r.product_code, r.product_description), 44));
+                        ui.label(&r.variant);
+                        ui.label(format!("{}{}", r.lot, if r.serial.is_empty() { String::new() } else { format!(" S/N {}", r.serial) }));
+                        widgets::right(ui, RichText::new(fmt_it_trim(r.qty, 0, 3)).color(if r.qty.is_sign_negative() { RED } else { GREEN }));
+                        match r.document_id {
+                            Some(d) => {
+                                if ui.link(&r.reason).clicked() {
+                                    cx.nav.push(Nav::OpenDocument(d));
+                                }
+                            }
+                            None => {
+                                ui.label(&r.reason);
                             }
                         }
-                        None => {
-                            ui.label(&r.reason);
-                        }
+                        ui.label(&r.party_name);
+                        ui.end_row();
                     }
-                    ui.label(&r.party_name);
-                    ui.end_row();
-                }
+                });
             });
         });
+        ui.add_space(6.0);
     }
     if close_trace {
         st.trace = None;
@@ -274,7 +305,7 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
         Col::new("qty", "Quantità", 80.0, |r: &MoveRow| Val::Num(r.0.qty, 3)).right().render(|ui: &mut egui::Ui, r: &MoveRow| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_space(8.0);
-                ui.label(RichText::new(fmt_it_trim(r.0.qty, 0, 3)).color(if r.0.qty.is_sign_negative() { RED } else { egui::Color32::from_rgb(20, 120, 50) }));
+                ui.label(RichText::new(fmt_it_trim(r.0.qty, 0, 3)).color(if r.0.qty.is_sign_negative() { RED } else { GREEN }));
             });
         }),
         Col::text("reason", "Causale", 260.0, |r: &MoveRow| r.0.reason.clone()).render(move |ui: &mut egui::Ui, r: &MoveRow| match r.0.document_id {
@@ -291,26 +322,48 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
         Col::text("track", "Variante / lotto / serie", 160.0, |r: &MoveRow| [r.0.variant.as_str(), r.0.lot.as_str(), r.0.serial.as_str()].iter().filter(|x| !x.is_empty()).cloned().collect::<Vec<_>>().join(" · ")),
         Col::money("value", "Valore unit.", 90.0, |r: &MoveRow| r.0.unit_value).hidden(),
         Col::text("act", "", 34.0, |_: &MoveRow| String::new()).render(move |ui: &mut egui::Ui, r: &MoveRow| {
-            if r.0.document_id.is_none() && ui.small_button("\u{E4A6}").on_hover_text("Elimina il movimento").clicked() {
+            if r.0.document_id.is_none() && theme::row_button(ui, icon::TRASH, "Elimina il movimento").clicked() {
                 delete_ref.set(Some(r.0.id));
             }
         }),
     ];
-    super::theme::split_row(ui, "stock:301", |ui| {
-        ui.label(RichText::new(if selected.is_some() { "Movimenti dell'articolo selezionato" } else { "Ultimi movimenti" }).strong());
-        }, |ui| {
-            st.moves_grid.toolbar(ui, cx.store, cx.msgs, &cols, &moves_rc, "Movimenti di magazzino");
-        });
+    // i comandi dell'articolo scelto stanno accanto ai suoi movimenti
+    let chosen = selected.and_then(|id| rows.iter().find(|r| r.product.id == id)).map(|r| widgets::truncate(&format!("{} {}", r.product.code, r.product.description), 40));
+    theme::split_row(
+        ui,
+        "magazzino:movimenti",
+        |ui| match selected {
+            Some(id) => {
+                ui.label(theme::medium(match &chosen {
+                    Some(name) => format!("Movimenti di {}", name),
+                    None => "Movimenti dell'articolo scelto".to_string(),
+                }));
+                for (kind, t) in [(MoveKind::Load, "Carica"), (MoveKind::Unload, "Scarica"), (MoveKind::Adjust, "Rettifica")] {
+                    if theme::button(ui, "", t).clicked() {
+                        quick::open_move(ui.ctx(), kind, id);
+                    }
+                }
+            }
+            None => {
+                ui.label(theme::medium("Ultimi movimenti"));
+            }
+        },
+        |ui| st.moves_grid.toolbar(ui, cx.store, cx.msgs, &cols, &moves_rc, "Movimenti di magazzino"),
+    );
     let h = ui.available_height() - 4.0;
     st.moves_grid.version = st.moves.version;
+    st.moves_grid.empty = "Nessun movimento di magazzino";
     // in un riquadro suo: due tabelle nello stesso riquadro condividono le maniglie con cui si
     // allargano le colonne, e trascinarne una muoveva anche l'altra
     ui.push_id("movimenti", |ui| st.moves_grid.show(ui, cx.store, &cols, &moves_rc, |r| r.0.id, h, false, 22.0));
     if let Some(d) = open_req.get() {
         cx.nav.push(Nav::OpenDocument(d));
     }
-    let delete = delete_req.get();
-    if let Some(id) = delete {
+    let ask = delete_req.get().and_then(|id| moves_rc.iter().find(|r| r.0.id == id)).map(|r| {
+        let what = widgets::truncate(&format!("{} {}", r.1, r.2), 60);
+        (r.0.id, format!("Eliminare il movimento del {} di {} ({})? La giacenza torna com'era prima.", r.0.date.format("%d/%m/%Y"), what.trim(), fmt_it_trim(r.0.qty, 0, 3)))
+    });
+    if let Some(id) = widgets::ask_first(ui.ctx(), "Elimina movimento", ask) {
         cx.msgs.check(cx.store.delete_manual_stock_move(id), "Movimento eliminato");
     }
 }
@@ -320,40 +373,39 @@ fn manage_window(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, warehouses: &[
         return;
     }
     let mut open = true;
-    crate::ui::theme::window("Magazzini").open(&mut open).default_width(560.0).collapsible(false).show(ui.ctx(), |ui| {
-        egui::Grid::new("whs").striped(true).num_columns(5).show(ui, |ui| {
-            for h in ["Nome", "Indirizzo", "Predefinito", "Attivo", ""] {
-                ui.strong(h);
-            }
-            ui.end_row();
+    let mut ask = None;
+    crate::ui::theme::window("Magazzini").open(&mut open).default_width(560.0).show(ui.ctx(), |ui| {
+        egui::Grid::new("whs").striped(true).num_columns(5).spacing([16.0, 5.0]).show(ui, |ui| {
+            widgets::heads(ui, &["Nome", "Indirizzo", "Predefinito", "Attivo", ""]);
             for w in warehouses {
                 ui.label(&w.name);
                 ui.label(&w.address);
                 ui.label(if w.is_default { "sì" } else { "" });
                 ui.label(if w.active { "sì" } else { "no" });
                 ui.horizontal(|ui| {
-                    if ui.small_button("Modifica").clicked() {
+                    if theme::row_button(ui, icon::PENCIL_SIMPLE, "Modifica").clicked() {
                         st.wh_edit = Some(w.clone());
                     }
-                    if !w.is_default && ui.small_button("\u{E4A6}").clicked() {
-                        cx.msgs.check(cx.store.delete_warehouse(w.id), "Magazzino eliminato");
+                    if !w.is_default && theme::row_button(ui, icon::TRASH, "Elimina il magazzino").clicked() {
+                        ask = Some((w.id, format!("Eliminare il magazzino «{}»?", w.name)));
                     }
                 });
                 ui.end_row();
             }
         });
-        if ui.button("\u{E3D4} Nuovo magazzino").clicked() {
+        ui.add_space(6.0);
+        if theme::button(ui, icon::PLUS, "Nuovo magazzino").clicked() {
             st.wh_edit = Some(Warehouse { active: true, ..Default::default() });
         }
         let mut done = false;
         if let Some(w) = &mut st.wh_edit {
             ui.separator();
-            egui::Grid::new("wh_form").num_columns(2).show(ui, |ui| {
+            egui::Grid::new("wh_form").num_columns(2).spacing([12.0, 7.0]).show(ui, |ui| {
                 ui.label("Nome");
-                ui.add(egui::TextEdit::singleline(&mut w.name).desired_width(220.0).hint_text("es. Negozio, Deposito esterno"));
+                widgets::sized(ui, egui::TextEdit::singleline(&mut w.name).hint_text("es. Negozio, Deposito esterno"), 220.0);
                 ui.end_row();
                 ui.label("Indirizzo");
-                ui.add(egui::TextEdit::singleline(&mut w.address).desired_width(300.0));
+                widgets::sized(ui, egui::TextEdit::singleline(&mut w.address), 300.0);
                 ui.end_row();
                 ui.label("");
                 ui.checkbox(&mut w.is_default, "Predefinito (usato quando il documento non indica un magazzino)");
@@ -362,34 +414,40 @@ fn manage_window(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, warehouses: &[
                 ui.checkbox(&mut w.active, "Attivo");
                 ui.end_row();
                 ui.label("Note");
-                ui.add(egui::TextEdit::singleline(&mut w.notes).desired_width(300.0));
+                widgets::sized(ui, egui::TextEdit::singleline(&mut w.notes), 300.0);
                 ui.end_row();
             });
+            ui.add_space(6.0);
             ui.horizontal(|ui| {
-                if ui.button("\u{E248} Salva").clicked() && cx.msgs.check(cx.store.save_warehouse(w), "Magazzino salvato").is_some() {
+                if theme::primary(ui, icon::FLOPPY_DISK, "Salva").clicked() && cx.msgs.check(cx.store.save_warehouse(w), "Magazzino salvato").is_some() {
                     done = true;
                 }
-                if ui.button("Annulla").clicked() {
+                if theme::button(ui, icon::X, "Annulla").clicked() {
                     done = true;
                 }
             });
-            ui.label(RichText::new("Rinominando un magazzino si aggiornano anche movimenti e documenti che lo citano.").small().color(GRAY));
+            ui.label(theme::muted("Rinominando un magazzino si aggiornano anche movimenti e documenti che lo citano."));
         }
         if done {
             st.wh_edit = None;
         }
         ui.separator();
-        ui.label(RichText::new("Ultimi trasferimenti").strong());
-        let list = cx.store.documents(&openfatt_store::DocFilter { kinds: vec![DocKind::StockTransfer], ..Default::default() }).unwrap_or_default();
-        for d in list.iter().take(15) {
+        ui.label(theme::medium("Ultimi trasferimenti"));
+        let (list, _) = super::memo(ui.ctx(), "ultimi_trasferimenti", cx.store.generation(), (), || {
+            cx.store.documents(&openfatt_store::DocFilter { kinds: vec![DocKind::StockTransfer], limit: Some(15), ..Default::default() }).unwrap_or_default()
+        });
+        for d in list.iter() {
             if ui.link(format!("{} n. {} del {} · {}", d.kind.label(), d.number_label, d.date.format("%d/%m/%Y"), d.status.label())).clicked() {
                 cx.nav.push(Nav::OpenDocument(d.id));
             }
         }
         if list.is_empty() {
-            ui.label(RichText::new("Nessun trasferimento").color(GRAY));
+            ui.label(theme::muted("Nessun trasferimento"));
         }
     });
+    if let Some(id) = widgets::ask_first(ui.ctx(), "Elimina magazzino", ask) {
+        cx.msgs.check(cx.store.delete_warehouse(id), "Magazzino eliminato");
+    }
     if !open {
         st.managing = false;
     }
@@ -402,51 +460,62 @@ fn reorder_window(ctx: &egui::Context, cx: &mut Ctx, st: &mut State) {
     let mut close = false;
     let mut create = false;
     let mut change: Option<(usize, i64)> = None;
-    crate::ui::theme::window(format!("{}  Riordino degli articoli sotto scorta", super::theme::icon::SHOPPING_CART))
+    crate::ui::theme::window(format!("{}  Riordino degli articoli sotto scorta", icon::SHOPPING_CART))
         .id(egui::Id::new("reorder_window"))
-        .collapsible(false)
         .resizable(true)
         .default_size([980.0, 520.0])
         .show(ctx, |ui| {
-            ui.set_min_width(940.0);
-            ui.label(RichText::new("Disponibile previsto = giacenza − impegnato dai clienti + in arrivo dai fornitori. Si propone quanto manca alla scorta minima, al multiplo d'ordine dell'articolo.").color(GRAY));
-            ui.add_space(4.0);
-            egui::ScrollArea::vertical().max_height(400.0).show(ui, |ui| {
-                egui::Grid::new("reorder_grid").striped(true).num_columns(9).spacing([10.0, 4.0]).show(ui, |ui| {
-                    for h in ["", "Articolo", "Giacenza", "Impegnato", "In arrivo", "Minima", "Da ordinare", "Fornitore", "Prezzo"] {
-                        ui.label(RichText::new(h).strong());
-                    }
-                    ui.end_row();
+            if rows.is_empty() {
+                ui.label("Nessun articolo da riordinare: disponibilità e merce in arrivo coprono le scorte minime.");
+                ui.add_space(8.0);
+                close = theme::button(ui, icon::X, "Chiudi").clicked();
+                return;
+            }
+            // nelle finestre strette articolo e fornitore cedono spazio ai numeri
+            let room = ctx.screen_rect().width() - 64.0;
+            let (article_w, supplier_w) = if room < 940.0 { (180.0, 150.0) } else { (260.0, 200.0) };
+            ui.set_min_width(room.min(940.0));
+            ui.label(theme::muted("Disponibile previsto = giacenza − impegnato dai clienti + in arrivo dai fornitori. Si propone quanto manca alla scorta minima, al multiplo d'ordine dell'articolo."));
+            ui.add_space(6.0);
+            let table = egui::ScrollArea::both().max_height(400.0).show(ui, |ui| {
+                egui::Grid::new("reorder_grid").striped(true).num_columns(10).spacing([12.0, 5.0]).show(ui, |ui| {
+                    widgets::heads(ui, &["", "Articolo", ">Giacenza", ">Impegnato", ">In arrivo", ">Minima", ">Da ordinare", "Fornitore", ">Prezzo"]);
                     for (i, (on, l)) in rows.iter_mut().enumerate() {
                         ui.checkbox(on, "");
-                        ui.add_sized([260.0, 18.0], egui::Label::new(format!("{}  {}", l.code, l.description)).truncate()).on_hover_text(&l.description);
-                        ui.label(fmt_it_trim(l.stock, 0, 3));
-                        ui.label(fmt_it_trim(l.committed, 0, 3));
-                        ui.label(fmt_it_trim(l.incoming, 0, 3));
-                        ui.label(fmt_it_trim(l.min_stock, 0, 3));
-                        super::widgets::dec_field(ui, ("reorder_qty", i), &mut l.qty, 70.0, 3);
+                        ui.horizontal(|ui| {
+                            ui.set_width(article_w);
+                            ui.add(egui::Label::new(format!("{}  {}", l.code, l.description)).truncate()).on_hover_text(&l.description);
+                        });
+                        for v in [l.stock, l.committed, l.incoming, l.min_stock] {
+                            widgets::right(ui, fmt_it_trim(v, 0, 3));
+                        }
+                        super::grid::right_cell(ui, |ui| {
+                            widgets::dec_field(ui, ("reorder_qty", i), &mut l.qty, 70.0, 3);
+                        });
                         let name = if l.supplier_name.is_empty() { "scegli...".to_string() } else { l.supplier_name.clone() };
-                        if let Some(p) = super::widgets::party_picker(ui, cx.store, &format!("reorder_sup_{}", i), &name, Some(openfatt_core::model::PartyRole::Supplier), 200.0) {
+                        if let Some(p) = widgets::party_picker(ui, cx.store, &format!("reorder_sup_{}", i), &name, Some(openfatt_core::model::PartyRole::Supplier), supplier_w) {
                             change = Some((i, p.id));
                         }
-                        ui.label(eur(l.price));
+                        widgets::right(ui, eur(l.price));
                         ui.end_row();
                     }
                 });
             });
-            ui.add_space(6.0);
+            super::grid::note_sideways(&table);
+            ui.add_space(8.0);
             let chosen: Vec<&openfatt_store::ReorderLine> = rows.iter().filter(|(on, l)| *on && l.qty > Decimal::ZERO).map(|(_, l)| l).collect();
             let suppliers: std::collections::BTreeSet<i64> = chosen.iter().filter_map(|l| l.supplier_id).collect();
             let missing = chosen.iter().filter(|l| l.supplier_id.is_none()).count();
             ui.horizontal(|ui| {
-                if ui.add_enabled(!suppliers.is_empty(), egui::Button::new(if suppliers.len() == 1 { "Crea 1 ordine a fornitore".to_string() } else { format!("Crea {} ordini a fornitore", suppliers.len()) })).clicked() {
+                let label = if suppliers.is_empty() { "Crea gli ordini a fornitore".to_string() } else { format!("Crea {}", widgets::count(suppliers.len(), "ordine a fornitore", "ordini a fornitore")) };
+                if theme::primary_enabled(ui, !suppliers.is_empty(), icon::CHECK, &label).clicked() {
                     create = true;
                 }
-                if ui.button("Chiudi").clicked() {
+                if theme::button(ui, icon::X, "Chiudi").clicked() {
                     close = true;
                 }
                 if missing > 0 {
-                    ui.label(RichText::new(format!("{} articoli senza fornitore: sceglierlo o resteranno fuori", missing)).color(ORANGE));
+                    ui.label(RichText::new(if missing == 1 { "1 articolo senza fornitore: sceglierlo o resterà fuori".to_string() } else { format!("{} articoli senza fornitore: sceglierlo o resteranno fuori", missing) }).color(theme::WARNING));
                 }
             });
         });
@@ -462,7 +531,7 @@ fn reorder_window(ctx: &egui::Context, cx: &mut Ctx, st: &mut State) {
         let lines: Vec<openfatt_store::ReorderLine> = rows.iter().filter(|(on, _)| *on).map(|(_, l)| l.clone()).collect();
         match cx.store.create_reorder_orders(&lines) {
             Ok((docs, skipped)) => {
-                cx.msgs.ok(format!("{} ordini a fornitore creati in bozza{}", docs.len(), if skipped.is_empty() { String::new() } else { format!(" ({} articoli senza fornitore esclusi)", skipped.len()) }));
+                cx.msgs.ok(format!("{}{}", widgets::count(docs.len(), "ordine a fornitore creato in bozza", "ordini a fornitore creati in bozza"), if skipped.is_empty() { String::new() } else { format!(" ({})", widgets::count(skipped.len(), "articolo senza fornitore escluso", "articoli senza fornitore esclusi")) }));
                 cx.nav.push(Nav::Go(super::Screen::Documents(super::DocGroup::SupplierOrders)));
                 close = true;
             }

@@ -17,6 +17,44 @@ use serde::{Deserialize, Serialize};
 use crate::model::{Id, Party, Product};
 use crate::money::{pct_of, round_dp};
 
+/// Provenienza dei prezzi che non vengono dai listini: cambiando quantità o cliente restano
+/// quelli concordati (vedi `DocLine::keeps_price`).
+pub const PRICE_BY_HAND: &str = "Prezzo inserito a mano";
+pub const DISCOUNT_BY_HAND: &str = "Sconto inserito a mano";
+pub const PRICE_FROM_TOTAL: &str = "Prezzo ricavato dal totale";
+/// Merce in omaggio (sconto del 100%).
+pub const FREE_GOODS: &str = "Sconto merce";
+/// Reso: il prezzo è quello della vendita originale.
+pub const SOLD_PRICE: &str = "Prezzo della vendita";
+const LAST_PRICE: &str = "Ultimo prezzo";
+const COMPONENT: &str = "Componente di ";
+
+/// Prezzo ripreso da un documento precedente.
+pub fn last_price_note(date: NaiveDate) -> String {
+    format!("{} ({})", LAST_PRICE, date.format("%d/%m/%Y"))
+}
+
+/// Componente di un gruppo (kit): il prezzo sta sulla riga del gruppo.
+pub fn component_note(kit_code: &str) -> String {
+    format!("{}{}", COMPONENT, kit_code)
+}
+
+/// Componente di un gruppo con prezzo?
+pub fn is_component(note: &str) -> bool {
+    note.starts_with(COMPONENT)
+}
+
+/// Prezzo che non può venire da un listino: componenti di un gruppo, etichette della bilancia,
+/// omaggi e resi. Non si tocca nemmeno chiedendo "Prezzi da listino".
+pub(crate) fn never_from_lists(note: &str) -> bool {
+    is_component(note) || [crate::scan::LABEL_PRICE_NOTE, FREE_GOODS, SOLD_PRICE].contains(&note)
+}
+
+/// Prezzo o sconto deciso da una persona.
+pub(crate) fn agreed(note: &str) -> bool {
+    note.starts_with(LAST_PRICE) || [PRICE_BY_HAND, DISCOUNT_BY_HAND, PRICE_FROM_TOTAL].contains(&note)
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub enum PriceListKind {
     /// Prezzi inseriti articolo per articolo
@@ -90,7 +128,7 @@ impl PriceList {
                 if self.percent.is_zero() {
                     b
                 } else {
-                    format!("{} {}{}%", b, if self.percent.is_sign_positive() { "+" } else { "" }, self.percent.normalize())
+                    format!("{} {}{}%", b, if self.percent.is_sign_positive() { "+" } else { "" }, crate::money::fmt_it_trim(self.percent, 0, 4))
                 }
             }
         }
@@ -156,6 +194,19 @@ pub fn round_to_step(v: Decimal, step: Decimal) -> Decimal {
     round_dp(v / step, 0) * step
 }
 
+/// Prezzo netto dopo una variazione percentuale. L'arrotondamento si fa sul prezzo che si
+/// espone: quello IVA inclusa (`gross_rate` è l'aliquota) oppure quello netto.
+pub fn varied_price(net: Decimal, percent: Decimal, step: Decimal, gross_rate: Option<Decimal>) -> Decimal {
+    let v = net * (Decimal::ONE + percent / Decimal::ONE_HUNDRED);
+    if step <= Decimal::ZERO {
+        return round_dp(v, 4);
+    }
+    match gross_rate {
+        Some(r) => net_from(round_to_step(v * (Decimal::ONE + r / Decimal::ONE_HUNDRED), step), true, r),
+        None => round_to_step(v, step),
+    }
+}
+
 fn net_from(price: Decimal, vat_included: bool, vat_rate: Decimal) -> Decimal {
     if vat_included {
         round_dp(price / (Decimal::ONE + vat_rate / Decimal::ONE_HUNDRED), 6)
@@ -183,7 +234,7 @@ pub fn list_price(
         .filter(|i| i.product_id == product.id && i.min_qty <= qty.abs().max(Decimal::ONE))
         .max_by(|a, b| a.min_qty.cmp(&b.min_qty));
     if let Some(i) = item {
-        let note = if i.min_qty > Decimal::ONE { format!("Listino {}, da {} pz", data.list.name, i.min_qty.normalize()) } else { format!("Listino {}", data.list.name) };
+        let note = if i.min_qty > Decimal::ONE { format!("Listino {}, da {} pz", data.list.name, crate::money::fmt_it_trim(i.min_qty, 0, 3)) } else { format!("Listino {}", data.list.name) };
         return Some((net_from(i.price, data.list.vat_included, vat_rate), note));
     }
     match data.list.kind {
@@ -279,7 +330,7 @@ pub fn quote(
             out.discounts = r.discount.trim().to_string();
             discount_set = true;
         }
-        out.source = if r.min_qty > Decimal::ONE { format!("Condizione particolare, da {} pz", r.min_qty.normalize()) } else { "Condizione particolare".into() };
+        out.source = if r.min_qty > Decimal::ONE { format!("Condizione particolare, da {} pz", crate::money::fmt_it_trim(r.min_qty, 0, 3)) } else { "Condizione particolare".into() };
     }
     // sconto abituale del soggetto
     if !discount_set {
@@ -352,6 +403,21 @@ mod tests {
         let items = vec![PriceListItem { list_id: 4, product_id: 7, min_qty: Decimal::ZERO, price: dec!(61) }];
         let q = quote(&p, dec!(1), d(1, 1), dec!(22), false, None, Some(ListData { list: &man, items: &items }), &[], &none);
         assert_eq!(q.price, dec!(50));
+    }
+
+    #[test]
+    fn variazione_dei_prezzi() {
+        // senza arrotondamento: quattro decimali, come i prezzi degli articoli
+        assert_eq!(varied_price(dec!(149), dec!(5), Decimal::ZERO, None), dec!(156.45));
+        assert_eq!(varied_price(dec!(1.23), dec!(3.3), Decimal::ZERO, Some(dec!(22))), dec!(1.2706));
+        // arrotondato il netto a 50 centesimi
+        assert_eq!(varied_price(dec!(149), dec!(5), dec!(0.50), None), dec!(156.50));
+        // arrotondato il prezzo al pubblico: 156,45 + 22% = 190,869 -> 191,00 IVA inclusa
+        let net = varied_price(dec!(149), dec!(5), dec!(1), Some(dec!(22)));
+        assert_eq!(crate::money::round2(net * dec!(1.22)), dec!(191.00));
+        // solo arrotondamento, e sconto del 100%
+        assert_eq!(varied_price(dec!(9.97), Decimal::ZERO, dec!(0.10), None), dec!(10.00));
+        assert_eq!(varied_price(dec!(9.97), dec!(-100), dec!(0.10), Some(dec!(22))), dec!(0));
     }
 
     #[test]

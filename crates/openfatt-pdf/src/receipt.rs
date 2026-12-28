@@ -17,6 +17,25 @@ enum Row {
     Gap(f32),
 }
 
+/// Testo a sinistra e valore a destra: se nella riga non ci stanno, il testo va a capo e il
+/// valore resta accanto all'ultima parte, o da solo sotto.
+fn pair(out: &mut Vec<Row>, left: &str, right: &str, size: f32, bold: bool, width: f32) {
+    let row = |left: String, right: &str| Row::Text { left, right: right.to_string(), size, bold, center: false };
+    let beside = |t: &str| text_width(t, size, bold) + 6.0 + text_width(right, size, bold) <= width;
+    if beside(left) {
+        return out.push(row(left.to_string(), right));
+    }
+    let mut parts = wrap(left, width, size, bold);
+    let last = parts.pop().unwrap_or_default();
+    out.extend(parts.into_iter().map(|p| row(p, "")));
+    if right.is_empty() || beside(&last) {
+        out.push(row(last, right));
+    } else {
+        out.push(row(last, ""));
+        out.push(row(String::new(), right));
+    }
+}
+
 fn rows(doc: &PrintDoc, width: f32) -> Vec<Row> {
     let mut out = Vec::new();
     let t = |left: &str, size: f32, bold: bool, center: bool| Row::Text { left: left.to_string(), right: String::new(), size, bold, center };
@@ -26,10 +45,11 @@ fn rows(doc: &PrintDoc, width: f32) -> Vec<Row> {
         }
     }
     out.push(Row::Rule);
-    out.push(t(&doc.title.to_uppercase(), 10.0, true, true));
-    out.push(t(&format!("N. {} del {}", doc.number, doc.date), 8.5, false, true));
+    let mut centered = |s: &str, size: f32, bold: bool| out.extend(wrap(s, width, size, bold).iter().map(|w| t(w, size, bold, true)));
+    centered(&doc.title.to_uppercase(), 10.0, true);
+    centered(&format!("N. {} del {}", doc.number, doc.date), 8.5, false);
     if let Some(w) = &doc.watermark {
-        out.push(t(w, 8.0, true, true));
+        centered(w, 8.0, true);
     }
     if !doc.recipient.is_empty() {
         out.push(Row::Gap(4.0));
@@ -59,24 +79,24 @@ fn rows(doc: &PrintDoc, width: f32) -> Vec<Row> {
         }
         if doc.show_prices {
             let qty = format!("  {} {} x {}{}", l.qty, l.unit, l.price, if l.discount.is_empty() { String::new() } else { format!(" -{}", l.discount) });
-            out.push(Row::Text { left: qty, right: l.total.clone(), size: 8.0, bold: false, center: false });
+            pair(&mut out, &qty, &l.total, 8.0, false, width);
         } else {
-            out.push(Row::Text { left: format!("  {} {}", l.qty, l.unit), right: String::new(), size: 8.0, bold: false, center: false });
+            pair(&mut out, &format!("  {} {}", l.qty, l.unit), "", 8.0, false, width);
         }
     }
     if doc.show_prices {
         out.push(Row::Rule);
         for (k, v, strong) in &doc.totals {
-            out.push(Row::Text { left: k.clone(), right: v.clone(), size: if *strong { 10.0 } else { 8.5 }, bold: *strong, center: false });
+            pair(&mut out, k, v, if *strong { 10.0 } else { 8.5 }, *strong, width);
         }
         if !doc.vat_rows.is_empty() {
             out.push(Row::Gap(3.0));
             for (rate, taxable, tax, _) in &doc.vat_rows {
-                out.push(Row::Text { left: format!("IVA {} su {}", rate, taxable), right: tax.clone(), size: 7.5, bold: false, center: false });
+                pair(&mut out, &format!("IVA {} su {}", rate, taxable), tax, 7.5, false, width);
             }
         }
-        for (date, amount, how) in &doc.payments {
-            out.push(Row::Text { left: format!("{} {}", date, how), right: amount.clone(), size: 7.5, bold: false, center: false });
+        for (date, how, amount) in &doc.payments {
+            pair(&mut out, &format!("{} {}", date, how), amount, 7.5, false, width);
         }
     }
     if !doc.notes.is_empty() {
@@ -127,12 +147,7 @@ pub fn render_roll(docs: &[PrintDoc], paper_mm: f32) -> Vec<u8> {
                     if *center {
                         pdf.text(w / 2.0, y, *size, *bold, left, Align::Center);
                     } else {
-                        let room = width - if right.is_empty() { 0.0 } else { text_width(right, *size, *bold) + 6.0 };
-                        let mut l = left.clone();
-                        while !l.is_empty() && text_width(&l, *size, *bold) > room {
-                            l.pop();
-                        }
-                        pdf.text(margin, y, *size, *bold, &l, Align::Left);
+                        pdf.text(margin, y, *size, *bold, left, Align::Left);
                         if !right.is_empty() {
                             pdf.text(w - margin, y, *size, *bold, right, Align::Right);
                         }
@@ -171,5 +186,27 @@ mod tests {
         assert!(s.contains("/Count 2"));
         assert!(s.contains("(Totale)"));
         assert!(s.matches("(A39 ").count() >= 2 || s.contains("A39"));
+    }
+
+    /// Sul rotolo da 58 mm quantità, prezzo e sconto non si tagliano: vanno a capo.
+    #[test]
+    fn rotolo_58mm_senza_testi_tagliati() {
+        let mut d = PrintDoc { title: "Fattura accompagnatoria".into(), number: "1234/A".into(), date: "28/11/2026".into(), show_prices: true, ..Default::default() };
+        d.lines.push(PrintLine { code: "A1".into(), description: "Articolo".into(), qty: "1.250".into(), unit: "conf".into(), price: "1.234,56".into(), discount: "10%+5%+3%".into(), total: "1.279.875,50".into(), ..Default::default() });
+        d.totals = vec![("Imponibile".into(), "1.279.875,50".into(), false), ("Totale documento".into(), "EUR 1.561.448,11".into(), true)];
+        d.payments = vec![("31/12/2026".into(), "Ricevuta bancaria".into(), "1.561.448,11".into())];
+        let width = 50.0 * MM;
+        let all = rows(&d, width);
+        let mut words = String::new();
+        for r in &all {
+            if let Row::Text { left, right, size, bold, .. } = r {
+                let gap = if right.is_empty() { 0.0 } else { 6.0 };
+                assert!(text_width(left, *size, *bold) + text_width(right, *size, *bold) + gap <= width + 0.1, "'{}' '{}'", left, right);
+                words.push_str(&format!("{} {} ", left.trim(), right));
+            }
+        }
+        for t in ["FATTURA ACCOMPAGNATORIA", "1.250 conf x 1.234,56 -10%+5%+3% 1.279.875,50", "Totale documento EUR 1.561.448,11", "Ricevuta bancaria 1.561.448,11"] {
+            assert!(words.split_whitespace().collect::<Vec<_>>().join(" ").contains(t), "manca '{}' in {}", t, words);
+        }
     }
 }

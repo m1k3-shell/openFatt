@@ -42,13 +42,13 @@ impl YearCheck {
     pub fn blocking(&self) -> Vec<String> {
         let mut v = Vec::new();
         if !self.drafts.is_empty() {
-            v.push(if self.drafts.len() == 1 { "1 documento fiscale in bozza".into() } else { format!("{} documenti fiscali in bozza", self.drafts.len()) });
+            v.push(openfatt_core::count(self.drafts.len(), "documento fiscale in bozza", "documenti fiscali in bozza"));
         }
         if !self.rejected.is_empty() {
-            v.push(format!("{} fatture elettroniche scartate da correggere", self.rejected.len()));
+            v.push(openfatt_core::count(self.rejected.len(), "fattura elettronica scartata da correggere", "fatture elettroniche scartate da correggere"));
         }
         if self.open_inventories > 0 {
-            v.push(if self.open_inventories == 1 { "1 inventario aperto".into() } else { format!("{} inventari aperti", self.open_inventories) });
+            v.push(openfatt_core::count(self.open_inventories, "inventario aperto", "inventari aperti"));
         }
         v
     }
@@ -104,7 +104,7 @@ impl Store {
             }
             let Some(p) = self.product(pid)? else { continue };
             if q < Decimal::ZERO {
-                c.negative_stock.push(format!("{} {} ({})", p.code, p.description, q.normalize()));
+                c.negative_stock.push(format!("{} {} ({})", p.code, p.description, openfatt_core::money::fmt_it_trim(q, 0, 3)));
             } else {
                 c.stock_value += q * p.cost;
                 c.stock_items += 1;
@@ -113,9 +113,9 @@ impl Store {
         c.stock_value = openfatt_core::money::round2(c.stock_value);
         for d in self.due_list(true, Some(to))? {
             if d.receivable {
-                c.open_receivables += d.residual();
+                c.open_receivables += d.residual_eur();
             } else {
-                c.open_payables += d.residual();
+                c.open_payables += d.residual_eur();
             }
         }
         Ok(c)

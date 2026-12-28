@@ -26,12 +26,16 @@ impl Default for State {
 }
 
 pub fn show(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
-    theme::title_row(ui, &["Sistema"], "Operazioni di fine anno", None, |_| {});
+    theme::title_row(ui, &["Sistema"], "Operazioni di fine anno", None, |ui| {
+        if theme::button(ui, icon::STETHOSCOPE, "Controllo dell'archivio").on_hover_text("Cerca numeri mancanti, consegne non fatturate, scadenze che non tornano: conviene farlo prima di chiudere l'anno").clicked() {
+            cx.nav.push(super::Nav::Go(super::Screen::Extra(super::business::Extra::Checkup)));
+        }
+    });
     ui.label(RichText::new("La numerazione dei documenti riparte da sola con il nuovo anno; giacenze, scadenzario e saldi di cassa proseguono senza riporti. La chiusura fa una copia di sicurezza dell'archivio e blocca i documenti dell'anno, che restano consultabili.").color(GRAY));
     ui.add_space(6.0);
     ui.horizontal(|ui| {
         ui.label("Anno");
-        if ui.add(egui::DragValue::new(&mut st.year).range(2000..=2100)).changed() {
+        if super::widgets::year_field(ui, &mut st.year) {
             st.check = None;
         }
         if theme::button(ui, icon::LIST_CHECKS, "Esegui i controlli").clicked() {
@@ -43,9 +47,9 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
         ui.horizontal(|ui| {
             theme::pill(ui, &format!("Anno {} chiuso", st.year), Tone::Positive);
             if let Ok(Some(c)) = cx.store.year_closure(st.year) {
-                ui.label(RichText::new(format!("il {} · copia: {}", &c.closed_at[..10.min(c.closed_at.len())], c.backup)).color(GRAY));
+                ui.label(RichText::new(format!("il {} · copia: {}", widgets::moment(&c.closed_at), c.backup)).color(GRAY));
             }
-            if ui.button("Riapri l'anno").clicked() {
+            if theme::button(ui, icon::LOCK_SIMPLE_OPEN, "Riapri l'anno").clicked() {
                 st.reopen = Some(st.year);
             }
         });
@@ -70,26 +74,40 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
                     });
                 }
             };
-            line(ui, c.drafts.is_empty(), true, if c.drafts.is_empty() { "Nessun documento fiscale in bozza".into() } else { if c.drafts.len() == 1 { "1 documento fiscale in bozza: emetterlo o eliminarlo".to_string() } else { format!("{} documenti fiscali in bozza: emetterli o eliminarli", c.drafts.len()) } }, &c.drafts);
-            line(ui, c.rejected.is_empty(), true, if c.rejected.is_empty() { "Nessuna fattura elettronica scartata".into() } else { if c.rejected.len() == 1 { "1 fattura elettronica scartata".to_string() } else { format!("{} fatture elettroniche scartate", c.rejected.len()) } }, &c.rejected);
-            line(ui, c.not_sent.is_empty(), false, if c.not_sent.is_empty() { "Tutte le fatture sono state trasmesse allo SdI".into() } else { if c.not_sent.len() == 1 { "1 fattura non ancora trasmessa allo SdI".to_string() } else { format!("{} fatture non ancora trasmesse allo SdI", c.not_sent.len()) } }, &c.not_sent);
-            line(ui, c.retail_pending == 0, false, if c.retail_pending == 0 { "Tutte le vendite al banco hanno il documento commerciale".into() } else { format!("{} vendite al banco senza documento commerciale", c.retail_pending) }, &[]);
-            line(ui, c.open_inventories == 0, true, if c.open_inventories == 0 { "Nessun inventario aperto".into() } else { if c.open_inventories == 1 { "1 inventario fisico aperto: chiuderlo o applicarlo".to_string() } else { format!("{} inventari fisici aperti: chiuderli o applicarli", c.open_inventories) } }, &[]);
-            line(ui, c.negative_stock.is_empty(), false, if c.negative_stock.is_empty() { "Nessuna giacenza negativa al 31/12".into() } else { format!("{} articoli con giacenza negativa al 31/12", c.negative_stock.len()) }, &c.negative_stock);
+            // «2 documenti in bozza: emetterli», o la frase di quando è tutto a posto
+            let found = |n: usize, fine: &str, one: &str, many: &str| match n {
+                0 => fine.to_string(),
+                1 => format!("1 {}", one),
+                n => format!("{} {}", n, many),
+            };
+            let n = c.drafts.len();
+            line(ui, n == 0, true, found(n, "Nessun documento fiscale in bozza", "documento fiscale in bozza: emetterlo o eliminarlo", "documenti fiscali in bozza: emetterli o eliminarli"), &c.drafts);
+            let n = c.rejected.len();
+            line(ui, n == 0, true, found(n, "Nessuna fattura elettronica scartata", "fattura elettronica scartata", "fatture elettroniche scartate"), &c.rejected);
+            let n = c.not_sent.len();
+            line(ui, n == 0, false, found(n, "Tutte le fatture sono state trasmesse allo SdI", "fattura non ancora trasmessa allo SdI", "fatture non ancora trasmesse allo SdI"), &c.not_sent);
+            let n = c.retail_pending;
+            line(ui, n == 0, false, found(n, "Tutte le vendite al banco hanno il documento commerciale", "vendita al banco senza documento commerciale", "vendite al banco senza documento commerciale"), &[]);
+            let n = c.open_inventories;
+            line(ui, n == 0, true, found(n, "Nessun inventario aperto", "inventario fisico aperto: chiuderlo o applicarlo", "inventari fisici aperti: chiuderli o applicarli"), &[]);
+            let n = c.negative_stock.len();
+            line(ui, n == 0, false, found(n, "Nessuna giacenza negativa al 31/12", "articolo con giacenza negativa al 31/12", "articoli con giacenza negativa al 31/12"), &c.negative_stock);
         });
         ui.add_space(8.0);
         theme::card(ui, &format!("Situazione al 31/12/{}", st.year), |_| {}, |ui| {
-            egui::Grid::new("ye_sum").num_columns(2).spacing([24.0, 4.0]).show(ui, |ui| {
-                ui.label("Valore del magazzino al costo");
-                ui.label(theme::medium(format!("€ {} ({} articoli)", eur(c.stock_value), c.stock_items)));
-                ui.end_row();
-                ui.label("Crediti verso clienti aperti");
-                ui.label(format!("€ {}", eur(c.open_receivables)));
-                ui.end_row();
-                ui.label("Debiti verso fornitori aperti");
-                ui.label(format!("€ {}", eur(c.open_payables)));
-                ui.end_row();
+            egui::Grid::new("ye_sum").num_columns(4).spacing([24.0, 5.0]).show(ui, |ui| {
+                for (name, v, note) in [
+                    ("Valore del magazzino al costo", c.stock_value, widgets::count(c.stock_items, "articolo", "articoli")),
+                    ("Crediti verso clienti aperti", c.open_receivables, String::new()),
+                    ("Debiti verso fornitori aperti", c.open_payables, String::new()),
+                ] {
+                    ui.label(name);
+                    widgets::right(ui, theme::medium(format!("€ {}", eur(v))));
+                    ui.label(theme::muted(note));
+                    ui.end_row();
+                }
             });
+            ui.add_space(4.0);
             ui.horizontal(|ui| {
                 if theme::button(ui, icon::FILE_PDF, "Inventario al 31/12 (PDF)").on_hover_text("Elenco valorizzato per il libro degli inventari").clicked() {
                     match crate::reports::inventory_valuation_pdf(cx.store, st.year).and_then(|pdf| crate::services::open_bytes(&format!("inventario_{}.pdf", st.year), &pdf)) {
@@ -121,7 +139,7 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
         match widgets::confirm(ui.ctx(), "Chiusura dell'anno", &format!("Fare la copia di sicurezza e bloccare i documenti del {}? L'anno si potrà riaprire.", st.year)) {
             Some(true) => {
                 st.confirm = false;
-                let name = format!("{}_chiusura_{}.gadb", cx.store.path().file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "archivio".into()), st.year);
+                let name = format!("{}_chiusura_{}.gadb", crate::config::copy_name(cx.store.path()).unwrap_or_else(|| "archivio".into()), st.year);
                 let dir = crate::config::backup_dir();
                 if let Some(c) = cx.msgs.check(cx.store.close_year(st.year, &dir.join(name)), "") {
                     cx.msgs.ok(format!("Anno {} chiuso; copia di sicurezza in {}", c.year, c.backup));
@@ -147,7 +165,7 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
 
 /// Archivio pulito per ripartire e report programmati.
 fn fresh_and_reports(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
-    ui.columns(2, |cols| {
+    theme::columns(ui, 2, |cols| {
         theme::card(&mut cols[0], "Archivio pulito", |_| {}, |ui| {
             ui.label(RichText::new("Un nuovo archivio con clienti, fornitori, articoli, listini, impostazioni e utenti, ma senza documenti né movimenti: per ricominciare da zero o separare gli anni. Questo archivio resta com'è.").color(GRAY));
             ui.checkbox(&mut st.fresh.0, "Giacenze di magazzino come carico iniziale");
@@ -162,14 +180,18 @@ fn fresh_and_reports(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
                             cx.msgs.info_dialog(
                                 "Archivio pulito creato",
                                 format!(
-                                    "{}\n\n{} clienti e fornitori, {} articoli; {} giacenze iniziali e {} saldi iniziali al {}.{}\n\nSi apre da Archivio > Apri.",
+                                    "{}\n\nClienti e fornitori: {}\nArticoli: {}\nGiacenze iniziali: {}\nSaldi iniziali al {}: {}{}\n\nSi apre da Archivi > Apri un altro archivio.",
                                     p.display(),
                                     r.parties,
                                     r.products,
                                     r.stock_rows,
-                                    r.balances,
                                     start.format("%d/%m/%Y"),
-                                    if r.open_dues > 0 { format!("\n{} scadenze ancora aperte restano in questo archivio: incassarle qui.", r.open_dues) } else { String::new() }
+                                    r.balances,
+                                    match r.open_dues {
+                                        0 => String::new(),
+                                        1 => "\n\nUna scadenza ancora aperta resta in questo archivio: incassarla qui.".to_string(),
+                                        n => format!("\n\n{} scadenze ancora aperte restano in questo archivio: incassarle qui.", n),
+                                    }
                                 ),
                             );
                         }
@@ -195,13 +217,13 @@ fn fresh_and_reports(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
                         save |= ui.selectable_value(&mut r.every, openfatt_store::Every::Weekly, "ogni settimana").changed();
                         save |= ui.selectable_value(&mut r.every, openfatt_store::Every::Monthly, "ogni mese").changed();
                     });
-                    if ui.button(if r.folder.is_empty() { "cartella...".to_string() } else { widgets::truncate(&r.folder, 28) }).on_hover_text(&r.folder).clicked() {
+                    if theme::button(ui, icon::FOLDER_OPEN, &if r.folder.is_empty() { "Cartella...".to_string() } else { widgets::truncate(&r.folder, 28) }).on_hover_text(&r.folder).clicked() {
                         if let Some(d) = rfd::FileDialog::new().pick_folder() {
                             r.folder = d.display().to_string();
                             save = true;
                         }
                     }
-                    if ui.small_button(icon::TRASH).clicked() {
+                    if theme::row_button(ui, icon::TRASH, "Elimina").clicked() {
                         remove = Some(i);
                     }
                 });
@@ -214,13 +236,13 @@ fn fresh_and_reports(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
                 save = true;
             }
             ui.horizontal(|ui| {
-                if ui.small_button(format!("{}  Report", icon::PLUS)).clicked() {
+                if theme::button(ui, icon::PLUS, "Report").clicked() {
                     list.push(openfatt_store::ScheduledReport { enabled: true, ..Default::default() });
                     save = true;
                 }
-                if ui.small_button("Prepara ora quelli in scadenza").clicked() {
+                if theme::button_enabled(ui, !list.is_empty(), icon::PLAY, "Prepara ora quelli in scadenza").clicked() {
                     let (files, errs) = crate::reports::run_scheduled(cx.store, chrono::Local::now().date_naive());
-                    cx.msgs.ok(format!("{} file preparati", files.len()));
+                    cx.msgs.ok(widgets::count(files.len(), "file preparato", "file preparati"));
                     for e in errs {
                         cx.msgs.warn(e);
                     }

@@ -35,13 +35,21 @@ fn kind_label(k: &str) -> &'static str {
     }
 }
 
+/// Chiave di una riga: un documento ne ha una per ogni ritenuta e per ogni pagamento.
+fn row_key(r: &WithholdingRow) -> i64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (r.document_id, r.kind.as_str(), r.reason.as_str(), r.rate, r.paid_on).hash(&mut h);
+    h.finish() as i64
+}
+
 pub fn view(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, year: i32) {
     ui.horizontal(|ui| {
         ui.selectable_value(&mut st.purchases, true, "Compensi pagati (sostituto d'imposta)");
         ui.selectable_value(&mut st.purchases, false, "Ritenute subite (fatture emesse)");
     });
     ui.label(RichText::new(if st.purchases {
-        format!("Parcelle e provvigioni ricevute, nell'anno del pagamento ({}): sono i dati per le certificazioni dei percipienti e per il commercialista che prepara la CU e il 770. I documenti dell'anno non ancora pagati sono indicati a parte.", year)
+        format!("Parcelle e provvigioni ricevute, nell'anno del pagamento ({}): sono i dati per le certificazioni dei percipienti e per il commercialista che prepara la CU e il 770. Una parcella pagata in più volte ha una riga per ogni pagamento; quello che resta da pagare è indicato a parte.", year)
     } else {
         format!("Ritenute e contributi trattenuti dai clienti sulle fatture incassate nel {}: da ritrovare nelle certificazioni ricevute.", year)
     }).color(theme::MUTED));
@@ -101,7 +109,7 @@ pub fn view(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, year: i32) {
             });
         st.grid.version = version;
         let h = (ui.available_height() - 20.0).max(220.0);
-        st.grid.show(ui, cx.store, &cols, &refs, |r| r.document_id.wrapping_mul(10).wrapping_add(r.kind.len() as i64 + r.kind.bytes().last().unwrap_or(0) as i64), h, false, 26.0);
+        st.grid.show(ui, cx.store, &cols, &refs, |r| row_key(r), h, false, 26.0);
         if let Some(id) = open_req.get() {
             cx.nav.push(Nav::OpenDocument(id));
         }
@@ -118,26 +126,23 @@ fn enasarco_card(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
     theme::card(ui, "Contributo Enasarco (agenti di commercio)", |_| {}, |ui| {
         ui.label(RichText::new("Nelle fatture al preponente il contributo a carico dell'agente si trattiene come ritenuta RT04, fino al massimale provvigionale dell'anno per ciascun preponente. Aggiornare ogni anno con i valori pubblicati dalla Fondazione Enasarco.").color(theme::MUTED));
         ui.horizontal(|ui| {
-            save |= ui.radio_value(&mut s.multi, false, "Monomandatario").changed();
-            save |= ui.radio_value(&mut s.multi, true, "Plurimandatario").changed();
+            save |= theme::choice(ui, &mut s.multi, false, "Monomandatario").changed();
+            save |= theme::choice(ui, &mut s.multi, true, "Plurimandatario").changed();
             ui.add_space(12.0);
             save |= ui.checkbox(&mut s.no_cap, "Società di capitali (nessun massimale)").changed();
         });
         let mut remove = None;
         egui::Grid::new("enasarco_years").striped(true).num_columns(6).spacing([10.0, 4.0]).show(ui, |ui| {
-            for h in ["Anno", "Aliquota totale %", "A carico dell'agente %", "Massimale mono €", "Massimale pluri €", ""] {
-                ui.label(theme::medium(h).size(12.0).color(theme::MUTED));
+            if !s.years.is_empty() {
+                widgets::heads(ui, &["Anno", ">Aliquota totale %", ">A carico dell'agente %", ">Massimale mono €", ">Massimale pluri €", ""]);
             }
-            ui.end_row();
             for (i, y) in s.years.iter_mut().enumerate() {
-                if ui.push_id(("ena_y", i), |ui| ui.add(egui::DragValue::new(&mut y.year).range(2000..=2100).speed(0.1))).inner.changed() {
-                    save = true;
-                }
+                save |= ui.push_id(("ena_y", i), |ui| widgets::year_field(ui, &mut y.year)).inner;
                 save |= widgets::dec_field(ui, ("ena_r", i), &mut y.rate, 60.0, 2);
                 save |= widgets::dec_field(ui, ("ena_a", i), &mut y.agent_rate, 60.0, 2);
-                save |= widgets::dec_field(ui, ("ena_m", i), &mut y.cap_single, 100.0, 2);
-                save |= widgets::dec_field(ui, ("ena_p", i), &mut y.cap_multi, 100.0, 2);
-                if ui.small_button(icon::TRASH).clicked() {
+                save |= widgets::money_field(ui, ("ena_m", i), &mut y.cap_single, 100.0, 2);
+                save |= widgets::money_field(ui, ("ena_p", i), &mut y.cap_multi, 100.0, 2);
+                if theme::row_button(ui, icon::TRASH, "Elimina").clicked() {
                     remove = Some(i);
                 }
                 ui.end_row();
@@ -148,7 +153,7 @@ fn enasarco_card(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
             save = true;
         }
         ui.horizontal(|ui| {
-            if ui.button(format!("{}  Anno", icon::PLUS)).clicked() {
+            if theme::button(ui, icon::PLUS, "Anno").clicked() {
                 let last = s.years.iter().max_by_key(|y| y.year).cloned().unwrap_or_default();
                 s.years.push(EnasarcoYear { year: if last.year == 0 { chrono::Datelike::year(&chrono::Local::now().date_naive()) } else { last.year + 1 }, ..last });
                 save = true;

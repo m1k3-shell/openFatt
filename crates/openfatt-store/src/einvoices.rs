@@ -1,6 +1,5 @@
 //! Fatture elettroniche inviate e ricevute, con la cronologia delle notifiche SdI.
 
-use chrono::Datelike;
 use rusqlite::{params, OptionalExtension, Row};
 use rust_decimal::Decimal;
 use sha2::{Digest, Sha256};
@@ -12,14 +11,40 @@ use openfatt_fatturapa::FatturaElettronica;
 
 use crate::{dec_from_sql, dec_to_sql, now_sql, Result, Store, StoreError};
 
+/// Esito di un invio via PEC, dalle ricevute del gestore.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PecReceipt {
+    /// Accettata dal gestore del mittente
+    Accepted,
+    /// Consegnata nella casella dello SdI
+    Delivered,
+    /// Preavviso: dopo 12 ore non è ancora consegnata
+    Late,
+    /// Non accettata o non consegnata
+    Failed,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Direction {
     Out,
     In,
 }
 
+/// Di chi è una fattura elettronica rispetto a questa azienda.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InvoiceSide {
+    /// Ricevuta: siamo il cliente (o i dati dell'azienda non ci sono ancora)
+    Received,
+    /// Emessa da questa azienda
+    Issued,
+    /// Integrazione o autofattura preparata da questa azienda come cliente
+    OwnCopy,
+    /// Fra altri soggetti
+    Stranger,
+}
+
 impl Direction {
-    fn code(self) -> &'static str {
+    pub(crate) fn code(self) -> &'static str {
         match self {
             Direction::Out => "OUT",
             Direction::In => "IN",
@@ -97,16 +122,16 @@ impl EInvoiceStatus {
     }
 }
 
+/// Dati di una fattura elettronica senza i file: gli elenchi, la Home e i promemoria non
+/// tengono in memoria gli XML (con gli allegati possono essere centinaia di MB).
 #[derive(Debug, Clone)]
-pub struct EInvoice {
+pub struct EInvoiceInfo {
     pub id: i64,
     pub direction: Direction,
     pub document_id: Option<i64>,
     pub file_name: String,
     pub sdi_id: String,
     pub status: EInvoiceStatus,
-    pub xml: Vec<u8>,
-    pub original: Option<Vec<u8>>,
     pub hash: String,
     pub party_name: String,
     pub party_vat: String,
@@ -117,6 +142,27 @@ pub struct EInvoice {
     pub created_at: String,
     pub sent_at: Option<String>,
     pub last_message: String,
+    /// Verso la Pubblica Amministrazione (formato FPA12)
+    pub pa: bool,
+    /// C'è il file firmato
+    pub signed: bool,
+    /// Invio interrotto senza sapere se il messaggio è partito
+    pub unsure: bool,
+}
+
+/// Fattura elettronica con i file.
+#[derive(Debug, Clone)]
+pub struct EInvoice {
+    pub info: EInvoiceInfo,
+    pub xml: Vec<u8>,
+    pub original: Option<Vec<u8>>,
+}
+
+impl std::ops::Deref for EInvoice {
+    type Target = EInvoiceInfo;
+    fn deref(&self) -> &EInvoiceInfo {
+        &self.info
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -129,29 +175,65 @@ pub struct EInvoiceEvent {
     pub file_name: String,
 }
 
-const COLS: &str = "id, direction, document_id, file_name, sdi_id, status, xml, original, hash, party_name, party_vat, doc_type, doc_number, doc_date, total, created_at, sent_at, last_message";
+const INFO: &str = "id, direction, document_id, file_name, sdi_id, status, hash, party_name, party_vat, doc_type, doc_number, doc_date, total, created_at, sent_at, last_message,
+    instr(substr(xml, 1, 600), CAST('versione=\"FPA12\"' AS BLOB)) > 0, original IS NOT NULL, unsure";
 
-fn row_to_einvoice(r: &Row) -> rusqlite::Result<EInvoice> {
-    Ok(EInvoice {
+fn row_to_info(r: &Row) -> rusqlite::Result<EInvoiceInfo> {
+    Ok(EInvoiceInfo {
         id: r.get(0)?,
         direction: if r.get::<_, String>(1)? == "IN" { Direction::In } else { Direction::Out },
         document_id: r.get(2)?,
         file_name: r.get(3)?,
         sdi_id: r.get::<_, Option<String>>(4)?.unwrap_or_default(),
         status: EInvoiceStatus::from_code(&r.get::<_, String>(5)?),
-        xml: r.get(6)?,
-        original: r.get(7)?,
-        hash: r.get(8)?,
-        party_name: r.get::<_, Option<String>>(9)?.unwrap_or_default(),
-        party_vat: r.get::<_, Option<String>>(10)?.unwrap_or_default(),
-        doc_type: r.get::<_, Option<String>>(11)?.unwrap_or_default(),
-        doc_number: r.get::<_, Option<String>>(12)?.unwrap_or_default(),
-        doc_date: r.get::<_, Option<String>>(13)?.unwrap_or_default(),
-        total: dec_from_sql(r.get(14)?),
-        created_at: r.get(15)?,
-        sent_at: r.get(16)?,
-        last_message: r.get::<_, Option<String>>(17)?.unwrap_or_default(),
+        hash: r.get(6)?,
+        party_name: r.get::<_, Option<String>>(7)?.unwrap_or_default(),
+        party_vat: r.get::<_, Option<String>>(8)?.unwrap_or_default(),
+        doc_type: r.get::<_, Option<String>>(9)?.unwrap_or_default(),
+        doc_number: r.get::<_, Option<String>>(10)?.unwrap_or_default(),
+        doc_date: r.get::<_, Option<String>>(11)?.unwrap_or_default(),
+        total: dec_from_sql(r.get(12)?),
+        created_at: r.get(13)?,
+        sent_at: r.get(14)?,
+        last_message: r.get::<_, Option<String>>(15)?.unwrap_or_default(),
+        pa: r.get(16)?,
+        signed: r.get(17)?,
+        unsure: r.get(18)?,
     })
+}
+
+impl EInvoiceInfo {
+    pub fn is_signed(&self) -> bool {
+        self.signed && self.file_name.to_ascii_lowercase().ends_with(".p7m")
+    }
+    /// Fattura verso la Pubblica Amministrazione (formato FPA12).
+    pub fn is_pa(&self) -> bool {
+        self.pa
+    }
+    /// Segnata a mano come già registrata.
+    pub fn is_marked_by_hand(&self) -> bool {
+        self.direction == Direction::In && self.status == EInvoiceStatus::Registered && self.last_message == BY_HAND
+    }
+    /// Risulta registrata ma il suo acquisto non c'è (segnata a mano, o acquisto eliminato con
+    /// una versione precedente): si può riportare fra quelle da registrare.
+    pub fn can_go_back(&self) -> bool {
+        self.is_marked_by_hand() || (self.direction == Direction::In && self.status == EInvoiceStatus::Registered && self.document_id.is_none() && !self.is_own_copy())
+    }
+    /// Si può inviare subito: firmata se serve, e senza un invio precedente da verificare.
+    pub fn can_send(&self) -> bool {
+        self.direction == Direction::Out && self.status == EInvoiceStatus::ToSend && !self.unsure && (!self.pa || self.is_signed())
+    }
+    /// Un invio in corso, o di esito incerto: finché non si chiarisce il file non si tocca.
+    fn check_not_leaving(&self, what: &str) -> Result<()> {
+        if self.unsure && self.status == EInvoiceStatus::ToSend {
+            return Err(StoreError::Invalid(format!("Non si può {}: {}", what, MAYBE_SENT)));
+        }
+        Ok(())
+    }
+    /// Copia, restituita dallo SdI, di un'integrazione o autofattura: non è un acquisto.
+    pub fn is_own_copy(&self) -> bool {
+        self.direction == Direction::In && openfatt_fatturapa::to_domain::is_self_issued(&self.doc_type)
+    }
 }
 
 impl EInvoice {
@@ -170,14 +252,6 @@ impl EInvoice {
             None => (&self.file_name, &self.xml),
         }
     }
-    pub fn is_signed(&self) -> bool {
-        self.original.is_some() && self.file_name.to_ascii_lowercase().ends_with(".p7m")
-    }
-    /// Fattura verso la Pubblica Amministrazione (formato FPA12).
-    pub fn is_pa(&self) -> bool {
-        let head = &self.xml[..self.xml.len().min(600)];
-        String::from_utf8_lossy(head).contains("versione=\"FPA12\"")
-    }
 }
 
 pub fn sha256_hex(data: &[u8]) -> String {
@@ -185,11 +259,85 @@ pub fn sha256_hex(data: &[u8]) -> String {
     h.iter().map(|b| format!("{:02x}", b)).collect()
 }
 
-fn stem(name: &str) -> String {
+pub(crate) fn stem(name: &str) -> String {
     let n = name.rsplit(['/', '\\']).next().unwrap_or(name);
     let n = n.strip_suffix(".p7m").or_else(|| n.strip_suffix(".P7M")).unwrap_or(n);
     let n = n.strip_suffix(".xml").or_else(|| n.strip_suffix(".XML")).unwrap_or(n);
     n.to_ascii_uppercase()
+}
+
+/// Quello che distingue una fattura ricevuta dalle altre.
+struct IncomingKey {
+    hash: String,
+    number: String,
+    date: String,
+    supplier: String,
+    total: Decimal,
+}
+
+fn incoming_key(xml: &[u8], f: &FatturaElettronica) -> Result<IncomingKey> {
+    let body = f.bodies.first().ok_or_else(|| StoreError::Invalid("fattura senza corpo".into()))?;
+    let d = &body.dati_generali.documento;
+    let ced = &f.header.cedente.id_fiscale_iva;
+    Ok(IncomingKey {
+        hash: sha256_hex(xml),
+        // un file può contenere più fatture (un lotto): si vede subito quante sono
+        number: if f.bodies.len() > 1 { format!("{} (+{})", d.numero, f.bodies.len() - 1) } else { d.numero.clone() },
+        date: d.data.map(|x| x.format("%Y-%m-%d").to_string()).unwrap_or_default(),
+        supplier: format!("{}{}", ced.paese, ced.codice),
+        total: f.bodies.iter().map(openfatt_fatturapa::to_domain::declared_total).sum(),
+    })
+}
+
+/// Nota sulle copie di integrazioni e autofatture restituite dallo SdI.
+const OWN_COPY: &str = "Copia della propria integrazione, restituita dallo SdI";
+/// Nota scritta un attimo prima di inviare: se resta, l'invio è in corso o si è interrotto.
+const SENDING: &str = "Invio in corso";
+/// Dopo questi minuti un invio rimasto "in corso" si è di certo interrotto.
+const SENDING_MINUTES: i64 = 10;
+/// Nota sulle fatture caricate a mano sul portale.
+const ON_PORTAL: &str = "Caricata manualmente sul portale";
+/// Perché una fattura in corso di invio, o partita non si sa, non si tocca.
+pub(crate) const MAYBE_SENT: &str = "la fattura elettronica è in corso di invio allo SdI, o l'invio si è interrotto e non si sa se è partita. «Ricevi dalla PEC» lo chiarisce con le ricevute del gestore; se nella casella PEC non risulta inviata, «Non è partita» in Fatture elettr. > Fatture inviate la riporta fra quelle da inviare";
+/// Nota sulle fatture ricevute tolte a mano da quelle da registrare.
+const BY_HAND: &str = "Segnata come già registrata";
+
+/// "DDT 77", "N. 0077", "77": stesso numero.
+pub(crate) fn same_number(s: &str) -> String {
+    let t: String = s.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_ascii_uppercase();
+    let mut t = t.as_str();
+    for p in ["DDT", "NR", "N"] {
+        if let Some(rest) = t.strip_prefix(p) {
+            if rest.starts_with(|c: char| c.is_ascii_digit()) {
+                t = rest;
+                break;
+            }
+        }
+    }
+    t.trim_start_matches('0').to_string()
+}
+
+/// Differenze fra una fattura ricevuta com'è registrata e quello che il fornitore ha dichiarato:
+/// non si correggono da sole, si segnalano.
+fn declared_differences(doc: &Document, body: &openfatt_fatturapa::model::Body, dues: &[openfatt_core::model::DueDate]) -> Vec<String> {
+    let mut out = Vec::new();
+    let Ok(t) = openfatt_core::calc::compute(doc) else {
+        return vec!["Attenzione: gli importi di questa fattura non si riescono a ricalcolare: controllare aliquote e nature delle righe.".into()];
+    };
+    let eur = |d: Decimal| openfatt_core::money::fmt_eur(d);
+    let (taxable, tax) = body.riepilogo.iter().fold((Decimal::ZERO, Decimal::ZERO), |a, r| (a.0 + r.imponibile_importo, a.1 + r.imposta));
+    if !body.riepilogo.is_empty() && ((t.taxable - taxable.abs()).abs() >= Decimal::ONE || (t.tax - tax.abs()).abs() >= Decimal::ONE) {
+        out.push(format!("Attenzione: dalle righe risultano imponibile {} e IVA {}, ma il fornitore ha dichiarato {} e {}: controllare prima di registrare l'IVA.", eur(t.taxable), eur(t.tax), eur(taxable.abs()), eur(tax.abs())));
+    }
+    let withheld: Decimal = body.dati_generali.documento.dati_ritenuta.iter().map(|r| r.importo_ritenuta).sum();
+    if (t.withholding_total - withheld).abs() > Decimal::new(5, 2) {
+        out.push(format!("Attenzione: la ritenuta ricalcolata è {}, quella indicata dal fornitore {}.", eur(t.withholding_total), eur(withheld)));
+    }
+    let sum: Decimal = dues.iter().map(|d| d.amount).sum();
+    if !dues.is_empty() && (sum - t.net_to_pay).abs() >= Decimal::ONE {
+        out.push(format!("Attenzione: le scadenze indicate dal fornitore fanno {}, il netto a pagare è {}.", eur(sum), eur(t.net_to_pay)));
+    }
+    out
 }
 
 impl Store {
@@ -201,7 +349,7 @@ impl Store {
             return Err(StoreError::Invalid("Il documento deve essere emesso".into()));
         }
         let tx = self.begin()?;
-        self.conn().execute("DELETE FROM einvoices WHERE document_id = ?1 AND direction = 'OUT' AND status = 'DA_INVIARE'", [doc.id])?;
+        self.drop_unsent_einvoice(doc.id)?;
         let active: Option<String> = self
             .conn()
             .query_row(
@@ -241,32 +389,53 @@ impl Store {
 
     pub fn einvoice(&self, id: i64) -> Result<EInvoice> {
         self.conn()
-            .query_row(&format!("SELECT {} FROM einvoices WHERE id = ?1", COLS), [id], row_to_einvoice)
+            .query_row(&format!("SELECT {}, xml, original FROM einvoices WHERE id = ?1", INFO), [id], |r| Ok(EInvoice { info: row_to_info(r)?, xml: r.get(19)?, original: r.get(20)? }))
             .optional()?
             .ok_or_else(|| StoreError::NotFound("fattura elettronica".into()))
     }
 
-    pub fn einvoices(&self, dir: Direction, search: &str, year: Option<i32>) -> Result<Vec<EInvoice>> {
-        let like = format!("%{}%", search.trim());
+    /// Elenco delle fatture elettroniche, senza i file (vedi [`Store::einvoice`]).
+    pub fn einvoices(&self, dir: Direction, search: &str, year: Option<i32>) -> Result<Vec<EInvoiceInfo>> {
+        let found = self.einvoices_where(dir, search, year, false)?;
+        if found.is_empty() && openfatt_core::find::Query::new(search).has_short_numbers() {
+            return self.einvoices_where(dir, search, year, true);
+        }
+        Ok(found)
+    }
+
+    fn einvoices_where(&self, dir: Direction, search: &str, year: Option<i32>, loose: bool) -> Result<Vec<EInvoiceInfo>> {
         let mut st = self.conn().prepare(&format!(
             "SELECT {} FROM einvoices WHERE direction = ?1
-             AND (?2 = '%%' OR party_name LIKE ?2 OR file_name LIKE ?2 OR doc_number LIKE ?2 OR party_vat LIKE ?2)
+             AND (?2 = '' OR trova_num(?2, ?4, doc_number, party_name, file_name, party_vat))
              AND (?3 IS NULL OR substr(doc_date, 1, 4) = ?3)
              ORDER BY doc_date DESC, id DESC",
-            COLS
+            INFO
         ))?;
-        let rows = st.query_map(params![dir.code(), like, year.map(|y| y.to_string())], row_to_einvoice)?;
+        let rows = st.query_map(params![dir.code(), search.trim(), year.map(|y| y.to_string()), loose], row_to_info)?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    /// Fatture negli stati indicati, qualunque sia l'anno. Con `sent_after` quelle consegnate o
+    /// trasmesse prima di quella data non si leggono nemmeno.
+    pub fn einvoices_in(&self, dir: Direction, statuses: &[EInvoiceStatus], sent_after: Option<chrono::NaiveDate>) -> Result<Vec<EInvoiceInfo>> {
+        let marks: Vec<String> = statuses.iter().map(|s| format!("'{}'", s.code())).collect();
+        let mut st = self.conn().prepare(&format!(
+            "SELECT {} FROM einvoices WHERE direction = ?1 AND status IN ({}) AND (?2 IS NULL OR substr(COALESCE(sent_at, created_at), 1, 10) >= ?2) ORDER BY doc_date DESC, id DESC",
+            INFO,
+            marks.join(",")
+        ))?;
+        let rows = st.query_map(params![dir.code(), sent_after.map(|d| d.format("%Y-%m-%d").to_string())], row_to_info)?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
     /// Fatture ricevute arrivate nell'archivio fra le due date (comprese), qualunque sia la
     /// loro data.
-    pub fn einvoices_received_between(&self, from: chrono::NaiveDate, to: chrono::NaiveDate) -> Result<Vec<EInvoice>> {
+    pub fn einvoices_received_between(&self, from: chrono::NaiveDate, to: chrono::NaiveDate) -> Result<Vec<EInvoiceInfo>> {
         let mut st = self.conn().prepare(&format!(
             "SELECT {} FROM einvoices WHERE direction = 'IN' AND substr(created_at, 1, 10) BETWEEN ?1 AND ?2 ORDER BY created_at, id",
-            COLS
+            INFO
         ))?;
-        let rows = st.query_map(params![from.format("%Y-%m-%d").to_string(), to.format("%Y-%m-%d").to_string()], row_to_einvoice)?;
+        let rows = st.query_map(params![from.format("%Y-%m-%d").to_string(), to.format("%Y-%m-%d").to_string()], row_to_info)?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
@@ -301,14 +470,187 @@ impl Store {
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
+    /// La fattura è partita. Errore se nel frattempo non c'è più: va annotato altrove. Una che
+    /// ha già avuto una ricevuta resta com'è.
     pub fn mark_einvoice_sent(&self, id: i64, channel_note: &str) -> Result<()> {
         let _g = self.need(crate::Area::EInvoice)?;
-        self.conn().execute(
-            "UPDATE einvoices SET status = 'INVIATA', sent_at = ?1, updated_at = ?1, last_message = ?2 WHERE id = ?3 AND status IN ('DA_INVIARE','INVIATA')",
+        let n = self.conn().execute(
+            "UPDATE einvoices SET status = 'INVIATA', sent_at = ?1, updated_at = ?1, last_message = ?2, unsure = 0 WHERE id = ?3 AND status IN ('DA_INVIARE','INVIATA')",
             params![now_sql(), channel_note, id],
         )?;
+        if n == 0 {
+            self.einvoice(id)?;
+        }
         self.audit("einvoice", id, "sent", channel_note)?;
         Ok(())
+    }
+
+    /// Caricata a mano sul portale Fatture e Corrispettivi.
+    pub fn mark_einvoice_on_portal(&self, id: i64) -> Result<()> {
+        self.mark_einvoice_sent(id, ON_PORTAL)
+    }
+
+    /// Si sta per inviare. Si scrive prima: se il computer si spegne a metà resta il dubbio.
+    /// Errore se intanto la fattura non è più da inviare (l'ha mandata un'altra postazione), o se
+    /// il suo invio precedente è in dubbio e l'utente non ha deciso di ripeterlo (`again`).
+    pub fn begin_einvoice_sending(&self, id: i64, again: bool) -> Result<()> {
+        let _g = self.need(crate::Area::EInvoice)?;
+        let n = self.conn().execute(
+            "UPDATE einvoices SET unsure = 1, updated_at = ?1, last_message = ?2 WHERE id = ?3 AND direction = 'OUT' AND status = 'DA_INVIARE' AND (unsure = 0 OR ?4)",
+            params![now_sql(), SENDING, id, again],
+        )?;
+        if n == 0 {
+            let e = self.einvoice(id)?;
+            return Err(StoreError::Invalid(if e.unsure && e.status == EInvoiceStatus::ToSend { MAYBE_SENT.to_string() } else { "non è più fra quelle da inviare".into() }));
+        }
+        self.audit("einvoice", id, "unsure", SENDING)
+    }
+
+    /// L'invio ripetuto di una fattura in dubbio non è riuscito: questo di certo non è partito,
+    /// ma del precedente non si sa ancora.
+    pub fn einvoice_retry_failed(&self, id: i64, error: &str) -> Result<()> {
+        let _g = self.need(crate::Area::EInvoice)?;
+        let note = format!("Invio precedente da verificare. L'ultimo tentativo non è riuscito: {}", error);
+        self.conn().execute("UPDATE einvoices SET updated_at = ?1, last_message = ?2 WHERE id = ?3 AND status = 'DA_INVIARE' AND unsure = 1", params![now_sql(), note, id])?;
+        self.audit("einvoice", id, "retry_failed", error)
+    }
+
+    /// L'utente ha controllato nella casella PEC che un invio interrotto era partito.
+    pub fn einvoice_did_leave(&self, id: i64) -> Result<()> {
+        let e = self.einvoice(id)?;
+        if !e.unsure || e.status != EInvoiceStatus::ToSend {
+            return Err(StoreError::Invalid("L'invio di questa fattura non è in dubbio".into()));
+        }
+        self.mark_einvoice_sent(id, "Partita: controllato nella casella PEC")
+    }
+
+    /// L'utente ha controllato nella casella PEC che un invio interrotto non era partito.
+    pub fn einvoice_did_not_leave(&self, id: i64) -> Result<()> {
+        let e = self.einvoice(id)?;
+        if !e.unsure || e.status != EInvoiceStatus::ToSend {
+            return Err(StoreError::Invalid("L'invio di questa fattura non è in dubbio".into()));
+        }
+        let since: String = self.conn().query_row("SELECT COALESCE(updated_at, '') FROM einvoices WHERE id = ?1", [id], |r| r.get(0))?;
+        let since = chrono::NaiveDateTime::parse_from_str(&since, "%Y-%m-%d %H:%M:%S").unwrap_or_default();
+        if e.last_message == SENDING && (crate::now() - since).num_minutes().abs() < SENDING_MINUTES {
+            return Err(StoreError::Invalid(format!("L'invio è cominciato da poco, forse su un altro computer: attendere {} minuti", SENDING_MINUTES)));
+        }
+        self.mark_einvoice_not_sent(id, "nella casella PEC non risulta inviata")
+    }
+
+    /// Fattura trasmessa con un altro programma e importata: la data che ha qui è quella della
+    /// consegna, che viene dopo la ricezione da parte dello SdI.
+    fn sent_by_another_program(&self, id: i64) -> Result<bool> {
+        let last: Option<String> = self.conn().query_row("SELECT action FROM audit WHERE entity = 'einvoice' AND entity_id = ?1 AND action IN ('create', 'import') ORDER BY id DESC LIMIT 1", [id], |r| r.get(0)).optional()?;
+        Ok(last.as_deref() == Some("import"))
+    }
+
+    /// Quante volte il file è partito verso lo SdI, per quel che risulta qui: gli invii dalla
+    /// PEC, anche di esito incerto, e quelli segnati a mano.
+    fn times_sent(&self, id: i64) -> Result<usize> {
+        let mut st = self.conn().prepare("SELECT action, COALESCE(details, '') FROM audit WHERE entity = 'einvoice' AND entity_id = ?1 ORDER BY id")?;
+        let rows = st.query_map([id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        // `open`: invii cominciati di cui non si sa ancora l'esito
+        let (mut times, mut open) = (0usize, 0usize);
+        for row in rows {
+            let (action, note) = row?;
+            match action.as_str() {
+                "unsure" if note == SENDING => (times, open) = (times + 1, open + 1),
+                "retry_failed" => (times, open) = (times.saturating_sub(1), open.saturating_sub(1)),
+                // l'esito degli invii cominciati sopra
+                "sent" if open > 0 && note != ON_PORTAL => open = 0,
+                "sent" => times += 1,
+                "not_sent" => (times, open) = (times.saturating_sub(open.max(1)), 0),
+                "unsent" => (times, open) = (times.saturating_sub(1), 0),
+                // il numero interno di una fattura eliminata si riusa
+                "create" | "delete" => (times, open) = (0, 0),
+                _ => {}
+            }
+        }
+        Ok(times)
+    }
+
+    /// Non si sa se il messaggio è partito: il collegamento è caduto durante l'invio. La fattura
+    /// resta da inviare, ma con un avviso; una ricevuta della PEC o una notifica dello SdI lo
+    /// risolve.
+    pub fn mark_einvoice_unsure(&self, id: i64, note: &str) -> Result<()> {
+        let _g = self.need(crate::Area::EInvoice)?;
+        self.conn().execute("UPDATE einvoices SET unsure = 1, updated_at = ?1, last_message = ?2 WHERE id = ?3 AND status = 'DA_INVIARE'", params![now_sql(), note, id])?;
+        self.audit("einvoice", id, "unsure", note)?;
+        Ok(())
+    }
+
+    /// L'invio non è riuscito, e di sicuro non è partito niente.
+    pub fn mark_einvoice_not_sent(&self, id: i64, error: &str) -> Result<()> {
+        let _g = self.need(crate::Area::EInvoice)?;
+        self.conn().execute("UPDATE einvoices SET unsure = 0, updated_at = ?1, last_message = ?2 WHERE id = ?3 AND status = 'DA_INVIARE'", params![now_sql(), format!("Invio non riuscito: {}", error), id])?;
+        self.audit("einvoice", id, "not_sent", error)
+    }
+
+    /// Riporta a "da inviare" una fattura segnata come inviata ma mai arrivata allo SdI (invio
+    /// segnato per sbaglio, PEC non consegnata). Non se lo SdI ha già risposto.
+    pub fn mark_einvoice_unsent(&self, id: i64, reason: &str) -> Result<()> {
+        let _g = self.need(crate::Area::EInvoice)?;
+        let n = self.conn().execute(
+            "UPDATE einvoices SET status = 'DA_INVIARE', sent_at = NULL, unsure = 0, updated_at = ?1, last_message = ?2
+             WHERE id = ?3 AND direction = 'OUT' AND status = 'INVIATA' AND COALESCE(sdi_id, '') = ''",
+            params![now_sql(), reason, id],
+        )?;
+        if n == 0 {
+            return Err(StoreError::Invalid("Lo SdI ha già risposto per questa fattura: non si può riportare a da inviare".into()));
+        }
+        self.audit("einvoice", id, "unsent", reason)?;
+        Ok(())
+    }
+
+    /// Ricevuta del gestore PEC per l'invio di una fattura. Quelle negative riportano la fattura
+    /// a "da inviare"; quelle positive tolgono il dubbio a un invio interrotto. Restituisce la
+    /// fattura, o None se la ricevuta non riguarda nessun invio (o era già registrata). `when` è
+    /// il momento della ricevuta, se si sa.
+    pub fn apply_pec_receipt(&self, file_name: &str, r: PecReceipt, message_id: &str, text: &str, when: Option<chrono::NaiveDateTime>) -> Result<Option<i64>> {
+        let _g = self.need(crate::Area::EInvoice)?;
+        let key = format!("pec:{}", message_id);
+        let seen: i64 = self.conn().query_row("SELECT COUNT(*) FROM einvoice_events WHERE file_name = ?1", [&key], |r| r.get(0))?;
+        // una ricevuta di prima che la fattura venisse creata è di un altro file con lo stesso nome
+        // (archivio ripristinato da una copia)
+        let limit = when.map_or("9999".into(), |w| (w + chrono::Duration::days(1)).format("%Y-%m-%d %H:%M:%S").to_string());
+        let found: Option<(i64, String, bool, String)> = self
+            .conn()
+            .query_row(
+                "SELECT id, status, unsure, COALESCE(sdi_id, '') FROM einvoices WHERE direction = 'OUT' AND file_name = ?1 AND COALESCE(created_at, '') <= ?2",
+                params![file_name.trim(), limit],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let Some((id, status, unsure, sdi)) = found.filter(|_| seen == 0) else { return Ok(None) };
+        let sent = status == EInvoiceStatus::Sent.code();
+        // una fattura mai inviata da qui non cambia stato per una ricevuta: potrebbe essere finta
+        if !(sent || unsure || !sdi.is_empty()) {
+            return Ok(None);
+        }
+        let tx = self.begin()?;
+        let (kind, description) = match r {
+            PecReceipt::Accepted => ("PEC", "Ricevuta PEC: invio accettato dal gestore".to_string()),
+            PecReceipt::Delivered => ("PEC", "Ricevuta PEC: consegnata allo SdI".to_string()),
+            PecReceipt::Late => ("PEC", format!("Avviso PEC: consegna allo SdI in ritardo. {}", text)),
+            PecReceipt::Failed => ("PEC-KO", format!("Avviso PEC: NON consegnata allo SdI. {}", text)),
+        };
+        self.conn().execute(
+            "INSERT INTO einvoice_events(einvoice_id, file_name, kind, sdi_id, received_at, description) VALUES (?1, ?2, ?3, '', ?4, ?5)",
+            params![id, key, kind, now_sql(), description.trim()],
+        )?;
+        match r {
+            PecReceipt::Failed if sent && sdi.is_empty() => self.mark_einvoice_unsent(id, description.trim())?,
+            PecReceipt::Accepted | PecReceipt::Delivered if unsure && !sent => self.mark_einvoice_sent(id, description.trim())?,
+            _ => {}
+        }
+        tx.commit()?;
+        Ok(Some(id))
+    }
+
+    /// La notifica o la ricevuta PEC è già stata registrata.
+    pub fn einvoice_event_known(&self, file_name: &str) -> Result<bool> {
+        Ok(self.conn().query_row("SELECT EXISTS(SELECT 1 FROM einvoice_events WHERE file_name = ?1)", [file_name], |r| r.get(0))?)
     }
 
     /// Applica una notifica SdI. Restituisce l'id della fattura aggiornata, oppure None
@@ -326,9 +668,17 @@ impl Store {
             return Ok(None);
         };
         // lo SdI dà un solo identificativo per file: una notifica con un altro numero non è sua
-        let known: String = self.conn().query_row("SELECT COALESCE(sdi_id, '') FROM einvoices WHERE id = ?1", [inv_id], |r| r.get(0))?;
+        let (known, created): (String, String) = self.conn().query_row("SELECT COALESCE(sdi_id, ''), COALESCE(created_at, '') FROM einvoices WHERE id = ?1", [inv_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
         if !known.trim().is_empty() && !n.sdi_id.trim().is_empty() && known.trim() != n.sdi_id.trim() {
-            return Err(StoreError::Invalid(format!("notifica ignorata: IdentificativoSdI {} diverso da quello della fattura ({})", n.sdi_id.trim(), known.trim())));
+            return Err(StoreError::OtherFile(format!("notifica ignorata: IdentificativoSdI {} diverso da quello della fattura ({})", n.sdi_id.trim(), known.trim())));
+        }
+        // né può avere ricevuto il file prima che venisse creato: dopo il ripristino di una copia i
+        // nomi si ripetono, e le ricevute del vecchio file non sono di questa fattura
+        let day = |s: &str| s.get(..10).and_then(|d| chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").ok());
+        if let (Some(got), Some(made)) = (n.received_at.as_deref().and_then(day), day(&created)) {
+            if got + chrono::Duration::days(2) < made && !self.sent_by_another_program(inv_id)? {
+                return Err(StoreError::OtherFile(format!("notifica ignorata: lo SdI ha ricevuto il file {} il {}, prima che questa fattura venisse creata ({}): riguarda un altro file con lo stesso nome", n.file_name, got.format("%d/%m/%Y"), made.format("%d/%m/%Y"))));
+            }
         }
         let new_status = match n.kind {
             NotificationKind::Delivered => Some(EInvoiceStatus::Delivered),
@@ -343,11 +693,29 @@ impl Store {
             NotificationKind::TransmittedUndeliverable => Some(EInvoiceStatus::Undeliverable),
             _ => None,
         };
+        // nome del file già usato: se è lo stesso file inviato due volte, lo SdI scarta il secondo e
+        // il primo è buono; se era partito una volta sola, il nome era di un altro invio e la
+        // fattura è scartata davvero. Con 00404 invece il doppione è un'altra fattura con lo stesso
+        // numero.
+        let same_name = n.kind == NotificationKind::Rejected && !n.errors.is_empty() && n.errors.iter().all(|e| e.code.trim() == "00002");
+        let duplicate = same_name && self.times_sent(inv_id)? > 1;
+        let new_status = if duplicate { None } else { new_status };
+        let summary = match (same_name, duplicate) {
+            (_, true) => format!("Secondo invio dello stesso file, scartato perché duplicato: resta valido il primo.\n{}", n.summary()),
+            (true, _) => format!("Il nome del file era già stato usato in un invio che in questo archivio non risulta, per esempio prima di ripristinare una copia: la fattura NON è stata accettata. «Rigenera» la prepara con un altro nome; se capita ancora, aumentare «Ultimo usato» in Opzioni > Fattura elettronica > Progressivo di invio.\n{}", n.summary()),
+            _ => n.summary(),
+        };
+        // l'identificativo dello scarto è dell'invio doppio, non di quello eventualmente buono
+        let sdi_id = if same_name { "" } else { n.sdi_id.as_str() };
         let tx = self.begin()?;
         self.conn().execute(
             "INSERT INTO einvoice_events(einvoice_id, file_name, kind, sdi_id, received_at, description, raw) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![inv_id, notification_file, n.kind.code(), n.sdi_id, now_sql(), n.summary(), raw],
+            params![inv_id, notification_file, if duplicate { "DUP" } else { n.kind.code() }, n.sdi_id, now_sql(), summary, raw],
         )?;
+        if duplicate {
+            // se la credevamo da inviare, evidentemente era già arrivata
+            self.conn().execute("UPDATE einvoices SET status = 'INVIATA', sent_at = COALESCE(sent_at, ?1), unsure = 0, updated_at = ?1, last_message = ?2 WHERE id = ?3 AND status = 'DA_INVIARE'", params![now_sql(), summary, inv_id])?;
+        }
         if let Some(s) = new_status {
             // gli esiti finali della PA non vengono sovrascritti da notifiche arrivate fuori ordine
             let current = EInvoiceStatus::from_code(
@@ -357,30 +725,32 @@ impl Store {
                 && matches!(s, EInvoiceStatus::Delivered | EInvoiceStatus::NotDelivered);
             if !keep {
                 self.conn().execute(
-                    "UPDATE einvoices SET status = ?1, sdi_id = COALESCE(NULLIF(?2, ''), sdi_id), updated_at = ?3, last_message = ?4 WHERE id = ?5",
-                    params![s.code(), n.sdi_id, now_sql(), n.summary(), inv_id],
+                    "UPDATE einvoices SET status = ?1, sdi_id = COALESCE(NULLIF(?2, ''), sdi_id), updated_at = ?3, last_message = ?4, unsure = 0 WHERE id = ?5",
+                    params![s.code(), sdi_id, now_sql(), summary, inv_id],
                 )?;
             }
         }
-        self.audit("einvoice", inv_id, "notification", n.kind.code())?;
+        self.audit("einvoice", inv_id, "notification", n.kind.label())?;
         tx.commit()?;
         Ok(Some(inv_id))
     }
 
     /// Acquisisce una fattura ricevuta. Restituisce None se già presente (stesso file o contenuto).
     pub fn import_incoming(&self, file_name: &str, xml: &[u8], original: Option<&[u8]>, f: &FatturaElettronica, sdi_id: &str) -> Result<Option<i64>> {
+        self.import_incoming_at(file_name, xml, original, f, sdi_id, None)
+    }
+
+    /// Come [`Store::import_incoming`], con il momento in cui la fattura è arrivata (quello del
+    /// messaggio PEC): da lì si può detrarre l'IVA, anche se la si importa giorni dopo.
+    pub fn import_incoming_at(&self, file_name: &str, xml: &[u8], original: Option<&[u8]>, f: &FatturaElettronica, sdi_id: &str, received: Option<chrono::NaiveDateTime>) -> Result<Option<i64>> {
         let _g = self.need(crate::Area::EInvoice)?;
-        let hash = sha256_hex(xml);
-        let dup: Option<i64> = self
-            .conn()
-            .query_row("SELECT id FROM einvoices WHERE direction = 'IN' AND (file_name = ?1 OR hash = ?2)", params![file_name, hash], |r| r.get(0))
-            .optional()?;
-        if dup.is_some() {
+        if self.incoming_twin(file_name, xml, f)?.is_some() {
             return Ok(None);
         }
+        let IncomingKey { hash, number, date, supplier, total } = incoming_key(xml, f)?;
         let ced = &f.header.cedente;
-        let body = f.bodies.first().ok_or_else(|| StoreError::Invalid("fattura senza corpo".into()))?;
-        let d = &body.dati_generali.documento;
+        let d = &f.bodies[0].dati_generali.documento;
+        let tx = self.begin()?;
         self.conn().execute(
             "INSERT INTO einvoices(direction, file_name, sdi_id, status, xml, original, hash, party_name, party_vat, doc_type, doc_number, doc_date, total, created_at)
              VALUES ('IN', ?1, ?2, 'RICEVUTA', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
@@ -391,22 +761,175 @@ impl Store {
                 original,
                 hash,
                 ced.anagrafica.display(),
-                format!("{}{}", ced.id_fiscale_iva.paese, ced.id_fiscale_iva.codice),
+                supplier,
                 d.tipo_documento,
-                d.numero,
-                d.data.map(|x| x.format("%Y-%m-%d").to_string()).unwrap_or_default(),
-                dec_to_sql(openfatt_fatturapa::to_domain::declared_total(body)),
-                now_sql()
+                number,
+                date,
+                dec_to_sql(total),
+                received.filter(|r| *r <= crate::now()).map(|r| r.format("%Y-%m-%d %H:%M:%S").to_string()).unwrap_or_else(now_sql)
             ],
         )?;
         let id = self.conn().last_insert_rowid();
+        // copia di una nostra integrazione o autofattura: si collega a quella
+        if self.issued_here(f)? {
+            if let Some(doc) = self.own_self_invoice(&d.tipo_documento, &d.numero, d.data)? {
+                self.conn().execute("UPDATE einvoices SET status = 'REGISTRATA', document_id = ?1, last_message = ?2 WHERE id = ?3", params![doc, OWN_COPY, id])?;
+            }
+        }
         self.audit("einvoice", id, "import", file_name)?;
+        tx.commit()?;
         Ok(Some(id))
+    }
+
+    /// Fattura ricevuta che c'è già: stesso file, stesso contenuto, o la stessa fattura in un
+    /// altro file (firmata dalla PEC, senza firma dal portale). In quest'ultimo caso fornitore,
+    /// tipo, numero, data e importo sono gli stessi: due fatture così lo SdI non le accetta.
+    pub(crate) fn incoming_twin(&self, file_name: &str, xml: &[u8], f: &FatturaElettronica) -> Result<Option<i64>> {
+        let k = incoming_key(xml, f)?;
+        Ok(self
+            .conn()
+            .prepare_cached(
+                "SELECT id FROM einvoices WHERE direction = 'IN' AND file_name = ?1
+                 UNION ALL SELECT id FROM einvoices WHERE direction = 'IN' AND hash = ?2
+                 UNION ALL SELECT id FROM einvoices WHERE direction = 'IN' AND doc_number = ?3 AND doc_date = ?4 AND doc_type = ?5 AND party_vat = ?6 AND total = ?7 AND ?3 <> '' LIMIT 1",
+            )?
+            .query_row(params![file_name, k.hash, k.number, k.date, f.bodies[0].dati_generali.documento.tipo_documento, k.supplier, dec_to_sql(k.total)], |r| r.get(0))
+            .optional()?)
+    }
+
+    /// Fattura preparata da questa azienda come cliente (soggetto emittente CC): integrazioni,
+    /// autofatture, acquisti dagli agricoltori esonerati.
+    fn issued_here(&self, f: &FatturaElettronica) -> Result<bool> {
+        let td = f.bodies.first().map(|b| b.dati_generali.documento.tipo_documento.as_str()).unwrap_or_default();
+        if !openfatt_fatturapa::to_domain::is_self_issued(td) && f.header.soggetto_emittente.as_deref() != Some("CC") {
+            return Ok(false);
+        }
+        let us = self.our_ids()?;
+        let ours = |x: &str| us.iter().any(|u| u.eq_ignore_ascii_case(x.trim()));
+        let c = &f.header.cessionario;
+        Ok(c.id_fiscale_iva.as_ref().is_some_and(|i| ours(&i.codice)) || c.codice_fiscale.as_deref().is_some_and(ours))
+    }
+
+    /// Partita IVA (senza il paese, che si può essere scritto davanti) e codice fiscale
+    /// dell'azienda, se ci sono.
+    fn our_ids(&self) -> Result<Vec<String>> {
+        let c = self.company()?;
+        let vat = c.vat_number.trim().to_uppercase();
+        let vat = vat.strip_prefix("IT").unwrap_or(&vat).trim().to_string();
+        Ok([vat, c.tax_code.trim().to_uppercase()].into_iter().filter(|x| !x.is_empty()).collect())
+    }
+
+    /// Di chi è la fattura: ricevuta, emessa da noi, copia di una nostra integrazione, o fra altri.
+    pub fn invoice_side(&self, f: &FatturaElettronica) -> Result<InvoiceSide> {
+        if self.issued_here(f)? {
+            return Ok(InvoiceSide::OwnCopy);
+        }
+        let us = self.our_ids()?;
+        if us.is_empty() {
+            return Ok(InvoiceSide::Received);
+        }
+        let ours = |x: &str| us.iter().any(|u| u.eq_ignore_ascii_case(x.trim()));
+        let (ced, ces) = (&f.header.cedente, &f.header.cessionario);
+        let seller = ours(&ced.id_fiscale_iva.codice) || ced.codice_fiscale.as_deref().is_some_and(ours);
+        let buyer = ces.id_fiscale_iva.as_ref().is_some_and(|i| ours(&i.codice)) || ces.codice_fiscale.as_deref().is_some_and(ours);
+        Ok(match (seller, buyer) {
+            (true, false) => InvoiceSide::Issued,
+            (false, true) => InvoiceSide::Received,
+            // da noi a noi: autoconsumo, omaggi
+            (true, true) => InvoiceSide::OwnCopy,
+            (false, false) => InvoiceSide::Stranger,
+        })
+    }
+
+    /// Autofattura di questo archivio trasmessa con quel tipo, numero e data.
+    fn own_self_invoice(&self, td: &str, number: &str, date: Option<chrono::NaiveDate>) -> Result<Option<i64>> {
+        let date = date.map(|d| d.format("%Y-%m-%d").to_string()).unwrap_or_default();
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT document_id FROM einvoices WHERE direction = 'OUT' AND document_id IS NOT NULL AND doc_type = ?1 AND doc_number = ?2 AND doc_date = ?3 AND status <> 'SCARTATA' ORDER BY id DESC LIMIT 1",
+                params![td, number, date],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Toglie una fattura ricevuta da quelle da registrare senza creare l'acquisto: è già stata
+    /// registrata a mano, o non va registrata. Se nell'archivio c'è l'acquisto con lo stesso
+    /// numero e la stessa data, si collega. Restituisce l'acquisto trovato.
+    pub fn mark_incoming_registered(&self, id: i64) -> Result<Option<i64>> {
+        let _g = self.need(crate::Area::EInvoice)?;
+        let tx = self.begin()?;
+        let e = self.einvoice(id)?;
+        if e.direction != Direction::In || e.status != EInvoiceStatus::Received {
+            return Err(StoreError::Invalid("Si può segnare come registrata solo una fattura ricevuta ancora da registrare".into()));
+        }
+        let f = openfatt_fatturapa::parse_bytes(&e.xml).map_err(|x| StoreError::Invalid(x.0))?;
+        let d = &f.bodies[0].dati_generali.documento;
+        let supplier = openfatt_fatturapa::to_domain::supplier_from(&f.header.cedente);
+        let found = match self.find_party_by_tax_id(&supplier.vat_number, &supplier.tax_code)? {
+            Some(p) => self.registered_purchase(p.id, &d.numero, d.data, openfatt_fatturapa::to_domain::purchase_kind(&d.tipo_documento).is_credit())?,
+            None => None,
+        };
+        self.conn().execute("UPDATE einvoices SET status = 'REGISTRATA', document_id = ?1, updated_at = ?2, last_message = ?4 WHERE id = ?3", params![found, now_sql(), id, BY_HAND])?;
+        self.audit("einvoice", id, "register", "a mano")?;
+        tx.commit()?;
+        Ok(found)
+    }
+
+    /// Riporta fra quelle da registrare una fattura segnata a mano come già registrata, o
+    /// rimasta senza il suo acquisto.
+    pub fn mark_incoming_received(&self, id: i64) -> Result<()> {
+        let _g = self.need(crate::Area::EInvoice)?;
+        if !self.einvoice(id)?.can_go_back() {
+            return Err(StoreError::Invalid("La fattura è stata registrata dal programma: per registrarla di nuovo eliminare l'acquisto".into()));
+        }
+        self.conn().execute("UPDATE einvoices SET status = 'RICEVUTA', document_id = NULL, updated_at = ?1, last_message = '' WHERE id = ?2", params![now_sql(), id])?;
+        self.audit("einvoice", id, "unregister", "a mano")?;
+        Ok(())
+    }
+
+    /// Acquisto non annullato di un fornitore con quel numero e quella data. Una nota di credito
+    /// può avere numero e data di una fattura: sono due documenti.
+    fn registered_purchase(&self, supplier: i64, number: &str, date: Option<chrono::NaiveDate>, credit: bool) -> Result<Option<i64>> {
+        let f = crate::DocFilter { kinds: vec![if credit { DocKind::PurchaseCreditNote } else { DocKind::PurchaseInvoice }], party_id: Some(supplier), ..Default::default() };
+        let n = same_number(number);
+        Ok(self.documents(&f)?.into_iter().find(|s| s.status != DocStatus::Cancelled && !n.is_empty() && Some(s.date) == date && same_number(&s.external_number) == n).map(|s| s.id))
+    }
+
+    /// Articolo di una riga di una fattura ricevuta. I codici sono del fornitore: si cercano fra
+    /// i codici fornitore degli articoli e fra i codici a barre. Un nostro codice uguale non
+    /// basta ("001" ce l'hanno tutti): vale per gli articoli di quel fornitore, o se anche la
+    /// descrizione è la stessa cosa.
+    fn incoming_product(&self, codes: &[&str], description: &str, supplier: i64) -> Result<Option<openfatt_core::model::Product>> {
+        let codes: Vec<&str> = codes.iter().map(|c| c.trim()).filter(|c| !c.is_empty()).collect();
+        for c in &codes {
+            let mut st = self.conn().prepare_cached("SELECT id FROM products WHERE json_extract(data, '$.supplier_code') = ?1 AND json_extract(data, '$.supplier_id') = ?2 ORDER BY id LIMIT 1")?;
+            if let Some(id) = st.query_row(params![c, supplier], |r| r.get::<_, i64>(0)).optional()? {
+                return self.product(id);
+            }
+        }
+        for c in codes.iter().filter(|c| openfatt_core::scan::gtin_check(c) == Some(true)) {
+            if let Some(p) = self.barcode_owner(c, 0)? {
+                return Ok(Some(p));
+            }
+        }
+        let words = |s: &str| -> std::collections::HashSet<String> { s.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| w.chars().count() > 3).map(str::to_string).collect() };
+        for c in &codes {
+            let Some(p) = self.product_by_code(c)? else { continue };
+            let alike = || !words(description).is_disjoint(&words(&p.description));
+            if p.supplier_id == Some(supplier) || p.supplier_id.is_none() && alike() {
+                return Ok(Some(p));
+            }
+        }
+        Ok(None)
     }
 
     /// Registra una fattura ricevuta come documento di acquisto (crea il fornitore se nuovo).
     pub fn register_incoming(&self, einvoice_id: i64) -> Result<Vec<i64>> {
         let _g = self.need(crate::Area::EInvoice)?;
+        // prima di leggere: due postazioni insieme la registrerebbero due volte
+        let tx = self.begin()?;
         let e = self.einvoice(einvoice_id)?;
         if e.direction != Direction::In {
             return Err(StoreError::Invalid("Non è una fattura ricevuta".into()));
@@ -415,9 +938,19 @@ impl Store {
             return Err(StoreError::Invalid("Fattura già registrata".into()));
         }
         let f = openfatt_fatturapa::parse_bytes(&e.xml).map_err(|x| StoreError::Invalid(x.0))?;
+        if self.issued_here(&f)? {
+            let td = &f.bodies[0].dati_generali.documento.tipo_documento;
+            return Err(StoreError::Invalid(format!(
+                "{} {}: è la copia di un documento preparato da questa azienda, non un acquisto. L'acquisto è la fattura del fornitore; l'integrazione si crea da quella. Se è già tutto registrato, segnarla come già registrata.",
+                td,
+                openfatt_core::codes::document_type(td)
+            )));
+        }
         let vats = self.vat_codes()?;
-        let tx = self.begin()?;
         let supplier_tpl = openfatt_fatturapa::to_domain::supplier_from(&f.header.cedente);
+        // conto per i bonifici: quello della fattura vale solo per un fornitore nuovo
+        let ibans: Vec<String> = f.bodies.iter().flat_map(openfatt_fatturapa::to_domain::payment_ibans).collect();
+        let good = ibans.iter().find(|i| openfatt_core::fiscal::iban_valido(i));
         let supplier = match self.find_party_by_tax_id(&supplier_tpl.vat_number, &supplier_tpl.tax_code)? {
             Some(mut p) => {
                 if !p.role.is_supplier() {
@@ -426,39 +959,50 @@ impl Store {
                 }
                 p
             }
-            None => self.save_party(&supplier_tpl)?,
+            None => self.save_party(&openfatt_core::model::Party { iban: good.cloned().unwrap_or_default(), ..supplier_tpl })?,
         };
+        let known = openfatt_bank::normalize_iban(&supplier.iban);
+        let mut warnings = Vec::new();
+        if !ibans.is_empty() && !known.is_empty() && !ibans.contains(&known) {
+            warnings.push(format!("ATTENZIONE: la fattura chiede di pagare sul conto {}, diverso da quello in anagrafica ({}). Le finte comunicazioni di cambio IBAN sono una truffa comune: prima di pagare verificare con il fornitore a un numero già conosciuto.", ibans.join(", "), known));
+        }
         let mut ids = Vec::new();
         for bi in 0..f.bodies.len() {
             let Some(mut doc) = openfatt_fatturapa::to_domain::purchase_document(&f, bi) else { continue };
+            // di un lotto si registrano solo le fatture che mancano
+            if f.bodies.len() > 1 && self.registered_purchase(supplier.id, &doc.external_number, Some(doc.date), doc.kind.is_credit())?.is_some() {
+                continue;
+            }
             doc.party_id = Some(supplier.id);
             doc.party = supplier.clone();
-            for l in doc.lines.iter_mut() {
+            for (li, l) in doc.lines.iter_mut().enumerate() {
                 if let Some(v) = vats.iter().find(|v| v.rate == l.vat.rate && v.natura == l.vat.natura) {
                     l.vat.vat_id = Some(v.id);
                     l.vat.legal_ref = v.legal_ref.clone();
                 }
-                if !l.code.is_empty() {
-                    if let Some(p) = self.product_by_code(&l.code)? {
-                        // articoli con varianti o seriali: il collegamento richiede dati che la fattura non porta
-                        if p.variants.is_empty() && p.tracking != openfatt_core::model::Tracking::Serial {
-                            l.product_id = Some(p.id);
-                        }
+                let codes: Vec<&str> = f.bodies[bi].linee.get(li).map(|x| x.codice_articolo.iter().map(|c| c.valore.as_str()).collect()).unwrap_or_default();
+                if let Some(p) = self.incoming_product(&codes, &l.description, supplier.id)? {
+                    // articoli con varianti o seriali: il collegamento richiede dati che la fattura non porta
+                    if p.variants.is_empty() && p.tracking != openfatt_core::model::Tracking::Serial {
+                        l.product_id = Some(p.id);
                     }
                 }
             }
             // merce già entrata con l'arrivo dello stesso DDT: le righe si collegano all'arrivo
             // e non caricano di nuovo il magazzino
-            let notes = self.link_goods_receipts(&mut doc, &f.bodies[bi], supplier.id)?;
+            let mut notes = warnings.clone();
+            notes.extend(self.link_goods_receipts(&mut doc, &f.bodies[bi], supplier.id)?);
+            let dues = std::mem::take(&mut doc.due_dates);
+            notes.extend(declared_differences(&doc, &f.bodies[bi], &dues));
+            if doc.is_foreign_currency() {
+                notes.push(format!("Fattura in {}: indicare il cambio, altrimenti nei registri IVA gli importi valgono come euro.", doc.currency_code()));
+            }
             if !notes.is_empty() {
                 doc.internal_notes = notes.join("\n");
             }
-            let dues = std::mem::take(&mut doc.due_dates);
+            // la bozza prende il numero di protocollo, che resta quello
             doc.status = DocStatus::Draft;
-            let saved = self.save_document(&doc)?;
-            // numero di protocollo interno
-            let mut issued = saved.clone();
-            issued.number = Some(self.next_number(issued.kind, "", issued.date.year())?);
+            let mut issued = self.save_document(&doc)?;
             issued.status = DocStatus::Issued;
             let issued = self.save_document(&issued)?;
             // scadenze come indicate dal fornitore, se presenti
@@ -473,11 +1017,14 @@ impl Store {
             }
             ids.push(issued.id);
         }
+        if ids.is_empty() {
+            return Err(StoreError::Invalid("Le fatture di questo file risultano già registrate".into()));
+        }
         self.conn().execute(
             "UPDATE einvoices SET status = 'REGISTRATA', document_id = ?1, updated_at = ?2 WHERE id = ?3",
             params![ids.first(), now_sql(), einvoice_id],
         )?;
-        self.audit("einvoice", einvoice_id, "register", &format!("{:?}", ids))?;
+        self.audit("einvoice", einvoice_id, "register", &format!("{}: {}", supplier.display_name(), openfatt_core::count(ids.len(), "documento d'acquisto", "documenti d'acquisto")))?;
         tx.commit()?;
         Ok(ids)
     }
@@ -489,21 +1036,7 @@ impl Store {
     /// dell'arrivo con lo stesso articolo e quantità ancora da fatturare. Restituisce le note
     /// per il documento: arrivi collegati, o arrivi aperti del fornitore non citati.
     pub(crate) fn link_goods_receipts(&self, doc: &mut Document, body: &openfatt_fatturapa::model::Body, supplier_id: i64) -> Result<Vec<String>> {
-        use openfatt_core::model::DocKind;
-        // "DDT 77", "N. 0077", "77": stesso numero
-        let norm = |s: &str| {
-            let t: String = s.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_ascii_uppercase();
-            let mut t = t.as_str();
-            for p in ["DDT", "NR", "N"] {
-                if let Some(rest) = t.strip_prefix(p) {
-                    if rest.starts_with(|c: char| c.is_ascii_digit()) {
-                        t = rest;
-                        break;
-                    }
-                }
-            }
-            t.trim_start_matches('0').to_string()
-        };
+        let norm = same_number;
         let f = crate::DocFilter { kinds: vec![DocKind::GoodsReceipt], party_id: Some(supplier_id), status: Some(DocStatus::Issued), ..Default::default() };
         let receipts: Vec<Document> = self.documents(&f)?.into_iter().filter_map(|s| self.document(s.id).ok()).collect();
         let mut notes = Vec::new();
@@ -545,7 +1078,7 @@ impl Store {
                     rest.unit_price = openfatt_core::money::round_dp((whole - part) / rest.qty, 8);
                     doc.lines[i].qty = residual;
                     doc.lines.push(rest);
-                    notes.push(format!("{}: la fattura riporta {} ma con il DDT {} ne erano arrivati {}; la differenza carica il magazzino ora.", doc.lines[i].description, qty.normalize(), ddt.numero_ddt, residual.normalize()));
+                    notes.push(format!("{}: la fattura riporta {} ma con il DDT {} ne erano arrivati {}; la differenza carica il magazzino ora.", doc.lines[i].description, openfatt_core::money::fmt_it_trim(qty, 0, 3), ddt.numero_ddt, openfatt_core::money::fmt_it_trim(residual, 0, 3)));
                 }
                 doc.lines[i].source_doc_id = Some(r.id);
                 doc.lines[i].source_line_id = Some(line_id);
@@ -595,6 +1128,7 @@ impl Store {
         if e.direction != Direction::Out || e.status != EInvoiceStatus::ToSend {
             return Err(StoreError::Invalid("Si può firmare solo una fattura emessa non ancora inviata".into()));
         }
+        e.check_not_leaving("firmare")?;
         let content = openfatt_fatturapa::p7m::extract(p7m).map_err(|x| StoreError::Invalid(format!("File firmato non leggibile: {}", x)))?;
         if content != e.xml {
             return Err(StoreError::Invalid(
@@ -618,6 +1152,7 @@ impl Store {
         if e.status != EInvoiceStatus::ToSend {
             return Err(StoreError::Invalid("La fattura è già stata inviata".into()));
         }
+        e.check_not_leaving("togliere la firma")?;
         let name = e.file_name.trim_end_matches(".p7m").to_string();
         self.conn().execute("UPDATE einvoices SET original = NULL, file_name = ?1, last_message = '' WHERE id = ?2", params![name, id])?;
         self.audit("einvoice", id, "unsigned", &name)?;
@@ -626,19 +1161,28 @@ impl Store {
 
     pub fn delete_einvoice(&self, id: i64) -> Result<()> {
         let _g = self.need(crate::Area::EInvoice)?;
+        let tx = self.begin()?;
         let e = self.einvoice(id)?;
         if e.direction == Direction::Out && !matches!(e.status, EInvoiceStatus::ToSend | EInvoiceStatus::Rejected) {
             return Err(StoreError::Invalid("Una fattura trasmessa allo SdI non può essere eliminata".into()));
         }
+        e.check_not_leaving("eliminare")?;
         self.conn().execute("DELETE FROM einvoices WHERE id = ?1", [id])?;
         self.audit("einvoice", id, "delete", &e.file_name)?;
-        Ok(())
+        tx.commit()
     }
 
     /// Messaggi email già elaborati (per non rielaborarli).
     pub fn mail_already_seen(&self, message_id: &str) -> Result<bool> {
         let n: i64 = self.conn().query_row("SELECT COUNT(*) FROM mail_seen WHERE message_id = ?1", [message_id], |r| r.get(0))?;
         Ok(n > 0)
+    }
+
+    /// Messaggi della casella PEC già elaborati.
+    pub fn mails_seen(&self) -> Result<std::collections::HashSet<String>> {
+        let mut st = self.conn().prepare("SELECT message_id FROM mail_seen")?;
+        let ids = st.query_map([], |r| r.get(0))?.collect::<std::result::Result<_, _>>()?;
+        Ok(ids)
     }
 
     pub fn mark_mail_seen(&self, message_id: &str, outcome: &str) -> Result<()> {
@@ -649,12 +1193,14 @@ impl Store {
         Ok(())
     }
 
-    /// Fatture emesse non ancora trasmesse (per promemoria all'avvio).
+    /// Documenti emessi per cui il file della fattura elettronica non è ancora stato creato.
+    /// Quelli con il file pronto sono già fra le fatture da inviare: contarli anche qui li
+    /// farebbe risultare due volte.
     pub fn documents_without_einvoice(&self) -> Result<Vec<i64>> {
         let kinds: Vec<String> = DocKind::ALL.iter().filter(|k| k.is_fiscal()).map(|k| format!("'{}'", k.code())).collect();
         let mut st = self.conn().prepare(&format!(
             "SELECT d.id FROM documents d WHERE d.status = 'EMESSO' AND d.kind IN ({}) AND d.s_legacy_fe = 0
-             AND NOT EXISTS (SELECT 1 FROM einvoices e WHERE e.document_id = d.id AND e.direction = 'OUT' AND e.status <> 'DA_INVIARE')
+             AND NOT EXISTS (SELECT 1 FROM einvoices e WHERE e.document_id = d.id AND e.direction = 'OUT')
              ORDER BY d.date",
             kinds.join(",")
         ))?;

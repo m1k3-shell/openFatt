@@ -6,6 +6,7 @@
 //! in parte), la merce di un DDT non si scarica una seconda volta in fattura e la fattura
 //! differita porta i DatiDDT.
 
+use rusqlite::OptionalExtension;
 use rust_decimal::Decimal;
 
 use openfatt_core::calc;
@@ -50,7 +51,7 @@ impl IncludeReport {
     pub fn text(&self) -> String {
         let mut parts = Vec::new();
         if self.lines > 0 {
-            parts.push(format!("{} righe da {}", self.lines, self.documents.join(", ")));
+            parts.push(format!("{} da {}", openfatt_core::count(self.lines, "riga", "righe"), self.documents.join(", ")));
         }
         if !self.deducted.is_empty() {
             parts.push(format!("detratti gli acconti {}", self.deducted.join(", ")));
@@ -70,6 +71,85 @@ pub fn source_kinds(target: DocKind) -> Vec<DocKind> {
         return Vec::new();
     }
     DocKind::ALL.iter().copied().filter(|k| *k != DocKind::DownPaymentInvoice && k.transform_targets().contains(&target)).collect()
+}
+
+/// Quantità ancora da riprendere di una riga. Vale il segno della riga: un reso in un ordine o in
+/// un DDT è una quantità negativa, e si riprende come le altre.
+pub(crate) fn left_of(qty: Decimal, taken: Decimal) -> Decimal {
+    let left = qty - taken;
+    if qty.is_sign_negative() {
+        left.min(Decimal::ZERO)
+    } else {
+        left.max(Decimal::ZERO)
+    }
+}
+
+/// Lo sconto di testata passa sulle righe, dopo il loro ("10" e "5" diventano "10+5"). Gli
+/// importi restano gli stessi: il calcolo lo applica comunque riga per riga.
+fn spread_discount(lines: &mut [DocLine], discount: &str) {
+    let extra = discount.trim();
+    if extra.is_empty() {
+        return;
+    }
+    for l in lines.iter_mut().filter(|l| l.kind == LineKind::Item && l.calc_percent.is_none() && crate::deducted_down_payment(l).is_none()) {
+        l.discounts = if l.discounts.trim().is_empty() { extra.to_string() } else { format!("{}+{}", l.discounts.trim(), extra) };
+    }
+}
+
+/// Toglie lo sconto di testata portandolo sulle righe: serve prima di aggiungere importi a cui
+/// non si applica (un acconto da detrarre, righe di un altro documento).
+pub(crate) fn discount_on_lines(d: &mut Document) {
+    let discount = std::mem::take(&mut d.discount);
+    spread_discount(&mut d.lines, &discount);
+}
+
+pub(crate) fn same_discount(a: &str, b: &str) -> bool {
+    calc::parse_discounts(a).ok() == calc::parse_discounts(b).ok()
+}
+
+/// Rimette in testata lo sconto scritto a mano, dopo aver incluso altri documenti: i loro sconti
+/// di testata restano sulle loro righe.
+pub(crate) fn put_back_discount(d: &mut Document, own: String) {
+    if !own.is_empty() {
+        discount_on_lines(d);
+        d.discount = own;
+    }
+}
+
+/// Aggiunge a `d` le righe riprese dal documento `s` (già con le quantità da riprendere) in modo
+/// che valgano quanto valevano lì.
+///
+/// Con sconti di testata diversi, ognuno passa sulle sue righe. Le righe a percentuale
+/// ("trasporto 5%") si calcolano su tutte quelle che le precedono: insieme a righe di altri
+/// documenti cambierebbero importo, quindi diventano l'importo che avevano.
+pub(crate) fn merge_lines(d: &mut Document, mut added: Vec<DocLine>, s: &Document) {
+    let first = !d.lines.iter().any(|l| l.kind == LineKind::Item);
+    let theirs = !s.discount.trim().is_empty();
+    if first {
+        if theirs {
+            d.discount = s.discount.clone();
+        }
+    } else {
+        let percent = added.iter().any(|l| l.calc_percent.is_some());
+        if !same_discount(&d.discount, &s.discount) || percent && !d.discount.trim().is_empty() {
+            discount_on_lines(d);
+            spread_discount(&mut added, &s.discount);
+        }
+        if percent {
+            // quanto valgono qui, con gli sconti di adesso
+            let alone = Document { lines: added.clone(), discount: d.discount.clone(), prices_include_vat: d.prices_include_vat, ..s.clone() };
+            if let Ok(t) = calc::compute(&alone) {
+                for lc in &t.lines {
+                    let Some(l) = lc.index.and_then(|i| added.get_mut(i)).filter(|l| l.calc_percent.is_some()) else { continue };
+                    l.calc_percent = None;
+                    l.qty = Decimal::ONE;
+                    l.discounts.clear();
+                    l.unit_price = if d.prices_include_vat { round2(lc.total + lc.total * l.vat.rate / Decimal::ONE_HUNDRED) } else { lc.total };
+                }
+            }
+        }
+    }
+    d.lines.append(&mut added);
 }
 
 /// Descrizione breve del documento per la riga d'acconto: "preventivo n. 84 del 15/11/2026".
@@ -95,15 +175,15 @@ impl Store {
     /// documento in lavorazione (anche non ancora salvate).
     fn residual_for(&self, l: &DocLine, d: &Document) -> Result<Decimal> {
         let here: Decimal = d.lines.iter().filter(|x| x.source_line_id == Some(l.id)).map(|x| x.qty).sum();
-        Ok(l.qty - self.taken_qty(l.id, d.id)? - l.arrived_qty - here)
+        Ok(left_of(l.qty, self.taken_qty(l.id, d.id)? + l.arrived_qty + here))
     }
 
     /// Aggiunge a `d` le righe ancora da riprendere di `s`, collegate riga per riga, con la
     /// riga "Rif." se richiesta. Restituisce le righe d'articolo aggiunte.
     pub(crate) fn append_source_lines(&self, d: &mut Document, s: &Document, with_ref: bool) -> Result<usize> {
-        let start = d.lines.len();
+        let mut added = Vec::new();
         if with_ref {
-            d.lines.push(DocLine {
+            added.push(DocLine {
                 kind: LineKind::Text,
                 description: format!("Rif. {} n. {} del {}", s.kind.label(), s.number_label(), s.date.format("%d/%m/%Y")),
                 source_doc_id: Some(s.id),
@@ -118,7 +198,7 @@ impl Store {
             nl.source_line_id = if l.kind == LineKind::Item { Some(l.id) } else { None };
             if l.kind == LineKind::Item {
                 let residual = self.residual_for(l, d)?;
-                if residual <= Decimal::ZERO {
+                if residual.is_zero() {
                     continue;
                 }
                 nl.qty = residual;
@@ -131,11 +211,11 @@ impl Store {
             }
             nl.arrived_qty = Decimal::ZERO;
             nl.not_incoming = false;
-            d.lines.push(nl);
+            added.push(nl);
         }
         // niente da riprendere: non restano né il riferimento né le sole righe di testo
-        if items == 0 {
-            d.lines.truncate(start);
+        if items > 0 {
+            merge_lines(d, added, s);
         }
         Ok(items)
     }
@@ -217,10 +297,10 @@ impl Store {
                 let mut partial = false;
                 for l in src.lines.iter().filter(|l| l.kind == LineKind::Item && !l.qty.is_zero()) {
                     let residual = self.residual_for(l, d)?;
-                    if residual > Decimal::ZERO {
+                    if !residual.is_zero() {
                         open_lines += 1;
                     }
-                    partial |= residual < l.qty;
+                    partial |= residual != l.qty;
                 }
                 if open_lines == 0 {
                     continue;
@@ -244,13 +324,53 @@ impl Store {
         Ok(out)
     }
 
+    /// Toglie dalla testata lo sconto scritto a mano, che vale per tutto il documento, anche per le
+    /// righe da includere. Quello che avevano tutti i documenti già inclusi resta: è il loro.
+    pub(crate) fn take_own_discount(&self, d: &mut Document) -> Result<String> {
+        if d.discount.trim().is_empty() {
+            return Ok(String::new());
+        }
+        let sources: std::collections::BTreeSet<i64> = d.lines.iter().filter(|l| l.source_line_id.is_some()).filter_map(|l| l.source_doc_id).collect();
+        let mut st = self.conn().prepare_cached("SELECT COALESCE(json_extract(data, '$.discount'), '') FROM documents WHERE id = ?1")?;
+        let mut theirs = !sources.is_empty();
+        for id in sources {
+            theirs &= st.query_row([id], |r| r.get::<_, String>(0)).optional()?.is_some_and(|s| same_discount(&s, &d.discount));
+        }
+        Ok(if theirs { String::new() } else { std::mem::take(&mut d.discount) })
+    }
+
     /// Include nel documento i documenti scelti: le righe ancora da riprendere, collegate a
     /// quelle di origine, e le fatture d'acconto come detrazione. Con un preventivo o un
     /// ordine si detraggono anche gli acconti emessi su di esso.
     pub fn include_documents(&self, d: &mut Document, ids: &[i64]) -> Result<IncludeReport> {
+        let own = self.take_own_discount(d)?;
+        let done = self.include_sources(d, ids, &own);
+        put_back_discount(d, own);
+        let (mut rep, deduct) = done?;
+        let open = self.still_open(d, &deduct)?;
+        if !open.is_empty() {
+            self.deduct_down_payments(d, &open)?;
+            for id in &open {
+                if let Ok(dp) = self.document(*id) {
+                    rep.deducted.push(dp.number_label());
+                }
+            }
+        }
+        if rep.lines == 0 && rep.deducted.is_empty() {
+            return Err(StoreError::Invalid("I documenti scelti non hanno righe da riprendere né acconti da detrarre".into()));
+        }
+        Ok(rep)
+    }
+
+    /// Righe dei documenti scelti, e gli acconti da detrarre. `own` è lo sconto di testata del
+    /// documento: a chi aveva lo stesso non si ripete sulle righe.
+    fn include_sources(&self, d: &mut Document, ids: &[i64], own: &str) -> Result<(IncludeReport, Vec<i64>)> {
         let mut rep = IncludeReport::default();
         let mut sources: Vec<Document> = ids.iter().map(|id| self.document(*id)).collect::<Result<_>>()?;
         sources.sort_by(|a, b| a.date.cmp(&b.date).then(a.number.cmp(&b.number)));
+        for s in sources.iter_mut().filter(|s| !own.is_empty() && same_discount(&s.discount, own)) {
+            s.discount.clear();
+        }
         let mut deduct: Vec<i64> = Vec::new();
         let kinds = source_kinds(d.kind);
         for s in &sources {
@@ -280,7 +400,7 @@ impl Store {
                         let mut pending = false;
                         if origin.status != DocStatus::Cancelled && !(origin.order_status == OrderStatus::Concluded && origin.kind.has_order_state()) {
                             for l in origin.lines.iter().filter(|l| l.kind == LineKind::Item && !l.qty.is_zero()) {
-                                if self.residual_for(l, d)? > Decimal::ZERO {
+                                if !self.residual_for(l, d)?.is_zero() {
                                     pending = true;
                                     break;
                                 }
@@ -349,19 +469,7 @@ impl Store {
                 d.fe_type = "TD24".into();
             }
         }
-        let open = self.still_open(d, &deduct)?;
-        if !open.is_empty() {
-            self.deduct_down_payments(d, &open)?;
-            for id in &open {
-                if let Ok(dp) = self.document(*id) {
-                    rep.deducted.push(dp.number_label());
-                }
-            }
-        }
-        if rep.lines == 0 && rep.deducted.is_empty() {
-            return Err(StoreError::Invalid("I documenti scelti non hanno righe da riprendere né acconti da detrarre".into()));
-        }
-        Ok(rep)
+        Ok((rep, deduct))
     }
 
     /// Come `include_documents` per un solo documento, ma solo per le righe indicate (indici
@@ -389,7 +497,13 @@ impl Store {
         let mut only = s.clone();
         only.lines = s.lines.iter().enumerate().filter(|(i, _)| lines.contains(i)).map(|(_, l)| l.clone()).collect();
         let with_ref = d.lines.iter().any(|l| l.kind == LineKind::Item) || matches!(s.kind, DocKind::DeliveryNote | DocKind::GoodsReceipt);
-        let n = self.append_source_lines(d, &only, with_ref)?;
+        let own = self.take_own_discount(d)?;
+        if !own.is_empty() && same_discount(&only.discount, &own) {
+            only.discount.clear();
+        }
+        let done = self.append_source_lines(d, &only, with_ref);
+        put_back_discount(d, own);
+        let n = done?;
         if n == 0 {
             return Err(StoreError::Invalid("Le righe scelte sono già state riprese".into()));
         }
@@ -467,6 +581,7 @@ impl Store {
         d.agent_id = s.agent_id;
         d.commission_rate = s.commission_rate;
         d.project = s.project.clone();
+        d.intent_protocol = d.party.intent_on(d.date, if d.intent_protocol.is_empty() { &s.intent_protocol } else { &d.intent_protocol });
         d.related = s.related.iter().filter(|r| r.kind != "FATTURA").cloned().collect();
         d.down_payment_of = Some(s.id);
         let what = format!("Acconto su {}", origin_text(&s));
@@ -484,10 +599,11 @@ impl Store {
             let unit = if d.prices_include_vat { round2(part + part * vat.rate / Decimal::ONE_HUNDRED) } else { part };
             let mut description = what.clone();
             if multi {
-                description.push_str(&if vat.rate.is_zero() { format!(" ({})", vat.natura.clone().unwrap_or_default()) } else { format!(" (IVA {}%)", vat.rate.normalize()) });
+                description.push_str(&if vat.rate.is_zero() { format!(" ({})", vat.natura.clone().unwrap_or_default()) } else { format!(" (IVA {}%)", openfatt_core::money::fmt_it_trim(vat.rate, 0, 2)) });
             }
             d.lines.push(DocLine { kind: LineKind::Item, description, qty: Decimal::ONE, unit_price: unit, vat, withholding, pension_fund, ..Default::default() });
         }
+        crate::propose_split(self.regime(), d, &self.vat_codes()?);
         Ok(())
     }
 
@@ -539,5 +655,235 @@ impl Store {
             self.deduct_down_payments(d, &open)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests_conversioni {
+    use super::*;
+    use chrono::NaiveDate;
+    use openfatt_core::dec;
+    use openfatt_core::model::{IntentDeclaration, Party, RelatedDoc, PartySite, Transport, VatCode};
+
+    fn day(m: u32, d: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(2026, m, d).unwrap()
+    }
+
+    fn setup() -> (Store, Party, VatRef) {
+        let s = Store::open_in_memory().unwrap();
+        let c = s.save_party(&Party { name: "Rossi S.r.l.".into(), vat_number: "12345678903".into(), city: "Trento".into(), sdi_code: "ABCDEFG".into(), ..Default::default() }).unwrap();
+        let v: VatCode = s.vat_codes().unwrap().into_iter().find(|v| v.code == "22").unwrap();
+        (s, c, VatRef::from_code(&v))
+    }
+
+    fn row(what: &str, qty: Decimal, price: Decimal, v: &VatRef) -> DocLine {
+        DocLine { description: what.into(), qty, unit_price: price, vat: v.clone(), ..Default::default() }
+    }
+
+    fn doc(s: &Store, kind: DocKind, c: &Party, date: NaiveDate, lines: Vec<DocLine>, change: impl FnOnce(&mut Document)) -> Document {
+        let mut d = Document { date, party_id: Some(c.id), lines, ..Document::new(kind) };
+        if kind.has_transport() {
+            d.transport = Some(Transport { reason: "Vendita".into(), ..Default::default() });
+        }
+        change(&mut d);
+        s.save_document(&d).unwrap()
+    }
+
+    fn net(d: &Document) -> Decimal {
+        calc::compute(d).unwrap().taxable
+    }
+
+    /// Ordine → DDT → fattura: destinazione, valuta, agente, commessa, magazzino e sconto di
+    /// testata arrivano fino in fondo, e la riga di reso (negativa) non si perde.
+    #[test]
+    fn non_si_perde_niente_per_strada() {
+        let (s, c, v) = setup();
+        let agent = s.save_agent(&crate::Agent { name: "Verdi".into(), active: true, ..Default::default() }).unwrap();
+        let order = doc(&s, DocKind::CustomerOrder, &c, day(3, 1), vec![row("Sedia", dec!(10), dec!(50), &v), row("Reso sedia difettosa", dec!(-1), dec!(50), &v)], |d| {
+            d.destination = "Cantiere di via Roma 1".into();
+            d.currency = "USD".into();
+            d.exchange_rate = dec!(1.1);
+            d.agent_id = Some(agent.id);
+            d.commission_rate = Some(dec!(7));
+            d.project = "C-12".into();
+            d.warehouse = "Principale".into();
+            d.discount = "10".into();
+            d.related.push(RelatedDoc { kind: "ORDINE".into(), number: "PO-7".into(), ..Default::default() });
+        });
+        assert_eq!(net(&order), dec!(405));
+        let ddt = s.transform(&[order.id], DocKind::DeliveryNote).unwrap();
+        assert_eq!(net(&ddt), dec!(405));
+        let ddt = s.issue_document(ddt.id).unwrap();
+        // una riga negativa ripresa per intero: l'ordine è concluso
+        assert_eq!(s.fulfillment_state(&order).unwrap(), (true, false));
+        assert!(s.order_progress(&[DocKind::CustomerOrder]).unwrap()[&order.id].all);
+        let pending = s.pending_delivery_notes(None, day(12, 31), None).unwrap();
+        assert_eq!((pending[0].amount, pending[0].partial), (dec!(405), false));
+        let inv = s.transform(&[ddt.id], DocKind::Invoice).unwrap();
+        for d in [&ddt, &inv] {
+            assert_eq!(d.destination, "Cantiere di via Roma 1");
+            assert_eq!((d.currency.as_str(), d.exchange_rate), ("USD", dec!(1.1)));
+            assert_eq!((d.agent_id, d.commission_rate), (Some(agent.id), Some(dec!(7))));
+            assert_eq!((d.project.as_str(), d.warehouse.as_str(), d.discount.as_str()), ("C-12", "Principale", "10"));
+            assert_eq!(d.related[0].number, "PO-7");
+            assert_eq!(d.lines.iter().filter(|l| l.kind == LineKind::Item).map(|l| l.qty).collect::<Vec<_>>(), [dec!(10), dec!(-1)]);
+        }
+        assert_eq!(net(&inv), dec!(405));
+        // la nota di credito rientra nello stesso magazzino
+        let inv = s.issue_document(inv.id).unwrap();
+        let nc = s.transform(&[inv.id], DocKind::CreditNote).unwrap();
+        assert_eq!((nc.warehouse.as_str(), nc.project.as_str(), nc.currency.as_str(), net(&nc)), ("Principale", "C-12", "USD", dec!(405)));
+        // valute diverse non si sommano
+        let eur = doc(&s, DocKind::CustomerOrder, &c, day(3, 2), vec![row("Tavolo", dec!(1), dec!(100), &v)], |_| {});
+        let usd = doc(&s, DocKind::CustomerOrder, &c, day(3, 2), vec![row("Tavolo", dec!(1), dec!(100), &v)], |d| d.currency = "USD".into());
+        assert!(s.transform(&[eur.id, usd.id], DocKind::Invoice).unwrap_err().to_string().contains("nella stessa valuta"));
+    }
+
+    /// Destinazioni diverse: la fattura unica non ne ha una; l'agente resta.
+    #[test]
+    fn documenti_con_dati_diversi() {
+        let (s, c, v) = setup();
+        let mk = |place: &str, project: &str| doc(&s, DocKind::CustomerOrder, &c, day(4, 1), vec![row("Posa", dec!(1), dec!(100), &v)], |d| {
+            d.destination = place.into();
+            d.project = project.into();
+        });
+        let (a, b) = (mk("Trento", "C-1"), mk("Bolzano", "C-1"));
+        let inv = s.transform(&[a.id, b.id], DocKind::Invoice).unwrap();
+        assert_eq!((inv.destination.as_str(), inv.project.as_str()), ("", "C-1"));
+        // un DDT senza destinazione nell'ordine: la sede proposta del cliente, e i dati di oggi
+        let mut c2 = c.clone();
+        c2.address = "Via Nuova".into();
+        c2.sites = vec![PartySite { name: "Deposito".into(), address: "Via del Lavoro 3".into(), city: "Rovereto".into(), default_destination: true, ..Default::default() }];
+        s.save_party(&c2).unwrap();
+        let o = mk("", "");
+        let mut old = o.clone();
+        old.party = c.clone();
+        let ddt = s.transform(&[s.save_document(&old).unwrap().id], DocKind::DeliveryNote).unwrap();
+        assert!(ddt.destination.contains("Via del Lavoro 3") && ddt.party.address == "Via Nuova", "{:?}", ddt.destination);
+    }
+
+    /// Sconti di testata diversi: il totale è la somma dei documenti, non il primo sconto
+    /// applicato a tutto.
+    #[test]
+    fn sconti_di_testata_diversi() {
+        let (s, c, v) = setup();
+        let mk = |discount: &str, price: Decimal| doc(&s, DocKind::Quote, &c, day(5, 1), vec![DocLine { discounts: "5".into(), ..row("Lavoro", dec!(2), price, &v) }], |d| d.discount = discount.into());
+        let (a, b, n, same) = (mk("10", dec!(100)), mk("20+5", dec!(33.33)), mk("", dec!(70)), mk("10%", dec!(12)));
+        let sum = net(&a) + net(&b) + net(&n);
+        let inv = s.transform(&[a.id, b.id, n.id], DocKind::Invoice).unwrap();
+        assert_eq!(net(&inv), sum);
+        assert_eq!(inv.discount, "");
+        assert_eq!(inv.lines.iter().filter(|l| l.kind == LineKind::Item).map(|l| l.discounts.as_str()).collect::<Vec<_>>(), ["5+10", "5+20+5", "5"]);
+        // sconto uguale: resta in testata
+        s.delete_document(inv.id).unwrap();
+        let inv = s.transform(&[a.id, same.id], DocKind::Proforma).unwrap();
+        s.delete_document(inv.id).unwrap();
+        assert_eq!((inv.discount.as_str(), net(&inv)), ("10", net(&a) + net(&same)));
+        // lo stesso includendo i documenti in una fattura già aperta
+        let mut d = Document { date: day(5, 2), party_id: Some(c.id), party: c.clone(), ..Document::new(DocKind::Proforma) };
+        s.include_documents(&mut d, &[a.id]).unwrap();
+        assert_eq!(d.discount, "10");
+        s.include_documents(&mut d, &[b.id, n.id]).unwrap();
+        assert_eq!(net(&d), sum);
+        // uno sconto scritto a mano in fattura vale per tutto quello che si include
+        let mut d = Document { date: day(5, 2), party_id: Some(c.id), party: c.clone(), discount: "50".into(), ..Document::new(DocKind::Proforma) };
+        s.include_documents(&mut d, &[n.id]).unwrap();
+        assert_eq!((d.discount.as_str(), net(&d)), ("50", net(&n) / dec!(2)));
+        // anche quando i documenti sono due, insieme o uno dopo l'altro, e con una riga alla volta
+        let n2 = mk("", dec!(1000));
+        let empty = || Document { date: day(5, 2), party_id: Some(c.id), party: c.clone(), discount: "10".into(), ..Document::new(DocKind::Proforma) };
+        let tenth_off = (net(&n) + net(&n2)) * dec!(0.9);
+        let (mut one, mut two, mut three) = (empty(), empty(), empty());
+        s.include_documents(&mut one, &[n.id, n2.id]).unwrap();
+        for id in [n.id, n2.id] {
+            s.include_documents(&mut two, &[id]).unwrap();
+            s.include_lines(&mut three, id, &[0]).unwrap();
+        }
+        for d in [&one, &two, &three] {
+            assert_eq!((d.discount.as_str(), net(d)), ("10", tenth_off), "{:?}", d.lines);
+        }
+        // chi aveva lo stesso sconto non lo riceve due volte; uno diverso resta sulle sue righe
+        s.include_documents(&mut one, &[a.id]).unwrap();
+        assert_eq!((one.discount.as_str(), net(&one)), ("10", tenth_off + net(&a)));
+        s.include_documents(&mut one, &[b.id]).unwrap();
+        assert_eq!(one.lines.last().unwrap().discounts, "5+20+5");
+        assert!((net(&one) - tenth_off - net(&a) - net(&b) * dec!(0.9)).abs() <= dec!(0.01), "{}", net(&one));
+        // se non si può includere, lo sconto resta dov'era
+        assert!(s.include_documents(&mut two, &[n.id]).is_err() && two.discount == "10");
+        // e la nota di credito su due fatture
+        let inv: Vec<i64> = [a.id, b.id].iter().map(|id| s.issue_document(s.transform(&[*id], DocKind::Invoice).unwrap().id).unwrap().id).collect();
+        assert_eq!(net(&s.transform(&inv, DocKind::CreditNote).unwrap()), net(&a) + net(&b));
+        // lo storno vale quanto la fattura, anche se la nota aveva uno sconto; con righe proprie
+        // e uno sconto scritto a mano, lo sconto è di tutta la nota
+        let mut nc = Document { date: day(5, 3), discount: "50".into(), ..Document::new(DocKind::CreditNote) };
+        s.credit_invoice(&mut nc, inv[0], None).unwrap();
+        assert_eq!((nc.discount.as_str(), net(&nc)), ("10", net(&a)));
+        let mut nc = Document { date: day(5, 3), discount: "50".into(), lines: vec![row("Abbuono", dec!(1), dec!(10), &v)], ..Document::new(DocKind::CreditNote) };
+        s.credit_invoice(&mut nc, inv[0], None).unwrap();
+        assert_eq!((nc.discount.as_str(), net(&nc)), ("50", (net(&a) + dec!(10)) / dec!(2)));
+    }
+
+    /// "Trasporto 5%" del secondo documento: insieme alle righe del primo resta quello che era.
+    #[test]
+    fn righe_a_percentuale() {
+        let (s, c, v) = setup();
+        let mk = |price: Decimal, discount: &str| {
+            let pct = DocLine { calc_percent: Some(dec!(5)), ..row("Trasporto 5%", dec!(1), dec!(0), &v) };
+            doc(&s, DocKind::Quote, &c, day(6, 1), vec![row("Merce", dec!(1), price, &v), pct], |d| d.discount = discount.into())
+        };
+        for (x, y) in [("", ""), ("10", "10"), ("10", "")] {
+            let (a, b) = (mk(dec!(1000), x), mk(dec!(100), y));
+            let inv = s.transform(&[a.id, b.id], DocKind::Invoice).unwrap();
+            assert_eq!(net(&inv), net(&a) + net(&b), "sconti {:?}", (x, y));
+        }
+    }
+
+    /// Preventivo con lo sconto in testata e acconto del 30%: l'acconto si detrae per intero
+    /// (lo sconto lo riduceva, e il cliente pagava di più).
+    #[test]
+    fn acconto_con_sconto_di_testata() {
+        let (s, c, v) = setup();
+        let quote = doc(&s, DocKind::Quote, &c, day(7, 1), vec![row("Cucina", dec!(1), dec!(1000), &v)], |d| d.discount = "10".into());
+        let dp = s.down_payment_from(quote.id, dec!(30), true).unwrap();
+        let dp = s.issue_document(dp.id).unwrap();
+        assert_eq!(net(&dp), dec!(270));
+        let inv = s.transform(&[quote.id], DocKind::Invoice).unwrap();
+        assert_eq!(net(&inv), dec!(630));
+        assert_eq!(s.deducted_amount(dp.id, 0).unwrap(), dec!(270));
+        s.delete_document(inv.id).unwrap();
+        // lo stesso partendo dall'acconto, o includendo il preventivo
+        let inv = s.transform(&[dp.id], DocKind::Invoice).unwrap();
+        assert_eq!(net(&inv), dec!(630));
+        s.delete_document(inv.id).unwrap();
+        let mut d = Document { date: day(7, 9), party_id: Some(c.id), party: c.clone(), ..Document::new(DocKind::Invoice) };
+        s.include_documents(&mut d, &[quote.id]).unwrap();
+        assert_eq!((net(&d), d.discount.as_str()), (dec!(630), ""));
+    }
+
+    /// Consegne di mesi diversi: una fattura differita per mese.
+    #[test]
+    fn differita_un_mese_per_fattura() {
+        let (s, c, v) = setup();
+        let mk = |m: u32, d: u32| {
+            let x = doc(&s, DocKind::DeliveryNote, &c, day(m, d), vec![row("Merce", dec!(1), dec!(10), &v)], |_| {});
+            s.issue_document(x.id).unwrap().id
+        };
+        let ids = [mk(9, 3), mk(9, 20), mk(10, 5)];
+        let run = s.deferred_invoices(&ids, day(10, 31), true).unwrap();
+        assert!(run.errors.is_empty(), "{:?}", run.errors);
+        assert_eq!(run.created.iter().map(|d| (net(d), d.date, d.fe_type.as_str())).collect::<Vec<_>>(), [(dec!(20), day(10, 31), "TD24"), (dec!(10), day(10, 31), "TD24")]);
+    }
+
+    /// La dichiarazione d'intento segue la data della fattura, non quella dell'ordine.
+    #[test]
+    fn dichiarazione_d_intento_valida() {
+        let (s, mut c, v) = setup();
+        let one = |protocol: &str, year: i32| IntentDeclaration { protocol: protocol.into(), year, ..Default::default() };
+        c.intents = vec![one("P-2025", 2025), one("P-2026", 2026)];
+        let c = s.save_party(&c).unwrap();
+        let o = doc(&s, DocKind::CustomerOrder, &c, day(1, 10), vec![row("Merce", dec!(1), dec!(10), &v)], |_| {});
+        assert_eq!(s.transform_on(&[o.id], DocKind::Invoice, day(2, 1)).unwrap().intent_protocol, "P-2026");
+        assert_eq!(c.intent_on(NaiveDate::from_ymd_opt(2027, 1, 2).unwrap(), "P-2026"), "");
+        assert_eq!(c.intent_on(NaiveDate::from_ymd_opt(2025, 6, 2).unwrap(), "P-2026"), "P-2025");
     }
 }

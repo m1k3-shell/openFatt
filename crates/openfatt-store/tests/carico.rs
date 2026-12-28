@@ -184,6 +184,7 @@ fn tempi_delle_interrogazioni() {
     m!("stock_moves(Some(42), 2000)", s.stock_moves(Some(42), 2000).unwrap());
     m!("products(\"\", true)", s.products("", true).unwrap());
     m!("stock_report", s.stock_report("", None).unwrap());
+    m!("stock_with_minimum", s.stock_with_minimum().unwrap());
     m!("reminder_candidates", s.reminder_candidates(today, 0, 0).unwrap());
     m!("due_list_with_drafts(true)", s.due_list_with_drafts(true, None).unwrap());
     m!("due_list_with_drafts(false)", s.due_list_with_drafts(false, None).unwrap());
@@ -209,9 +210,40 @@ fn tempi_delle_interrogazioni() {
     m!("deferred_vat(marzo)", s.deferred_vat(gf, gt).unwrap());
     m!("vat_liquidations(anno, 12)", s.vat_liquidations(year, 12).unwrap());
     m!("vat_liquidations(anno, 12) di nuovo", s.vat_liquidations(year, 12).unwrap());
+    m!("tax_deadlines(25 giorni)", s.tax_deadlines(today - chrono::Duration::days(15), today + chrono::Duration::days(10), today).unwrap());
     m!("vat_register(vendite, anno)", s.vat_register(openfatt_core::vat::Register::Sales, chrono::NaiveDate::from_ymd_opt(year, 1, 1).unwrap(), chrono::NaiveDate::from_ymd_opt(year, 12, 31).unwrap()).unwrap());
     m!("annual_vat", s.annual_vat(year).unwrap());
     m!("statistics(cliente, anno)", s.statistics(openfatt_store::StatBy::Customer, chrono::NaiveDate::from_ymd_opt(year, 1, 1).unwrap(), chrono::NaiveDate::from_ymd_opt(year, 12, 31).unwrap()).unwrap());
     m!("statistics(cliente, anno) di nuovo", s.statistics(openfatt_store::StatBy::Customer, chrono::NaiveDate::from_ymd_opt(year, 1, 1).unwrap(), chrono::NaiveDate::from_ymd_opt(year, 12, 31).unwrap()).unwrap());
+    // controllo generale: quanto dura in tutto, e quali passi fermano di più la finestra
+    let mut job = openfatt_store::Checkup::new(today);
+    let start = Instant::now();
+    while !job.finished() {
+        let (step, name) = (Instant::now(), job.progress().2);
+        s.checkup_slice(&mut job, std::time::Duration::from_millis(40));
+        if step.elapsed().as_millis() > 150 {
+            t(&format!("  passo lungo del controllo: {}", name), step);
+        }
+    }
+    t("controllo generale dell'archivio", start);
+    for o in job.outcomes().iter().filter(|o| !o.found.is_empty() || !o.error.is_empty()) {
+        println!("  {}: {} {}", o.check.problem(), o.found.len(), o.error);
+    }
+    // inventario di tutti gli articoli e listino con 20.000 prezzi: si annulla tutto alla fine
+    let undone = s.with_transaction(|| -> openfatt_store::Result<()> {
+        let products = s.products("", false)?;
+        let sid = m!("create_inventory(tutti gli articoli)", s.create_inventory(today, "", "Prova", None)?);
+        m!("inventory_lines(tutte)", s.inventory_lines(sid)?);
+        m!("inventory_progress", s.inventory_progress()?);
+        m!("inventory_scan (un colpo di pistola)", s.inventory_scan(sid, &products[77_777].barcode, dec!(1))?);
+        let list = s.save_price_list(&openfatt_core::pricing::PriceList { name: "Prova".into(), percent: dec!(-10), ..Default::default() })?;
+        for p in products.iter().step_by(5) {
+            s.set_price_list_item(list.id, p.id, dec!(0), Some(p.price))?;
+        }
+        m!("list_prices_for(tutti gli articoli)", s.list_prices_for(list.id, &products)?);
+        m!("list_price_of(un articolo)", s.list_price_of(list.id, &products[50_000], dec!(1))?);
+        Err(openfatt_store::StoreError::Invalid("solo una prova".into()))
+    });
+    assert!(undone.is_err_and(|e| e.to_string().contains("solo una prova")));
     m!("statistics(articolo, anno)", s.statistics(openfatt_store::StatBy::Product, chrono::NaiveDate::from_ymd_opt(year, 1, 1).unwrap(), chrono::NaiveDate::from_ymd_opt(year, 12, 31).unwrap()).unwrap());
 }

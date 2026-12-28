@@ -33,6 +33,9 @@ pub struct Manager {
     pub cfg: Config,
     states: BTreeMap<String, DestState>,
     pub job: Option<Running>,
+    /// Ricerca dei dischi collegati, in sottofondo: con un'unità di rete staccata Windows può
+    /// metterci molti secondi.
+    looking: Option<Receiver<bool>>,
     uid: String,
     source: Option<(PathBuf, String)>,
     last_attempt: Option<Instant>,
@@ -73,11 +76,20 @@ fn delete_secret(dest: &str, what: &str) {
     }
 }
 
+impl Running {
+    /// Un lavoro finto: finisce quando si manda il suo esito.
+    #[cfg(test)]
+    pub fn for_tests(text: &str) -> (Running, std::sync::mpsc::Sender<JobResult>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        (Running { progress: Progress::new(std::sync::Mutex::new(text.into())), rx }, tx)
+    }
+}
+
 impl Manager {
     /// Nei test: nessuna preferenza letta dal PC (l'avviso "dati solo su questo computer" resta).
     #[cfg(test)]
     pub fn for_tests() -> Self {
-        Manager { cfg: Default::default(), states: Default::default(), job: None, uid: String::new(), source: None, last_attempt: None, last_finished: None, fatal: None, banner_hidden: false }
+        Manager { cfg: Default::default(), states: Default::default(), job: None, looking: None, uid: String::new(), source: None, last_attempt: None, last_finished: None, fatal: None, banner_hidden: false }
     }
 
     pub fn load() -> Self {
@@ -85,7 +97,7 @@ impl Manager {
         let states = std::fs::read(state_path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         // file temporanei rimasti da una chiusura improvvisa
         let _ = std::fs::remove_dir_all(spool_dir());
-        Manager { cfg, states, job: None, uid: String::new(), source: None, last_attempt: None, last_finished: None, fatal: None, banner_hidden: false }
+        Manager { cfg, states, job: None, looking: None, uid: String::new(), source: None, last_attempt: None, last_finished: None, fatal: None, banner_hidden: false }
     }
 
     pub fn save_cfg(&self) {
@@ -111,6 +123,7 @@ impl Manager {
         let stem = store.path().file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
         self.source = Some((store.path().to_path_buf(), stem));
         self.last_attempt = None;
+        self.looking = None;
         self.fatal = None;
         self.banner_hidden = false;
     }
@@ -148,6 +161,7 @@ impl Manager {
             return false;
         }
         self.last_attempt = Some(Instant::now());
+        self.looking = None;
         let dests: Vec<JobDest> = self
             .active()
             .into_iter()
@@ -198,20 +212,40 @@ impl Manager {
         }
         let now = chrono::Local::now().naive_local();
         let hours = self.cfg.interval_hours.max(1) as i64;
-        let stale = self.active().iter().any(|d| {
-            let fresh = self.state(&d.id).last_ok_at().map(|t| (now - t).num_minutes() < hours * 60).unwrap_or(false);
-            !fresh && openfatt_backup::reachable(d)
-        });
-        if stale {
-            self.start();
-        } else {
-            self.last_attempt = Some(Instant::now());
+        if let Some(rx) = &self.looking {
+            match rx.try_recv() {
+                Ok(true) => {
+                    self.start();
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                _ => {
+                    self.looking = None;
+                    self.last_attempt = Some(Instant::now());
+                }
+            }
+            return;
         }
+        let fresh = |d: &Dest| self.state(&d.id).last_ok_at().is_some_and(|t| (now - t).num_minutes() < hours * 60);
+        let stale: Vec<Dest> = self.active().into_iter().filter(|d| !fresh(d)).cloned().collect();
+        if stale.is_empty() {
+            self.last_attempt = Some(Instant::now());
+            return;
+        }
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(stale.iter().any(openfatt_backup::reachable));
+        });
+        self.looking = Some(rx);
     }
 
     pub fn poll(&mut self, msgs: &mut crate::ui::Msgs) -> bool {
         let Some(j) = &self.job else { return false };
-        let Ok(res) = j.rx.try_recv() else { return false };
+        let res = match j.rx.try_recv() {
+            Ok(r) => r,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return false,
+            // il lavoro si è interrotto senza dare un esito
+            Err(_) => openfatt_backup::JobResult { fatal: Some("errore imprevisto, annotato nel registro degli errori".into()), ..Default::default() },
+        };
         self.job = None;
         self.last_finished = Some(Instant::now());
         self.fatal = res.fatal.clone();
@@ -229,10 +263,11 @@ impl Manager {
             if o.status == Status::Failed {
                 msgs.warn(format!("Copia su {} non riuscita: {}", name, o.message));
             }
-            if !o.state.warning.is_empty() {
+            let k = self.key(&o.id);
+            // lo stesso avviso si dice una volta: poi resta in fondo alla finestra
+            if !o.state.warning.is_empty() && self.states.get(&k).is_none_or(|s| s.warning != o.state.warning) {
                 msgs.warn(format!("{}: {}", name, o.state.warning));
             }
-            let k = self.key(&o.id);
             self.states.insert(k, o.state);
         }
         self.save_state();
@@ -343,9 +378,10 @@ pub fn export_transfer(store: &Store, dir: &std::path::Path, stem: &str) -> Resu
     let readme = format!(
         "Trasferimento di openFatt su un altro computer\r\n\r\n\
          1. Installare openFatt sul computer nuovo (openFatt-Setup-<versione>.exe).\r\n\
-         2. Aprire openFatt, menu Copie di sicurezza > Ripristina da un file..., scegliere {}.gadb da questa cartella.\r\n\
-            Il ripristino crea l'archivio nella cartella Documenti\\openFatt e lo apre.\r\n\
-         3. Sempre in Copie di sicurezza: Importa impostazioni... e scegliere openfatt-copie-di-sicurezza.json, poi reinserire le password delle destinazioni (non vengono copiate).\r\n\
+         2. Aprire openFatt. Nella schermata iniziale premere Ripristina una copia... e scegliere {}.gadb da questa cartella.\r\n\
+            (Con un archivio già aperto: Archivi > Copie di sicurezza > Ripristina da un file...)\r\n\
+            Il ripristino crea l'archivio nella cartella Documenti\\openFatt; poi basta premere Apri l'archivio ripristinato.\r\n\
+         3. In Archivi > Copie di sicurezza: Importa impostazioni... e scegliere openfatt-copie-di-sicurezza.json, poi reinserire le password delle destinazioni (non vengono copiate).\r\n\
          4. Reinserire le password della PEC, dell'email e del negozio online in Opzioni: per sicurezza restano sul vecchio computer.\r\n\
          5. Controllare in Opzioni il registratore telematico e la stampante.\r\n\r\n\
          Copia creata il {} e verificata (controllo di integrità superato).\r\n",

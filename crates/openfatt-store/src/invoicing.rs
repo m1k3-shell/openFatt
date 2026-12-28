@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use chrono::NaiveDate;
+use chrono::{Datelike, NaiveDate};
 use rust_decimal::Decimal;
 
 use openfatt_core::calc;
@@ -176,11 +176,9 @@ impl Store {
                     continue;
                 }
                 let done = self.fulfilled_qty(l.id)? + l.arrived_qty;
-                let left = l.qty - done;
-                if done > Decimal::ZERO {
-                    partial = true;
-                }
-                if left > Decimal::ZERO {
+                let left = crate::flow::left_of(l.qty, done);
+                partial |= !done.is_zero();
+                if !left.is_zero() {
                     open = true;
                     amount += round2(lc.total * left / l.qty);
                 }
@@ -253,14 +251,17 @@ impl Store {
     }
 
     /// Fatturazione differita: una fattura per cliente e condizione di pagamento con i DDT
-    /// indicati, datata `date`. Con `issue` le fatture si emettono subito (numero progressivo).
-    /// Un gruppo che non si può fatturare non ferma gli altri: il motivo va negli errori.
+    /// indicati, datata `date`. Le consegne di mesi diversi vanno in fatture diverse: la fattura
+    /// differita riepiloga quelle dello stesso mese solare (e l'IVA è di quel mese). Con `issue`
+    /// le fatture si emettono subito (numero progressivo). Un gruppo che non si può fatturare non
+    /// ferma gli altri: il motivo va negli errori.
     pub fn deferred_invoices(&self, ddt_ids: &[i64], date: NaiveDate, issue: bool) -> Result<DeferredRun> {
         if ddt_ids.is_empty() {
             return Err(StoreError::Invalid("Nessun DDT selezionato".into()));
         }
-        // gruppi per cliente e pagamento, nell'ordine dei nomi
-        let mut groups: BTreeMap<(String, i64, i64), Vec<(NaiveDate, i64)>> = BTreeMap::new();
+        // gruppi per cliente, pagamento, valuta e mese, nell'ordine dei nomi e dei mesi
+        type Key = (String, i64, i64, String, i32, u32);
+        let mut groups: BTreeMap<Key, Vec<(NaiveDate, i64)>> = BTreeMap::new();
         for id in ddt_ids {
             let d = self.document(*id)?;
             if d.kind != DocKind::DeliveryNote {
@@ -269,10 +270,11 @@ impl Store {
             let Some(pid) = d.party_id else {
                 return Err(StoreError::Invalid(format!("{} non ha il cliente", d.title())));
             };
-            groups.entry((d.party.display_name().to_lowercase(), pid, d.payment_id.unwrap_or(0))).or_default().push((d.date, d.id));
+            let key = (d.party.display_name().to_lowercase(), pid, d.payment_id.unwrap_or(0), d.currency_code().to_string(), d.date.year(), d.date.month());
+            groups.entry(key).or_default().push((d.date, d.id));
         }
         let mut run = DeferredRun::default();
-        for ((_, _, _), mut ids) in groups {
+        for (_, mut ids) in groups {
             ids.sort();
             let last = ids.iter().map(|(d, _)| *d).max().unwrap_or(date);
             let ids: Vec<i64> = ids.into_iter().map(|(_, id)| id).collect();
@@ -281,11 +283,7 @@ impl Store {
                 run.errors.push(format!("{}: la fattura non può avere una data anteriore al DDT del {}", name, last.format("%d/%m/%Y")));
                 continue;
             }
-            let made = self.transform(&ids, DocKind::Invoice).and_then(|mut inv| {
-                inv.date = date;
-                self.save_document(&inv)
-            });
-            let inv = match made {
+            let inv = match self.transform_on(&ids, DocKind::Invoice, date) {
                 Ok(inv) => inv,
                 Err(e) => {
                     run.errors.push(format!("{}: {}", name, e));
@@ -340,17 +338,29 @@ impl Store {
         }
         let has_items = doc.lines.iter().any(|l| l.kind == LineKind::Item);
         if !has_items {
-            // stessa impostazione della fattura stornata
+            // stessa impostazione della fattura stornata, arrotondamento dei prezzi ivati
+            // compreso: lo storno deve dare lo stesso totale
             doc.prices_include_vat = inv.prices_include_vat;
+            doc.exact_gross = inv.exact_gross;
+            doc.discount.clear();
             doc.currency = inv.currency.clone();
             doc.exchange_rate = inv.exchange_rate;
             doc.vat_liability = inv.vat_liability.clone();
             doc.pension_fund = inv.pension_fund.clone();
             doc.withholdings = inv.withholdings.clone();
-            doc.discount = inv.discount.clone();
             if doc.agent_id.is_none() {
                 doc.agent_id = inv.agent_id;
                 doc.commission_rate = inv.commission_rate;
+            }
+            // la merce resa rientra da dove era uscita; il resto segue la fattura
+            if doc.warehouse.trim().is_empty() {
+                doc.warehouse = inv.warehouse.clone();
+            }
+            if doc.project.trim().is_empty() {
+                doc.project = inv.project.clone();
+            }
+            if doc.intent_protocol.trim().is_empty() {
+                doc.intent_protocol = inv.intent_protocol.clone();
             }
         } else if doc.currency_code() != inv.currency_code() {
             return Err(StoreError::Invalid(format!("{} è in {}, la nota di credito in {}", inv.title(), inv.currency_code(), doc.currency_code())));
@@ -373,7 +383,8 @@ impl Store {
         };
         let all_items = inv.lines.iter().enumerate().filter(|(_, l)| l.kind == LineKind::Item).all(|(i, _)| picked.contains(&i));
         if !picked.is_empty() {
-            doc.lines.push(DocLine {
+            let mut added = Vec::new();
+            added.push(DocLine {
                 kind: LineKind::Text,
                 description: format!("Storno {} n. {} del {}", label, number, inv.date.format("%d/%m/%Y")),
                 source_doc_id: Some(inv.id),
@@ -391,8 +402,16 @@ impl Store {
                     let m = Decimal::ONE + l.vat.rate / Decimal::ONE_HUNDRED;
                     nl.unit_price = openfatt_core::money::round_dp(if doc.prices_include_vat { l.unit_price * m } else { l.unit_price / m }, 6);
                 }
-                doc.lines.push(nl);
+                added.push(nl);
             }
+            // uno sconto scritto a mano sulla nota vale per tutta la nota
+            let own = self.take_own_discount(doc)?;
+            if !own.is_empty() && crate::flow::same_discount(&inv.discount, &own) {
+                crate::flow::merge_lines(doc, added, &Document { discount: String::new(), ..inv.clone() });
+            } else {
+                crate::flow::merge_lines(doc, added, inv);
+            }
+            crate::flow::put_back_discount(doc, own);
         }
         let what = if picked.is_empty() {
             format!("Rettifica della {} n. {} del {}", label, number, inv.date.format("%d/%m/%Y"))
@@ -508,6 +527,9 @@ impl Store {
                     left -= g.3;
                 }
             }
+            // l'acconto si detrae per intero: lo sconto di testata, se c'è, passa sulle righe della
+            // merce (altrimenti ridurrebbe anche l'acconto)
+            crate::flow::discount_on_lines(doc);
             let number = dp.number_label();
             let date_s = dp.date.format("%d/%m/%Y").to_string();
             if !doc.related.iter().any(|r| r.kind == "FATTURA" && r.number.trim() == number && r.date == Some(dp.date)) {
@@ -518,10 +540,12 @@ impl Store {
                 if amount.is_zero() {
                     continue;
                 }
-                let unit = if doc.prices_include_vat { round2(amount + amount * vat.rate / Decimal::ONE_HUNDRED) } else { amount };
+                // un acconto detratto per intero vale quanto la sua fattura, al centesimo
+                let whole = t.vat_rows.iter().find(|r| r.rate == vat.rate && r.natura == vat.natura && r.lines_total == amount && r.pension_fund.is_zero()).map(|r| r.taxable + r.tax);
+                let unit = if doc.prices_include_vat { whole.unwrap_or_else(|| round2(amount + amount * vat.rate / Decimal::ONE_HUNDRED)) } else { amount };
                 let mut description = format!("Acconto rif. fattura n. {} del {}", number, date_s);
                 if multi {
-                    description.push_str(&if vat.rate.is_zero() { format!(" ({})", vat.natura.clone().unwrap_or_default()) } else { format!(" (IVA {}%)", vat.rate.normalize()) });
+                    description.push_str(&if vat.rate.is_zero() { format!(" ({})", vat.natura.clone().unwrap_or_default()) } else { format!(" (IVA {}%)", openfatt_core::money::fmt_it_trim(vat.rate, 0, 2)) });
                 }
                 doc.lines.push(DocLine {
                     kind: LineKind::Item,
@@ -847,6 +871,32 @@ mod tests {
         // annullando il saldo gli acconti tornano da detrarre
         s.cancel_document(saldo.id).unwrap();
         assert_eq!(s.open_down_payments(a.id, 0).unwrap().len(), 2);
+    }
+
+    /// Un acconto di 200,00 € IVA compresa si detrae per 200,00 €, non per 199,99.
+    #[test]
+    fn acconto_con_iva_compresa_detratto_al_centesimo() {
+        let (s, a, _, _, v) = setup();
+        let gross = |kind: DocKind, day: u32, amount: Decimal| Document {
+            date: d(2026, 9, day),
+            party_id: Some(a.id),
+            prices_include_vat: true,
+            lines: vec![DocLine { description: "Lavori".into(), qty: dec!(1), unit_price: amount, vat: v.clone(), ..Default::default() }],
+            ..Document::new(kind)
+        };
+        for (day, deposit) in [(1, dec!(200)), (2, dec!(29.97)), (3, dec!(33.33)), (4, dec!(0.99))] {
+            let acc = s.issue_document(s.save_document(&gross(DocKind::DownPaymentInvoice, day, deposit)).unwrap().id).unwrap();
+            assert_eq!(calc::compute(&acc).unwrap().total, deposit);
+            let mut saldo = gross(DocKind::Invoice, 20, dec!(1000));
+            s.deduct_down_payments(&mut saldo, &[acc.id]).unwrap();
+            let t = calc::compute(&saldo).unwrap();
+            assert_eq!(t.total, dec!(1000) - deposit, "acconto di {}", deposit);
+            let saldo = s.issue_document(s.save_document(&saldo).unwrap().id).unwrap();
+            // detratto per intero: non resta un centesimo da proporre
+            assert!(s.open_down_payments(a.id, 0).unwrap().is_empty(), "acconto di {}", deposit);
+            s.cancel_document(saldo.id).unwrap();
+            s.cancel_document(acc.id).unwrap();
+        }
     }
 
     #[test]

@@ -5,6 +5,7 @@ use eframe::egui::{self, Color32, RichText, Stroke, Vec2};
 use openfatt_store::{PinnedNote, Store};
 
 use super::theme::{self, icon};
+use super::widgets::moment;
 use super::Msgs;
 
 /// Colori del foglietto giallo, uguali in tutto il programma.
@@ -21,22 +22,14 @@ pub struct PinRequest {
     pub title: String,
 }
 
-/// "2026-12-01 15:04:05" → "01/12/2026 15:04".
-fn when(ts: &str) -> String {
-    match chrono::NaiveDateTime::parse_from_str(ts, "%Y-%m-%d %H:%M:%S") {
-        Ok(t) => t.format("%d/%m/%Y %H:%M").to_string(),
-        Err(_) => ts.to_string(),
-    }
-}
-
 fn written(n: &PinnedNote) -> String {
     let by = if n.created_by.is_empty() { String::new() } else { format!(" da {}", n.created_by) };
-    format!("Fissata{} il {}", by, when(&n.created_at))
+    format!("Fissata{} il {}", by, moment(&n.created_at))
 }
 
 fn seen(n: &PinnedNote) -> String {
     let by = if n.seen_by.is_empty() { String::new() } else { format!(" da {}", n.seen_by) };
-    format!("Visionata{} il {}", by, when(&n.seen_at))
+    format!("Visionata{} il {}", by, moment(&n.seen_at))
 }
 
 /// Avvisi in coda: uno alla volta, al centro dello schermo, sopra a tutto.
@@ -91,7 +84,7 @@ impl Alerts {
         // fondo scurito: finché non si risponde, il resto della finestra non riceve clic
         let screen = ctx.screen_rect();
         egui::Area::new(egui::Id::new("pin_alert_backdrop")).order(egui::Order::Foreground).fixed_pos(screen.min).show(ctx, |ui| {
-            ui.painter().rect_filled(screen, 0.0, Color32::from_black_alpha(110));
+            ui.painter().rect_filled(screen, 0.0, crate::ui::dark::shade(110));
             ui.allocate_rect(screen, egui::Sense::click());
         });
 
@@ -100,7 +93,6 @@ impl Alerts {
         crate::ui::theme::window("Nota fissata")
             .id(egui::Id::new("pin_alert"))
             .title_bar(false)
-            .collapsible(false)
             .resizable(false)
             .order(egui::Order::Tooltip)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
@@ -117,7 +109,7 @@ impl Alerts {
                     });
                 });
                 ui.add_space(6.0);
-                egui::ScrollArea::vertical().drag_to_scroll(false).max_height((ctx.screen_rect().height() - 220.0).max(200.0)).show(ui, |ui| {
+                egui::ScrollArea::vertical().drag_to_scroll(false).max_height((ctx.screen_rect().height() - 240.0).max(160.0)).show(ui, |ui| {
                     for (i, n) in notes.iter().enumerate() {
                         if i > 0 {
                             ui.add_space(4.0);
@@ -183,12 +175,13 @@ impl NotesDialog {
     /// Restituisce false quando la finestra va chiusa.
     pub fn show(&mut self, ctx: &egui::Context, store: &Store, msgs: &mut Msgs) -> bool {
         let mut open = true;
+        let mut ask: Option<(i64, String)> = None;
         let what = match self.entity {
             "party" => "il soggetto",
             "product" => "l'articolo",
             _ => "il documento",
         };
-        crate::ui::theme::window(format!("{} Note fissate - {}", icon::PUSH_PIN, self.title)).id(egui::Id::new(("pin_notes", self.entity, self.id))).collapsible(false).default_width(560.0).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+        crate::ui::theme::window(format!("{} Note fissate - {}", icon::PUSH_PIN, self.title)).id(egui::Id::new(("pin_notes", self.entity, self.id))).default_width(560.0).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
             ui.label(RichText::new(format!("La nota compare al centro dello schermo ogni volta che si apre {}, finché qualcuno non sceglie «Ok, visionato». Con «Continua segnalazione» comparirà ancora la volta dopo.", what)).color(theme::MUTED));
             ui.add_space(6.0);
             let list = store.pinned_notes(self.entity, self.id).unwrap_or_default();
@@ -216,11 +209,7 @@ impl NotesDialog {
                                 msgs.check(store.reactivate_pinned_note(n.id), "Nota riattivata");
                             }
                             if theme::button(ui, icon::TRASH, "").on_hover_text("Elimina la nota").clicked() {
-                                msgs.check(store.delete_pinned_note(n.id), "Nota eliminata");
-                                if self.editing == n.id {
-                                    self.editing = 0;
-                                    self.text.clear();
-                                }
+                                ask = Some((n.id, format!("Eliminare la nota \"{}\"?", super::widgets::truncate(n.text.trim(), 60))));
                             }
                         });
                     });
@@ -246,6 +235,13 @@ impl NotesDialog {
                 }
             });
         });
+        if let Some(id) = super::widgets::ask_first(ctx, "Elimina la nota", ask) {
+            msgs.check(store.delete_pinned_note(id), "Nota eliminata");
+            if self.editing == id {
+                self.editing = 0;
+                self.text.clear();
+            }
+        }
         open
     }
 }

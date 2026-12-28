@@ -5,11 +5,12 @@ use chrono::NaiveDate;
 use eframe::egui::{self, RichText};
 use super::grid::{Col, Grid, Val};
 use super::quick::Ref;
-use openfatt_core::money::{fmt_it_trim, parse_dec};
+use openfatt_core::money::{fmt_edit, fmt_it_trim, parse_dec};
 use openfatt_interop::inventory::InventoryRow;
-use openfatt_store::{CountRow, InventoryLine, InventoryStatus};
+use openfatt_store::{CountRow, InventoryLine, InventoryStatus, InventoryTotals};
 use rust_decimal::Decimal;
 
+use super::theme::{self, icon};
 use super::widgets::{self, eur, GRAY, GREEN, ORANGE, RED};
 use super::Ctx;
 
@@ -103,7 +104,7 @@ fn to_rows(lines: &[InventoryLine]) -> Vec<InventoryRow> {
 /// Campo della quantità contata: vuoto = non contato. Restituisce il nuovo valore se confermato.
 fn count_field(ui: &mut egui::Ui, line: &InventoryLine, enabled: bool) -> Option<Option<Decimal>> {
     let id = ui.make_persistent_id(("invcount", line.id));
-    let mut buf: String = ui.data_mut(|d| d.get_temp(id)).unwrap_or_else(|| line.counted.map(|c| fmt_it_trim(c, 0, 3)).unwrap_or_default());
+    let mut buf: String = ui.data_mut(|d| d.get_temp(id)).unwrap_or_else(|| line.counted.map(|c| fmt_edit(c, 3)).unwrap_or_default());
     let valid = buf.trim().is_empty() || parse_dec(&buf).map(|v| !v.is_sign_negative()).unwrap_or(false);
     let r = ui.add_enabled(
         enabled,
@@ -113,6 +114,7 @@ fn count_field(ui: &mut egui::Ui, line: &InventoryLine, enabled: bool) -> Option
             .hint_text("—")
             .text_color(if valid { ui.visuals().text_color() } else { RED }),
     );
+    widgets::choose_on_click(ui, &r);
     let mut out = None;
     if r.lost_focus() {
         if valid {
@@ -133,9 +135,9 @@ fn new_session_window(ui: &egui::Ui, cx: &mut Ctx, st: &mut State) {
         return;
     }
     let warehouses = cx.store.warehouses().unwrap_or_default();
-    let categories = cx.store.product_categories().unwrap_or_default();
+    let categories = widgets::product_categories(ui.ctx(), cx.store);
     let mut close = false;
-    crate::ui::theme::window("Nuovo inventario").collapsible(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ui.ctx(), |ui| {
+    crate::ui::theme::window("Nuovo inventario").anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ui.ctx(), |ui| {
         egui::Grid::new("inv_new").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
             ui.label("Data dell'inventario");
             widgets::date_field(ui, "inv_date", &mut st.new_date);
@@ -146,25 +148,30 @@ fn new_session_window(ui: &egui::Ui, cx: &mut Ctx, st: &mut State) {
             ui.label("Categoria (facoltativa)");
             egui::ComboBox::from_id_salt("inv_cat").width(220.0).selected_text(if st.new_category.is_empty() { "tutte" } else { st.new_category.as_str() }).show_ui(ui, |ui| {
                 ui.selectable_value(&mut st.new_category, String::new(), "tutte");
-                for c in &categories {
+                for c in categories.iter() {
                     ui.selectable_value(&mut st.new_category, c.clone(), c);
                 }
             });
             ui.end_row();
             ui.label("Descrizione");
-            ui.add(egui::TextEdit::singleline(&mut st.new_description).desired_width(220.0).hint_text("es. Inventario di fine anno"));
+            widgets::sized(ui, egui::TextEdit::singleline(&mut st.new_description).hint_text("es. Inventario di fine anno"), 220.0);
             ui.end_row();
         });
-        ui.label(RichText::new("Saranno inclusi tutti gli articoli gestiti a magazzino, anche con giacenza zero o negativa, con una riga per ogni variante, lotto e numero di serie. La giacenza teorica è quella alla data indicata.").small().color(GRAY));
+        ui.add_space(4.0);
+        ui.scope(|ui| {
+            ui.set_max_width(ui.available_width().min(420.0));
+            ui.label(theme::muted("Saranno inclusi tutti gli articoli gestiti a magazzino, anche con giacenza zero o negativa, con una riga per ogni variante, lotto e numero di serie. La giacenza teorica è quella alla data indicata."));
+        });
+        ui.add_space(8.0);
         ui.horizontal(|ui| {
-            if ui.button("Crea inventario").clicked() {
+            if theme::primary(ui, icon::CHECK, "Crea inventario").clicked() {
                 let cat = if st.new_category.is_empty() { None } else { Some(st.new_category.as_str()) };
                 if let Some(id) = cx.msgs.check(cx.store.create_inventory(st.new_date, &st.new_warehouse, &st.new_description, cat), "Inventario creato") {
                     st.selected = Some(id);
                     close = true;
                 }
             }
-            if ui.button("Annulla").clicked() {
+            if theme::button(ui, icon::X, "Annulla").clicked() {
                 close = true;
             }
         });
@@ -177,18 +184,18 @@ fn new_session_window(ui: &egui::Ui, cx: &mut Ctx, st: &mut State) {
 fn add_line_window(ui: &egui::Ui, cx: &mut Ctx, st: &mut State, session_id: i64) {
     let mut close = false;
     if let Some((pid, variant, lot, serial, qty)) = &mut st.adding {
-        crate::ui::theme::window("Aggiungi riga all'inventario").collapsible(false).show(ui.ctx(), |ui| {
+        crate::ui::theme::window("Aggiungi riga all'inventario").resizable(false).show(ui.ctx(), |ui| {
             let product = pid.and_then(|id| cx.store.product(id).ok().flatten());
             ui.horizontal(|ui| {
-                ui.label("Articolo");
+                theme::field_name(ui, 112.0, "Articolo");
                 let search_id = ui.make_persistent_id("inv_add_search");
                 let mut search: String = ui.data_mut(|d| d.get_temp(search_id)).unwrap_or_default();
                 egui::ComboBox::from_id_salt("inv_add_prod")
                     .width(300.0)
                     .selected_text(product.as_ref().map(|p| format!("{} {}", p.code, p.description)).unwrap_or_else(|| "scegli...".into()))
                     .show_ui(ui, |ui| {
-                        ui.add(egui::TextEdit::singleline(&mut search).hint_text("cerca").desired_width(280.0)).request_focus();
-                        for p in cx.store.products(&search, false).unwrap_or_default().into_iter().filter(|p| p.manage_stock).take(50) {
+                        widgets::sized(ui, egui::TextEdit::singleline(&mut search).hint_text("cerca"), 280.0).request_focus();
+                        for p in widgets::found_products(ui.ctx(), cx.store, "inventario", &search, 300).iter().filter(|p| p.manage_stock).take(50) {
                             if ui.selectable_label(false, format!("{} {}", p.code, p.description)).clicked() {
                                 *pid = Some(p.id);
                             }
@@ -197,9 +204,9 @@ fn add_line_window(ui: &egui::Ui, cx: &mut Ctx, st: &mut State, session_id: i64)
                 ui.data_mut(|d| d.insert_temp(search_id, search));
             });
             if let Some(p) = &product {
-                egui::Grid::new("inv_add").num_columns(2).show(ui, |ui| {
+                egui::Grid::new("inv_add").num_columns(2).spacing([8.0, 7.0]).show(ui, |ui| {
                     if !p.variants.is_empty() {
-                        ui.label("Variante");
+                        theme::field_name(ui, 112.0, "Variante");
                         egui::ComboBox::from_id_salt("inv_add_var").selected_text(if variant.is_empty() { "scegli..." } else { variant.as_str() }).show_ui(ui, |ui| {
                             for c in p.variants.combinations() {
                                 ui.selectable_value(variant, c.clone(), c);
@@ -209,30 +216,31 @@ fn add_line_window(ui: &egui::Ui, cx: &mut Ctx, st: &mut State, session_id: i64)
                     }
                     match p.tracking {
                         openfatt_core::model::Tracking::Lot => {
-                            ui.label("Lotto");
-                            ui.text_edit_singleline(lot);
+                            theme::field_name(ui, 112.0, "Lotto");
+                            widgets::sized(ui, egui::TextEdit::singleline(lot), 200.0);
                             ui.end_row();
                         }
                         openfatt_core::model::Tracking::Serial => {
-                            ui.label("Numero di serie");
-                            ui.text_edit_singleline(serial);
+                            theme::field_name(ui, 112.0, "Numero di serie");
+                            widgets::sized(ui, egui::TextEdit::singleline(serial), 200.0);
                             ui.end_row();
                         }
                         openfatt_core::model::Tracking::None => {}
                     }
-                    ui.label("Quantità contata");
+                    theme::field_name(ui, 112.0, "Quantità contata");
                     widgets::dec_field(ui, "inv_add_q", qty, 80.0, 3);
                     ui.end_row();
                 });
             }
+            ui.add_space(8.0);
             ui.horizontal(|ui| {
-                if ui.add_enabled(product.is_some(), egui::Button::new("Aggiungi")).clicked() {
+                if theme::primary_enabled(ui, product.is_some(), icon::CHECK, "Aggiungi").clicked() {
                     let r = cx.store.add_inventory_line(session_id, pid.unwrap(), variant, lot, None, serial, Some(*qty));
                     if cx.msgs.check(r, "Riga aggiunta").is_some() {
                         close = true;
                     }
                 }
-                if ui.button("Annulla").clicked() {
+                if theme::button(ui, icon::X, "Annulla").clicked() {
                     close = true;
                 }
             });
@@ -243,49 +251,79 @@ fn add_line_window(ui: &egui::Ui, cx: &mut Ctx, st: &mut State, session_id: i64)
     }
 }
 
-pub fn show(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
-    super::title(ui, "Inventario");
-    new_session_window(ui, cx, st);
-    let sessions = cx.store.inventory_sessions().unwrap_or_default();
+/// Un inventario dell'elenco a sinistra. Vero quando lo si sceglie.
+fn session_row(ui: &mut egui::Ui, s: &openfatt_store::InventorySession, (lines, counted): (usize, usize), selected: bool) -> bool {
+    let open = s.status == InventoryStatus::Open;
+    let t = theme::tint();
+    let (fill, border) = if selected { (t.soft, t.main) } else { (theme::SURFACE, theme::BORDER) };
+    let r = egui::Frame::new().fill(fill).stroke(egui::Stroke::new(1.0_f32, border)).corner_radius(3).inner_margin(egui::Margin::symmetric(10, 7)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing.y = 2.0;
+        ui.horizontal(|ui| {
+            ui.label(theme::medium(format!("N. {} del {}", s.number, s.date.format("%d/%m/%Y"))));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                theme::pill(ui, if open { "aperto" } else { "chiuso" }, if open { theme::Tone::Warning } else { theme::Tone::Positive });
+            });
+        });
+        ui.add(egui::Label::new(RichText::new(format!("{} · {} di {}", s.warehouse, counted, widgets::count(lines, "riga contata", "righe contate"))).size(12.5).color(theme::INK_SOFT)).truncate());
+        if !s.description.is_empty() {
+            ui.add(egui::Label::new(RichText::new(&s.description).size(12.5).color(theme::INK_SOFT)).truncate()).on_hover_text(&s.description);
+        }
+    });
+    r.response.interact(egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+}
 
-    ui.horizontal_top(|ui| {
-        // --- elenco delle sessioni
-        ui.vertical(|ui| {
-            ui.set_width(230.0);
-            if ui.button("\u{E3D4} Nuovo inventario").clicked() {
-                st.creating = true;
-            }
+pub fn show(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
+    // letti quando l'archivio cambia, non a ogni disegno: con migliaia di articoli la pistola
+    // deve restare pronta
+    let (known, _) = super::memo(ui.ctx(), "inventari", cx.store.generation(), (), || (cx.store.inventory_sessions().unwrap_or_default(), cx.store.inventory_progress().unwrap_or_default()));
+    let (sessions, progress) = &*known;
+    theme::title_row(ui, &[], "Inventario", None, |ui| {
+        if theme::primary(ui, icon::PLUS, "Nuovo inventario").clicked() {
+            st.creating = true;
+        }
+    });
+    new_session_window(ui, cx, st);
+    // entrando si trova già scelto l'inventario che si sta contando, altrimenti l'ultimo fatto
+    if !st.selected.is_some_and(|id| sessions.iter().any(|s| s.id == id)) {
+        st.selected = sessions.iter().find(|s| s.status == InventoryStatus::Open).or(sessions.first()).map(|s| s.id);
+    }
+    let Some(session) = st.selected.and_then(|id| sessions.iter().find(|s| s.id == id)).cloned() else {
+        theme::card(ui, "Nessun inventario", |_| {}, |ui| {
+            ui.label("Con un inventario si conta la merce a mano, con il lettore di codici a barre o compilando il file Excel; alla chiusura il programma registra le differenze di magazzino.");
+        });
+        return;
+    };
+
+    // in una finestra stretta l'elenco degli inventari diventa una tendina: il posto va alle righe
+    if ui.available_width() < 900.0 {
+        let name = |s: &openfatt_store::InventorySession| format!("N. {} del {} · {} · {}", s.number, s.date.format("%d/%m/%Y"), s.warehouse, if s.status == InventoryStatus::Open { "aperto" } else { "chiuso" });
+        if sessions.len() > 1 {
+            ui.horizontal(|ui| {
+                ui.label("Inventario");
+                egui::ComboBox::from_id_salt("inv_sessions").width(340.0).selected_text(name(&session)).show_ui(ui, |ui| {
+                    for s in sessions {
+                        ui.selectable_value(&mut st.selected, Some(s.id), name(s));
+                    }
+                });
+            });
             ui.add_space(4.0);
-            for s in &sessions {
-                let t = cx.store.inventory_totals(s.id).unwrap_or_default();
-                let sel = st.selected == Some(s.id);
-                let label = format!(
-                    "N. {} del {} · {}\n{} · {}/{} contate{}",
-                    s.number,
-                    s.date.format("%d/%m/%Y"),
-                    s.warehouse,
-                    if s.status == InventoryStatus::Open { "aperto" } else { "chiuso" },
-                    t.counted,
-                    t.lines,
-                    if s.description.is_empty() { String::new() } else { format!("\n{}", s.description) }
-                );
-                if ui.selectable_label(sel, label).clicked() {
-                    st.selected = Some(s.id);
-                }
-                ui.add_space(2.0);
-            }
-            if sessions.is_empty() {
-                ui.label(RichText::new("Nessun inventario. Creane uno per contare la merce, a mano, con il lettore di codici a barre o compilando il file Excel.").color(GRAY));
-            }
-        });
-        ui.separator();
+        }
+        return session_view(ui, cx, st, &session);
+    }
+    ui.horizontal_top(|ui| {
         ui.vertical(|ui| {
-            let Some(session) = st.selected.and_then(|id| sessions.iter().find(|s| s.id == id)).cloned() else {
-                ui.label(RichText::new("Seleziona o crea un inventario").color(GRAY));
-                return;
-            };
-            session_view(ui, cx, st, &session);
+            ui.set_width(236.0);
+            egui::ScrollArea::vertical().id_salt("inv_sessions").max_height(ui.available_height() - 4.0).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 6.0;
+                for s in sessions {
+                    if session_row(ui, s, progress.get(&s.id).copied().unwrap_or_default(), st.selected == Some(s.id)) {
+                        st.selected = Some(s.id);
+                    }
+                }
+            });
         });
+        ui.vertical(|ui| session_view(ui, cx, st, &session));
     });
 }
 
@@ -343,32 +381,34 @@ fn session_view(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, s: &openfatt_st
             None => {}
         }
     }
-    let lines = cx.store.inventory_lines(s.id).unwrap_or_default();
-    let totals = cx.store.inventory_totals(s.id).unwrap_or_default();
+    let (loaded, lines_version) = super::memo(ui.ctx(), "inventario_righe", cx.store.generation(), s.id, || {
+        let lines = cx.store.inventory_lines(s.id).unwrap_or_default();
+        let totals = InventoryTotals::of(&lines);
+        (lines, totals)
+    });
+    let (lines, totals) = &*loaded;
 
     if st.confirm_close {
         let mut close = false;
-        crate::ui::theme::window("Chiudi inventario").collapsible(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ui.ctx(), |ui| {
-            ui.label(format!(
-                "Verranno registrate le rettifiche di magazzino alla data {} nel magazzino {}.\nRighe con differenza: {} (più € {}, meno € {} al costo).",
-                s.date.format("%d/%m/%Y"),
-                s.warehouse,
-                totals.with_difference,
-                eur(totals.plus_value),
-                eur(totals.minus_value)
-            ));
+        crate::ui::theme::window("Chiudi inventario").resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ui.ctx(), |ui| {
+            ui.set_max_width(ui.available_width().min(460.0));
+            ui.label(format!("Si registrano le rettifiche di magazzino alla data {} nel magazzino {}.", s.date.format("%d/%m/%Y"), s.warehouse));
+            ui.add_space(4.0);
+            ui.label(format!("{} con differenza: € {} in più e € {} in meno, al costo.", widgets::count(totals.with_difference, "riga", "righe"), eur(totals.plus_value), eur(totals.minus_value)));
             let uncounted = totals.lines - totals.counted;
             if uncounted > 0 {
-                ui.label(RichText::new(format!("{} righe non sono state contate:", uncounted)).color(ORANGE));
-                ui.radio_value(&mut st.uncounted_as_zero, false, "lasciare invariata la loro giacenza");
-                ui.radio_value(&mut st.uncounted_as_zero, true, "considerarle a zero (merce non trovata)");
+                ui.add_space(8.0);
+                ui.label(RichText::new(if uncounted == 1 { "1 riga non è stata contata:".to_string() } else { format!("{} righe non sono state contate:", uncounted) }).color(ORANGE));
+                theme::choice(ui, &mut st.uncounted_as_zero, false, "lasciare invariata la loro giacenza");
+                theme::choice(ui, &mut st.uncounted_as_zero, true, "considerarle a zero (merce non trovata)");
             }
+            ui.add_space(10.0);
             ui.horizontal(|ui| {
-                if ui.button("Chiudi e registra le rettifiche").clicked() {
+                if theme::primary(ui, icon::CHECK, "Chiudi e registra le rettifiche").clicked() {
                     match cx.store.close_inventory(s.id, st.uncounted_as_zero) {
                         Ok(a) => cx.msgs.ok(format!(
-                            "Inventario chiuso: {} rettifiche (+{} / -{} pezzi)",
-                            a.adjustments,
+                            "Inventario chiuso: {} (+{} / -{} pezzi)",
+                            widgets::count(a.adjustments, "rettifica", "rettifiche"),
                             fmt_it_trim(a.plus_qty, 0, 3),
                             fmt_it_trim(a.minus_qty, 0, 3)
                         )),
@@ -376,7 +416,7 @@ fn session_view(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, s: &openfatt_st
                     }
                     close = true;
                 }
-                if ui.button("Annulla").clicked() {
+                if theme::button(ui, icon::X, "Annulla").clicked() {
                     close = true;
                 }
             });
@@ -399,27 +439,167 @@ fn session_view(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, s: &openfatt_st
         }
     }
 
-    ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new(format!("Inventario n. {} del {} · magazzino {}", s.number, s.date.format("%d/%m/%Y"), s.warehouse)).strong().size(16.0));
-        ui.label(RichText::new(if open { "APERTO" } else { "CHIUSO" }).color(if open { ORANGE } else { GREEN }).strong());
+    theme::card_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        theme::split_row(
+            ui,
+            "inventario:testata",
+            |ui| {
+                ui.label(theme::bold(format!("Inventario n. {} del {}", s.number, s.date.format("%d/%m/%Y"))).size(15.0));
+                ui.label(theme::muted(format!("magazzino {}", s.warehouse)));
+                theme::pill(ui, if open { "aperto" } else { "chiuso" }, if open { theme::Tone::Warning } else { theme::Tone::Positive });
+            },
+            |ui| {
+                if open {
+                    if theme::primary(ui, icon::CHECK, "Chiudi inventario").on_hover_text("Registra le differenze di magazzino").clicked() {
+                        st.confirm_close = true;
+                    }
+                    if theme::button(ui, icon::TRASH, "Elimina").clicked() {
+                        st.confirm_delete = true;
+                    }
+                } else if theme::button(ui, icon::ARROW_COUNTER_CLOCKWISE, "Riapri").on_hover_text("Annulla le rettifiche registrate e permette di correggere i conteggi").clicked() {
+                    if let Some(n) = cx.msgs.check(cx.store.reopen_inventory(s.id), "") {
+                        cx.msgs.ok(format!("Inventario riaperto: {}", widgets::count(n, "rettifica annullata", "rettifiche annullate")));
+                    }
+                }
+            },
+        );
+        ui.add_space(6.0);
+        summary(ui, totals);
+        ui.add_space(6.0);
+        file_buttons(ui, cx, st, s, lines);
+        if open {
+            ui.add_space(6.0);
+            theme::rule(ui);
+            ui.add_space(6.0);
+            scanner(ui, cx, st, s);
+        }
     });
+    ui.add_space(4.0);
+
+    let filter = st.filter;
+    let (shown, version) = super::memo(ui.ctx(), "inventario_mostrate", lines_version, (s.id, filter, st.search.clone()), || {
+        let q = openfatt_core::find::Query::new(&st.search);
+        lines
+            .iter()
+            .filter(|l| match filter {
+                Filter::All => true,
+                Filter::Uncounted => l.counted.is_none(),
+                Filter::Differences => l.difference().map(|d| !d.is_zero()).unwrap_or(false),
+            })
+            .filter(|l| q.is_empty() || q.matches(&[&l.code, &l.description, &l.lot, &l.serial, &l.variant, &l.barcode]))
+            .cloned()
+            .collect::<Vec<_>>()
+    });
+
+    let updates_cell: std::cell::RefCell<Vec<(i64, Option<Decimal>)>> = Default::default();
+    let updates_ref = &updates_cell;
+    let track = |l: &InventoryLine| {
+        let mut parts = Vec::new();
+        if !l.variant.is_empty() {
+            parts.push(l.variant.clone());
+        }
+        if !l.lot.is_empty() {
+            parts.push(format!("lotto {}{}", l.lot, l.expiry.map(|e| format!(" ({})", e.format("%d/%m/%y"))).unwrap_or_default()));
+        }
+        if !l.serial.is_empty() {
+            parts.push(format!("S/N {}", l.serial));
+        }
+        parts.join(" · ")
+    };
+    let cols: Vec<Col<InventoryLine>> = vec![
+        Col::text("code", "Codice", 80.0, |l: &InventoryLine| l.code.clone()).opens(|l: &InventoryLine| Some(Ref::Product(l.product_id))),
+        Col::text("desc", "Descrizione", 230.0, |l: &InventoryLine| l.description.clone()).opens(|l: &InventoryLine| Some(Ref::Product(l.product_id))),
+        Col::text("cat", "Categoria", 150.0, |l: &InventoryLine| l.category.clone()).hidden().group(),
+        Col::text("barcode", "Codice a barre", 130.0, |l: &InventoryLine| l.barcode.clone()).hidden(),
+        Col::text("track", "Variante / lotto / serie", 150.0, move |l: &InventoryLine| track(l)),
+        Col::new("expected", "Teorica", 70.0, |l: &InventoryLine| Val::Num(l.expected, 3)).right().render(|ui: &mut egui::Ui, l: &InventoryLine| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_space(8.0);
+                let t = fmt_it_trim(l.expected, 0, 3);
+                ui.label(if l.expected.is_sign_negative() { RichText::new(t).color(RED) } else { RichText::new(t).color(GRAY) });
+            });
+        }),
+        Col::new("counted", "Contata", 100.0, |l: &InventoryLine| l.counted.map(|c| Val::Num(c, 3)).unwrap_or(Val::Text(String::new()))).right().render(move |ui: &mut egui::Ui, l: &InventoryLine| {
+            if let Some(v) = count_field(ui, l, open) {
+                updates_ref.borrow_mut().push((l.id, v));
+            }
+        }),
+        Col::new("diff", "Differenza", 80.0, |l: &InventoryLine| l.difference().map(|d| Val::Num(d, 3)).unwrap_or(Val::Text(String::new()))).right().render(|ui: &mut egui::Ui, l: &InventoryLine| match l.difference() {
+            Some(d) => super::grid::right_cell(ui, |ui| {
+                let (text, color) = if d.is_zero() { ("\u{E182}".to_string(), GREEN) } else { (format!("{}{}", if d > Decimal::ZERO { "+" } else { "" }, fmt_it_trim(d, 0, 3)), if d > Decimal::ZERO { GREEN } else { RED }) };
+                ui.label(RichText::new(text).strong().color(color));
+            }),
+            None => {}
+        }),
+        // le righe non ancora contate restano vuote: uno zero direbbe che la giacenza torna
+        Col::new("diff_value", "Valore diff.", 85.0, |l: &InventoryLine| l.difference().map(|d| Val::Money(d * l.cost)).unwrap_or(Val::Text(String::new()))).right().total(),
+        Col::text("note", "Note", 180.0, |l: &InventoryLine| l.note.clone()),
+    ];
+    theme::split_row(
+        ui,
+        "inventario:elenco",
+        |ui| {
+            widgets::sized(ui, egui::TextEdit::singleline(&mut st.search).hint_text("\u{E30C} codice, descrizione, lotto, seriale"), 240.0);
+            ui.selectable_value(&mut st.filter, Filter::All, "Tutte");
+            ui.selectable_value(&mut st.filter, Filter::Uncounted, "Da contare");
+            ui.selectable_value(&mut st.filter, Filter::Differences, "Con differenza");
+        },
+        |ui| st.grid.toolbar(ui, cx.store, cx.msgs, &cols, &shown, "Inventario"),
+    );
+    let avail = ui.available_height() - 4.0;
+    st.grid.version = version;
+    st.grid.empty = "Nessuna riga con questa ricerca";
+    st.grid.show(ui, cx.store, &cols, &shown, |l| l.id, avail, false, 26.0);
+    drop(cols);
+    let updates = updates_cell.into_inner();
+    for (id, v) in updates {
+        cx.msgs.check(cx.store.set_inventory_count(id, v, None), "");
+    }
+}
+
+/// Quanto si è contato e quanto manca, con le differenze al costo.
+fn summary(ui: &mut egui::Ui, t: &InventoryTotals) {
     ui.horizontal_wrapped(|ui| {
-        if ui.button("\u{E4C0} Esporta Excel").on_hover_text("Tutte le righe, anche con giacenza zero: compilare la colonna 'Contato' e reimportare").clicked() {
+        ui.spacing_mut().item_spacing.x = 24.0;
+        let done = if t.lines == 0 { 0.0 } else { t.counted as f32 / t.lines as f32 };
+        widgets::figure(ui, "Righe contate", format!("{} di {}", t.counted, t.lines), theme::INK);
+        // quanto manca, a colpo d'occhio
+        theme::room_for(ui, 160.0);
+        let (rect, r) = ui.allocate_exact_size(egui::vec2(140.0, 40.0), egui::Sense::hover());
+        let bar = egui::Rect::from_center_size(rect.center() + egui::vec2(0.0, 8.0), egui::vec2(rect.width(), 7.0));
+        ui.painter().rect_filled(bar, 3.5, theme::TRACK);
+        if done > 0.0 {
+            ui.painter().rect_filled(egui::Rect::from_min_size(bar.min, egui::vec2((bar.width() * done).max(7.0), bar.height())), 3.5, theme::tint().main);
+        }
+        r.on_hover_text(format!("{}% delle righe", (done * 100.0).floor()));
+        widgets::figure(ui, "Con differenza", t.with_difference.to_string(), if t.with_difference > 0 { theme::WARNING } else { theme::INK });
+        widgets::figure(ui, "Eccedenze", format!("€ {}", eur(t.plus_value)), theme::INK);
+        widgets::figure(ui, "Ammanchi", format!("€ {}", eur(t.minus_value)), if t.minus_value.is_zero() { theme::INK } else { theme::NEGATIVE });
+        widgets::figure(ui, "Valore al costo", format!("€ {}", eur(t.stock_value)), theme::INK);
+    });
+}
+
+/// File da compilare e da rileggere, righe aggiunte e giacenze teoriche.
+fn file_buttons(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, s: &openfatt_store::InventorySession, lines: &[InventoryLine]) {
+    let open = s.status == InventoryStatus::Open;
+    ui.horizontal_wrapped(|ui| {
+        if theme::button(ui, icon::UPLOAD_SIMPLE, "Esporta Excel").on_hover_text("Tutte le righe, anche con giacenza zero: compilare la colonna 'Contato' e reimportare").clicked() {
             let name = format!("Inventario {} {} {}.xlsx", s.number, s.date.format("%Y-%m-%d"), s.warehouse);
             if let Some(p) = rfd::FileDialog::new().add_filter("Excel", &["xlsx"]).set_file_name(name).save_file() {
                 let title = format!("Inventario n. {} del {} - magazzino {}", s.number, s.date.format("%d/%m/%Y"), s.warehouse);
-                match openfatt_interop::inventory::export_xlsx(&p, &title, &to_rows(&lines)) {
-                    Ok(_) => cx.msgs.ok(format!("Esportate {} righe in {}", lines.len(), p.display())),
+                match openfatt_interop::inventory::export_xlsx(&p, &title, &to_rows(lines)) {
+                    Ok(_) => cx.msgs.ok(format!("{} in {}", widgets::count(lines.len(), "riga esportata", "righe esportate"), p.display())),
                     Err(e) => cx.msgs.err(e),
                 }
             }
         }
-        if ui.button("\u{E4C0} Esporta CSV").clicked() {
+        if theme::button(ui, icon::UPLOAD_SIMPLE, "Esporta CSV").clicked() {
             if let Some(p) = rfd::FileDialog::new().add_filter("CSV", &["csv"]).set_file_name(format!("Inventario {}.csv", s.number)).save_file() {
-                cx.msgs.check(std::fs::write(&p, openfatt_interop::inventory::export_csv(&to_rows(&lines))), "File CSV esportato");
+                cx.msgs.check(std::fs::write(&p, openfatt_interop::inventory::export_csv(&to_rows(lines))), "File CSV esportato");
             }
         }
-        if ui.add_enabled(open, egui::Button::new("\u{E20C} Importa conteggi")).on_hover_text("File Excel (.xlsx, .xls), OpenDocument (.ods) o CSV con la colonna 'Contato'").clicked() {
+        if theme::button_enabled(ui, open, icon::DOWNLOAD_SIMPLE, "Importa conteggi").on_hover_text("File Excel (.xlsx, .xls), OpenDocument (.ods) o CSV con la colonna 'Contato'").clicked() {
             if let Some(p) = rfd::FileDialog::new().add_filter("Foglio di calcolo", &["xlsx", "xlsm", "xls", "ods", "csv"]).pick_file() {
                 match openfatt_interop::inventory::import_counts(&p) {
                     Ok(read) => {
@@ -442,7 +622,7 @@ fn session_view(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, s: &openfatt_st
                             Ok(res) => {
                                 let mut errs = read.warnings.clone();
                                 errs.extend(res.errors.clone());
-                                let msg = format!("Conteggi importati: {} righe aggiornate, {} aggiunte", res.updated, res.added);
+                                let msg = format!("Conteggi importati: {}, {}", widgets::count(res.updated, "riga aggiornata", "righe aggiornate"), widgets::count(res.added, "aggiunta", "aggiunte"));
                                 if errs.is_empty() {
                                     cx.msgs.ok(msg);
                                 } else {
@@ -456,145 +636,49 @@ fn session_view(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, s: &openfatt_st
                 }
             }
         }
-        if open && ui.button("\u{E3D4} Riga").on_hover_text("Lotto, seriale o variante trovati ma non presenti nell'elenco").clicked() {
+        if !open {
+            return;
+        }
+        if theme::button(ui, icon::PLUS, "Riga").on_hover_text("Lotto, seriale o variante trovati ma non presenti nell'elenco").clicked() {
             st.adding = Some((None, String::new(), String::new(), String::new(), Decimal::ONE));
         }
-        if open && ui.button("\u{E036} Aggiorna giacenze").on_hover_text("Ricalcola la giacenza teorica alla data (dopo movimenti inseriti in ritardo)").clicked() {
+        if theme::button(ui, icon::ARROW_CLOCKWISE, "Aggiorna giacenze").on_hover_text("Ricalcola la giacenza teorica alla data (dopo movimenti inseriti in ritardo)").clicked() {
             if let Some(n) = cx.msgs.check(cx.store.refresh_inventory_expected(s.id), "") {
-                cx.msgs.ok(format!("Giacenze teoriche aggiornate su {} righe", n));
-            }
-        }
-        if open {
-            if ui.button("\u{E182} Chiudi inventario").clicked() {
-                st.confirm_close = true;
-            }
-            if ui.button("\u{E4A6} Elimina").clicked() {
-                st.confirm_delete = true;
-            }
-        } else if ui.button("\u{E038} Riapri").on_hover_text("Annulla le rettifiche registrate e permette di correggere i conteggi").clicked() {
-            if let Some(n) = cx.msgs.check(cx.store.reopen_inventory(s.id), "") {
-                cx.msgs.ok(format!("Inventario riaperto: {} rettifiche annullate", n));
+                cx.msgs.ok(format!("Giacenze teoriche aggiornate su {}", widgets::count(n, "riga", "righe")));
             }
         }
     });
+}
 
-    // riepilogo
+/// Lettore di codici a barre (pistola): il campo è pronto appena si apre l'inventario e torna
+/// pronto dopo ogni lettura.
+fn scanner(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, s: &openfatt_store::InventorySession) {
+    if st.scan_session != Some(s.id) {
+        st.scan_session = Some(s.id);
+        st.focus_scan = true;
+    }
     ui.horizontal_wrapped(|ui| {
-        let pct = if totals.lines == 0 { 0 } else { totals.counted * 100 / totals.lines };
-        ui.label(RichText::new(format!("Contate {} di {} righe ({}%)", totals.counted, totals.lines, pct)).strong());
-        ui.separator();
-        ui.label(RichText::new(format!("Con differenza: {}", totals.with_difference)).color(if totals.with_difference > 0 { ORANGE } else { GRAY }));
-        ui.separator();
-        ui.label(RichText::new(format!("Eccedenze € {}", eur(totals.plus_value))).color(GREEN));
-        ui.label(RichText::new(format!("Ammanchi € {}", eur(totals.minus_value))).color(RED));
-        ui.separator();
-        ui.label(format!("Valore inventario al costo € {}", eur(totals.stock_value)));
-    });
-
-    // lettore di codici a barre (pistola): il campo è pronto appena si apre l'inventario e
-    // torna pronto dopo ogni lettura
-    if open {
-        if st.scan_session != Some(s.id) {
-            st.scan_session = Some(s.id);
+        ui.label(theme::medium(format!("{}  Conteggio con lettore", icon::BARCODE)));
+        let r = widgets::sized(ui, egui::TextEdit::singleline(&mut st.scan).hint_text("spara il codice a barre o il seriale"), 230.0);
+        if st.focus_scan && st.unknown.is_none() {
+            r.request_focus();
+            st.focus_scan = false;
+        }
+        ui.label("quantità per lettura");
+        widgets::dec_field(ui, "scan_qty", &mut st.scan_qty, 50.0, 3);
+        if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !st.scan.trim().is_empty() {
+            let code = std::mem::take(&mut st.scan);
+            read_code(cx, st, s.id, &code);
             st.focus_scan = true;
         }
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(format!("{}  Conteggio con lettore", super::theme::icon::BARCODE)).strong());
-            let r = ui.add(egui::TextEdit::singleline(&mut st.scan).desired_width(220.0).hint_text("spara il codice a barre o il seriale"));
-            if st.focus_scan && st.unknown.is_none() {
-                r.request_focus();
-                st.focus_scan = false;
-            }
-            ui.label("quantità per lettura");
-            widgets::dec_field(ui, "scan_qty", &mut st.scan_qty, 50.0, 3);
-            if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !st.scan.trim().is_empty() {
-                let code = std::mem::take(&mut st.scan);
-                read_code(cx, st, s.id, &code);
-                st.focus_scan = true;
-            }
-            if let Some(l) = &st.last_scan {
-                ui.label(RichText::new(l).color(GREEN));
-            } else if r.has_focus() {
-                ui.label(RichText::new("Pronto: spara il codice con la pistola").color(GREEN));
-            } else {
-                ui.label(RichText::new("Clicca nel campo per leggere con la pistola").color(GRAY));
-            }
-        });
-    }
-
-    ui.horizontal(|ui| {
-        ui.add(egui::TextEdit::singleline(&mut st.search).hint_text("\u{E30C} codice, descrizione, lotto, seriale").desired_width(240.0));
-        ui.selectable_value(&mut st.filter, Filter::All, "Tutte");
-        ui.selectable_value(&mut st.filter, Filter::Uncounted, "Da contare");
-        ui.selectable_value(&mut st.filter, Filter::Differences, "Con differenza");
+        if let Some(l) = &st.last_scan {
+            ui.label(RichText::new(format!("{}  {}", icon::CHECK, l)).color(GREEN));
+        } else if r.has_focus() {
+            ui.label(RichText::new("Pronto: spara il codice con la pistola").color(GREEN));
+        } else {
+            ui.add(egui::Label::new(theme::muted("Clicca nel campo per leggere con la pistola")).extend());
+        }
     });
-    let q = st.search.trim().to_lowercase();
-    let shown: Vec<&InventoryLine> = lines
-        .iter()
-        .filter(|l| match st.filter {
-            Filter::All => true,
-            Filter::Uncounted => l.counted.is_none(),
-            Filter::Differences => l.difference().map(|d| !d.is_zero()).unwrap_or(false),
-        })
-        .filter(|l| q.is_empty() || [&l.code, &l.description, &l.lot, &l.serial, &l.variant, &l.barcode].iter().any(|x| x.to_lowercase().contains(&q)))
-        .collect();
-
-    let updates_cell: std::cell::RefCell<Vec<(i64, Option<Decimal>)>> = Default::default();
-    let updates_ref = &updates_cell;
-    let track = |l: &InventoryLine| {
-        let mut parts = Vec::new();
-        if !l.variant.is_empty() {
-            parts.push(l.variant.clone());
-        }
-        if !l.lot.is_empty() {
-            parts.push(format!("lotto {}{}", l.lot, l.expiry.map(|e| format!(" ({})", e.format("%d/%m/%y"))).unwrap_or_default()));
-        }
-        if !l.serial.is_empty() {
-            parts.push(format!("S/N {}", l.serial));
-        }
-        parts.join(" · ")
-    };
-    let cols: Vec<Col<&InventoryLine>> = vec![
-        Col::text("code", "Codice", 80.0, |l: &&InventoryLine| l.code.clone()).opens(|l: &&InventoryLine| Some(Ref::Product(l.product_id))),
-        Col::text("desc", "Descrizione", 230.0, |l: &&InventoryLine| l.description.clone()).opens(|l: &&InventoryLine| Some(Ref::Product(l.product_id))),
-        Col::text("cat", "Categoria", 150.0, |l: &&InventoryLine| l.category.clone()).hidden().group(),
-        Col::text("barcode", "Codice a barre", 130.0, |l: &&InventoryLine| l.barcode.clone()).hidden(),
-        Col::text("track", "Variante / lotto / serie", 150.0, move |l: &&InventoryLine| track(l)),
-        Col::new("expected", "Teorica", 70.0, |l: &&InventoryLine| Val::Num(l.expected, 3)).right().render(|ui: &mut egui::Ui, l: &&InventoryLine| {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.add_space(8.0);
-                let t = fmt_it_trim(l.expected, 0, 3);
-                ui.label(if l.expected.is_sign_negative() { RichText::new(t).color(RED) } else { RichText::new(t).color(GRAY) });
-            });
-        }),
-        Col::new("counted", "Contata", 100.0, |l: &&InventoryLine| l.counted.map(|c| Val::Num(c, 3)).unwrap_or(Val::Text(String::new()))).right().render(move |ui: &mut egui::Ui, l: &&InventoryLine| {
-            if let Some(v) = count_field(ui, l, open) {
-                updates_ref.borrow_mut().push((l.id, v));
-            }
-        }),
-        Col::new("diff", "Differenza", 80.0, |l: &&InventoryLine| l.difference().map(|d| Val::Num(d, 3)).unwrap_or(Val::Text(String::new()))).right().render(|ui: &mut egui::Ui, l: &&InventoryLine| match l.difference() {
-            Some(d) if d.is_zero() => {
-                ui.label(RichText::new("\u{E182}").color(GREEN));
-            }
-            Some(d) => {
-                ui.label(RichText::new(format!("{}{}", if d > Decimal::ZERO { "+" } else { "" }, fmt_it_trim(d, 0, 3))).strong().color(if d > Decimal::ZERO { GREEN } else { RED }));
-            }
-            None => {}
-        }),
-        Col::money("diff_value", "Valore diff.", 85.0, |l: &&InventoryLine| l.difference().map(|d| d * l.cost).unwrap_or_default()).total(),
-        Col::text("note", "Note", 180.0, |l: &&InventoryLine| l.note.clone()),
-    ];
-    super::theme::split_row(ui, "inventory:533", |_| {}, |ui| {
-            st.grid.toolbar(ui, cx.store, cx.msgs, &cols, &shown, "Inventario");
-        });
-    let avail = ui.available_height() - 4.0;
-    st.grid.version = 0;
-    st.grid.show(ui, cx.store, &cols, &shown, |l| l.id, avail, false, 26.0);
-    drop(cols);
-    let updates = updates_cell.into_inner();
-    for (id, v) in updates {
-        cx.msgs.check(cx.store.set_inventory_count(id, v, None), "");
-    }
 }
 
 /// Esportazione/importazione da riga di comando (sessione indicata con il suo numero).
@@ -610,7 +694,7 @@ pub fn cli(action: &str, archive: &str, number: &str, file: &str) -> Result<Stri
         } else {
             openfatt_interop::inventory::export_xlsx(path, &format!("Inventario n. {}", session.number), &to_rows(&lines))?;
         }
-        Ok(format!("{} righe esportate", lines.len()))
+        Ok(widgets::count(lines.len(), "riga esportata", "righe esportate"))
     } else {
         let read = openfatt_interop::inventory::import_counts(path)?;
         let rows: Vec<CountRow> = read
@@ -623,10 +707,10 @@ pub fn cli(action: &str, archive: &str, number: &str, file: &str) -> Result<Stri
         let res = store.as_system(|| store.import_inventory_counts(session.id, &rows)).map_err(|e| e.to_string())?;
         let t = store.inventory_totals(session.id).map_err(|e| e.to_string())?;
         Ok(format!(
-            "{} righe aggiornate, {} aggiunte, {} errori{}; contate {} di {}",
-            res.updated,
-            res.added,
-            res.errors.len() + read.warnings.len(),
+            "{}, {}, {}{}; contate {} di {}",
+            widgets::count(res.updated, "riga aggiornata", "righe aggiornate"),
+            widgets::count(res.added, "aggiunta", "aggiunte"),
+            widgets::count(res.errors.len() + read.warnings.len(), "errore", "errori"),
             if res.errors.is_empty() && read.warnings.is_empty() { String::new() } else { format!(" ({})", [read.warnings, res.errors].concat().join("; ")) },
             t.counted,
             t.lines
@@ -664,6 +748,29 @@ mod tests {
             "click" => ui.click(arg, &mut d),
             _ => ui.settle(&mut d),
         }
+    }
+
+    /// Entrando si trova già scelto l'inventario che si sta contando, anche se dopo ne è stato
+    /// chiuso un altro; senza inventari aperti si vede l'ultimo.
+    #[test]
+    fn inventario_aperto_gia_scelto() {
+        let s = openfatt_store::Store::open_in_memory().unwrap();
+        s.save_product(&openfatt_core::model::Product { code: "SED01".into(), description: "Sedia".into(), ..Default::default() }).unwrap();
+        let today = chrono::Local::now().date_naive();
+        let open = s.create_inventory(today, "", "Principale", None).unwrap();
+        s.save_warehouse(&openfatt_core::model::Warehouse { name: "Negozio".into(), active: true, ..Default::default() }).unwrap();
+        let done = s.create_inventory(today, "Negozio", "Negozio", None).unwrap();
+        s.close_inventory(done, false).unwrap();
+        let (mut ui, mut st, mut msgs) = (crate::ui::headless::Headless::new(), State::default(), crate::ui::Msgs::default());
+        draw(&s, &mut ui, &mut st, &mut msgs, "settle", "");
+        assert_eq!(st.selected, Some(open));
+        s.close_inventory(open, false).unwrap();
+        // quello scelto resta scelto anche dopo la chiusura
+        draw(&s, &mut ui, &mut st, &mut msgs, "settle", "");
+        assert_eq!(st.selected, Some(open));
+        let mut st = State::default();
+        draw(&s, &mut ui, &mut st, &mut msgs, "settle", "");
+        assert_eq!(st.selected, Some(s.inventory_sessions().unwrap()[0].id));
     }
 
     /// Inventario con la pistola: il campo è pronto, ogni lettura conta; un codice che non è

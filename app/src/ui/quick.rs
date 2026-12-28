@@ -124,7 +124,7 @@ pub fn stock_status(ui: &mut egui::Ui, p: &Product, i: &StockInfo) {
         ui.label(theme::muted("Per questo articolo il magazzino non è gestito."));
         return;
     }
-    ui.columns(3, |c| {
+    theme::columns(ui, 3, |c| {
         for (n, (kind, t)) in [(MoveKind::Load, "Carica"), (MoveKind::Unload, "Scarica"), (MoveKind::Adjust, "Rettifica")].into_iter().enumerate() {
             if c[n].add_sized([c[n].available_width(), 26.0], egui::Button::new(t)).clicked() {
                 open_move(c[n].ctx(), kind, p.id);
@@ -223,7 +223,7 @@ struct ProductCard {
 
 impl ProductCard {
     fn new(id: i64) -> Self {
-        ProductCard { id, tab: 0, generation: u64::MAX, product: None, info: Default::default(), by_warehouse: Vec::new(), lists: Vec::new(), vat_rate: Decimal::ZERO, vat_label: String::new(), suppliers: Vec::new(), moves: Vec::new(), grid: Grid::new("scheda-movimenti"), photo: None }
+        ProductCard { id, tab: 0, generation: u64::MAX, product: None, info: Default::default(), by_warehouse: Vec::new(), lists: Vec::new(), vat_rate: Decimal::ZERO, vat_label: String::new(), suppliers: Vec::new(), moves: Vec::new(), grid: Grid::new("scheda-movimenti").empty("Nessun movimento di magazzino"), photo: None }
     }
 
     fn load(&mut self, ctx: &egui::Context, cx: &Ctx) {
@@ -272,7 +272,7 @@ impl ProductCard {
             return false;
         };
         let mut full = false;
-        crate::ui::theme::window(format!("{}  {}", p.code, widgets::truncate(&p.description, 60))).id(egui::Id::new("qc_product_card")).open(&mut open).pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.screen_rect().center()).default_size([620.0, 560.0]).min_width(460.0).collapsible(false).show(ctx, |ui| {
+        crate::ui::theme::window(format!("{}  {}", p.code, widgets::truncate(&p.description, 60))).id(egui::Id::new("qc_product_card")).open(&mut open).pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.screen_rect().center()).default_size([620.0, 560.0]).min_width(460.0).show(ctx, |ui| {
             egui::TopBottomPanel::bottom("qc_product_bar").show_inside(ui, |ui| {
                 ui.add_space(4.0);
                 if theme::button(ui, icon::ARROW_SQUARE_OUT, "Apri scheda completa").clicked() {
@@ -327,10 +327,10 @@ impl ProductCard {
                     if self.by_warehouse.len() > 1 {
                         ui.add_space(8.0);
                         ui.label(theme::medium("Giacenza per magazzino"));
-                        egui::Grid::new("qc_wh").num_columns(2).spacing([16.0, 3.0]).show(ui, |ui| {
+                        egui::Grid::new("qc_wh").num_columns(3).striped(true).spacing([24.0, 3.0]).show(ui, |ui| {
                             for (w, q) in &self.by_warehouse {
                                 ui.label(w);
-                                ui.label(qty(*q));
+                                widgets::right(ui, qty(*q));
                                 ui.end_row();
                             }
                         });
@@ -340,11 +340,14 @@ impl ProductCard {
                     if self.suppliers.is_empty() {
                         ui.label(theme::muted("Nessun fornitore indicato."));
                     }
-                    egui::Grid::new("qc_sup").num_columns(4).striped(true).spacing([14.0, 5.0]).show(ui, |ui| {
+                    egui::Grid::new("qc_sup").num_columns(5).striped(true).spacing([18.0, 5.0]).show(ui, |ui| {
+                        if !self.suppliers.is_empty() {
+                            widgets::heads(ui, &["Fornitore", "Codice", ">Prezzo", "Note"]);
+                        }
                         for (id, name, code, price, notes) in &self.suppliers {
                             link(ui, name.clone(), Ref::Party(*id));
                             ui.label(code);
-                            ui.label(format!("€ {}", eur(*price)));
+                            widgets::right(ui, format!("€ {}", eur(*price)));
                             ui.label(theme::muted(notes));
                             ui.end_row();
                         }
@@ -377,40 +380,31 @@ impl ProductCard {
             });
             if let Some(t) = &self.photo {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                    ui.add(egui::Image::new(t).max_size(egui::vec2(150.0, 150.0)));
+                    let r = ui.add(egui::Image::new(t).max_size(egui::vec2(150.0, 150.0)));
+                    super::dark::keep(ui, r.rect, 0.0);
                 });
             }
         });
         ui.add_space(8.0);
         ui.label(theme::medium("Prezzi"));
         let gross = |n: Decimal| (n * (Decimal::ONE + self.vat_rate / Decimal::ONE_HUNDRED)).round_dp(2);
-        egui::Grid::new("qc_prices").num_columns(3).striped(true).spacing([20.0, 4.0]).show(ui, |ui| {
-            ui.label(theme::muted("Listino"));
-            ui.label(theme::muted("Netto"));
-            ui.label(theme::muted("Ivato"));
-            ui.end_row();
+        egui::Grid::new("qc_prices").num_columns(4).striped(true).spacing([24.0, 4.0]).show(ui, |ui| {
+            widgets::heads(ui, &["Listino", ">Netto", ">IVA inclusa"]);
             ui.label(cx.store.base_list_name());
-            ui.label(format!("€ {}", eur(p.price)));
-            ui.label(format!("€ {}", eur(gross(p.price))));
+            widgets::right(ui, format!("€ {}", eur(p.price)));
+            widgets::right(ui, format!("€ {}", eur(gross(p.price))));
             ui.end_row();
             for (name, price) in &self.lists {
                 ui.label(name);
-                match price {
-                    Some(n) => {
-                        ui.label(format!("€ {}", eur(n.round_dp(2))));
-                        ui.label(format!("€ {}", eur(gross(*n))));
-                    }
-                    None => {
-                        ui.label("-");
-                        ui.label("-");
-                    }
+                for v in [price.map(|n| n.round_dp(2)), price.map(gross)] {
+                    widgets::right(ui, v.map(|v| format!("€ {}", eur(v))).unwrap_or_else(|| "-".into()));
                 }
                 ui.end_row();
             }
             ui.label("Costo");
-            ui.label(format!("€ {}", eur(p.cost)));
+            widgets::right(ui, format!("€ {}", eur(p.cost)));
             let margin = if p.price.is_zero() || p.cost.is_zero() { String::new() } else { format!("margine {}%", fmt_it_trim((p.price - p.cost) / p.price * Decimal::ONE_HUNDRED, 0, 1)) };
-            ui.label(theme::muted(margin));
+            widgets::right(ui, theme::muted(margin));
             ui.end_row();
         });
     }
@@ -435,7 +429,7 @@ impl ProductCard {
             Col::text("lot", "Variante / lotto / serie", 150.0, |m: &StockMove| [m.variant.as_str(), m.lot.as_str(), m.serial.as_str()].iter().filter(|x| !x.is_empty()).cloned().collect::<Vec<_>>().join(" · ")).hidden(),
             Col::money("value", "Valore unit.", 90.0, |m: &StockMove| m.unit_value).hidden(),
         ];
-        ui.horizontal(|ui| {
+        theme::split_row(ui, "scheda_movimenti", |_| {}, |ui| {
             self.grid.toolbar(ui, cx.store, cx.msgs, &cols, &self.moves, "Movimenti di magazzino");
         });
         let h = list_height(ui);
@@ -463,7 +457,7 @@ struct PartyCard {
 
 impl PartyCard {
     fn new(id: i64) -> Self {
-        PartyCard { id, tab: 0, generation: u64::MAX, party: None, docs: Vec::new(), dues: Vec::new(), payment: String::new(), list: String::new(), agent: String::new(), doc_grid: Grid::new("scheda-documenti"), due_grid: Grid::new("scheda-pagamenti") }
+        PartyCard { id, tab: 0, generation: u64::MAX, party: None, docs: Vec::new(), dues: Vec::new(), payment: String::new(), list: String::new(), agent: String::new(), doc_grid: Grid::new("scheda-documenti").empty("Nessun documento"), due_grid: Grid::new("scheda-pagamenti").empty("Nessuna scadenza") }
     }
 
     fn load(&mut self, cx: &Ctx) {
@@ -494,14 +488,14 @@ impl PartyCard {
         };
         let mut open = true;
         let mut full = false;
-        crate::ui::theme::window(widgets::truncate(&p.display_name(), 70)).id(egui::Id::new("qc_party_card")).open(&mut open).pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.screen_rect().center() + egui::vec2(60.0, 40.0)).default_size([680.0, 540.0]).min_width(480.0).collapsible(false).show(ctx, |ui| {
+        crate::ui::theme::window(widgets::truncate(&p.display_name(), 70)).id(egui::Id::new("qc_party_card")).open(&mut open).pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.screen_rect().center() + egui::vec2(60.0, 40.0)).default_size([680.0, 540.0]).min_width(480.0).show(ctx, |ui| {
             egui::TopBottomPanel::bottom("qc_party_bar").show_inside(ui, |ui| {
                 ui.add_space(4.0);
                 if theme::button(ui, icon::ARROW_SQUARE_OUT, "Apri scheda completa").clicked() {
                     full = true;
                 }
             });
-            let open_due: Decimal = self.dues.iter().map(|d| if d.receivable { d.residual() } else { -d.residual() }).sum();
+            let open_due: Decimal = self.dues.iter().map(|d| if d.receivable { d.residual_eur() } else { -d.residual_eur() }).sum();
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
                 ui.selectable_value(&mut self.tab, 0, "Anagrafica");
@@ -580,7 +574,7 @@ impl PartyCard {
             Col::money("total", "Tot. documento", 110.0, |d: &DocSummary| d.total).total(),
             Col::money("open", "Da saldare", 100.0, |d: &DocSummary| d.open_amount).total(),
         ];
-        ui.horizontal(|ui| {
+        theme::split_row(ui, "scheda_documenti", |_| {}, |ui| {
             self.doc_grid.toolbar(ui, cx.store, cx.msgs, &cols, &self.docs, "Documenti");
         });
         let h = list_height(ui);
@@ -596,10 +590,10 @@ impl PartyCard {
             Col::new("date", "Scadenza", 90.0, |d: &DueRow| Val::Date(Some(d.date))),
             Col::text("doc", "Documento", 230.0, |d: &DueRow| d.doc_label.clone()),
             Col::text("mp", "Modalità", 140.0, |d: &DueRow| codes::describe(codes::MODALITA_PAGAMENTO, &d.mp_code).to_string()).group(),
-            Col::money("amount", "Importo", 100.0, |d: &DueRow| d.amount).total(),
-            Col::money("res", "Da saldare", 100.0, |d: &DueRow| d.residual()).total(),
+            Col::money("amount", "Importo", 100.0, |d: &DueRow| d.eur(d.amount)).total(),
+            Col::money("res", "Da saldare", 100.0, |d: &DueRow| d.residual_eur()).total(),
         ];
-        ui.horizontal(|ui| {
+        theme::split_row(ui, "scheda_pagamenti", |_| {}, |ui| {
             self.due_grid.toolbar(ui, cx.store, cx.msgs, &cols, &self.dues, "Pagamenti");
         });
         let h = list_height(ui);
@@ -706,15 +700,14 @@ impl MoveDialog {
         let tracked = self.product.tracking != Tracking::None || !self.product.variants.is_empty();
         let warehouses = cx.store.warehouses().unwrap_or_default();
         let current = cx.store.stock_in(self.product.id, &self.warehouse).unwrap_or_default();
-        crate::ui::theme::window(title).id(egui::Id::new("qc_move")).collapsible(false).resizable(false).order(egui::Order::Foreground).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+        crate::ui::theme::window(title).id(egui::Id::new("qc_move")).resizable(false).order(egui::Order::Foreground).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
             ui.set_width(560.0);
-            ui.label(theme::bold(title).size(18.0).color(theme::ACCENT));
             ui.label(theme::muted(subtitle));
-            ui.separator();
+            ui.add_space(6.0);
             if self.kind == MoveKind::Adjust && tracked {
-                ui.label(RichText::new("Per gli articoli con varianti, lotti o numeri di serie la giacenza si corregge con Carica e Scarica, indicando variante, lotto o serie.").color(ORANGE));
-                ui.add_space(6.0);
-                if ui.button("Chiudi").clicked() {
+                ui.label(RichText::new("Per gli articoli con varianti, lotti o numeri di serie la giacenza si corregge con Carica e Scarica, indicando variante, lotto o serie.").color(theme::WARNING));
+                ui.add_space(8.0);
+                if theme::button(ui, icon::X, "Chiudi").clicked() {
                     keep = false;
                 }
                 return;
@@ -726,9 +719,9 @@ impl MoveDialog {
                 if self.kind != MoveKind::Adjust {
                     ui.label(if self.kind == MoveKind::Load { "Provenienza merce" } else { "Destinazione merce" });
                     ui.horizontal(|ui| {
-                        ui.add(egui::TextEdit::singleline(&mut self.origin).desired_width(330.0));
+                        widgets::sized(ui, egui::TextEdit::singleline(&mut self.origin), 330.0);
                         if self.kind == MoveKind::Load {
-                            ui.menu_button(icon::CARET_DOWN, |ui| {
+                            theme::menu(ui, icon::CARET_DOWN, |ui| {
                                 egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
                                     for s in &self.suppliers {
                                         if ui.button(s).clicked() {
@@ -755,15 +748,18 @@ impl MoveDialog {
                     widgets::warehouse_combo(ui, "qc_move_wh", &mut self.warehouse, &warehouses, true, 220.0);
                     ui.end_row();
                 }
-                ui.label(format!("Giac. ({})", if self.product.unit.is_empty() { "pz" } else { &self.product.unit }));
+                ui.label(format!("Giacenza ({})", if self.product.unit.is_empty() { "pz" } else { &self.product.unit }));
                 ui.label(theme::medium(qty(current)));
                 ui.end_row();
                 ui.label(match self.kind {
-                    MoveKind::Load => "Q.tà da caricare",
-                    MoveKind::Unload => "Q.tà da scaricare",
-                    MoveKind::Adjust => "Nuova giac.",
+                    MoveKind::Load => "Quantità da caricare",
+                    MoveKind::Unload => "Quantità da scaricare",
+                    MoveKind::Adjust => "Nuova giacenza",
                 });
                 ui.horizontal(|ui| {
+                    if std::mem::take(&mut self.focus) {
+                        widgets::focus_dec_field(ui, "qc_move_qty");
+                    }
                     widgets::dec_field(ui, "qc_move_qty", &mut self.amount, 90.0, 4);
                     let after = match self.kind {
                         MoveKind::Load => current + self.amount,
@@ -771,18 +767,19 @@ impl MoveDialog {
                         MoveKind::Adjust => self.amount,
                     };
                     let diff = after - current;
-                    ui.label(theme::muted(format!("giacenza dopo: {} ({}{})", qty(after), if diff > Decimal::ZERO { "+" } else { "" }, qty(diff))));
+                    let text = theme::muted(format!("giacenza dopo: {} ({}{})", qty(after), if diff > Decimal::ZERO { "+" } else { "" }, qty(diff)));
+                    ui.label(if after < Decimal::ZERO { text.color(RED) } else { text });
                 });
                 ui.end_row();
                 if self.kind == MoveKind::Load {
                     ui.label("Costo unitario");
-                    widgets::dec_field(ui, "qc_move_cost", &mut self.unit_value, 90.0, 4);
+                    widgets::money_field(ui, "qc_move_cost", &mut self.unit_value, 90.0, 4);
                     ui.end_row();
                 }
                 ui.label("Causale");
                 ui.horizontal(|ui| {
-                    ui.add(egui::TextEdit::singleline(&mut self.reason).desired_width(330.0));
-                    ui.menu_button(icon::CARET_DOWN, |ui| {
+                    widgets::sized(ui, egui::TextEdit::singleline(&mut self.reason), 330.0);
+                    theme::menu(ui, icon::CARET_DOWN, |ui| {
                         egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
                             for r in &self.reasons {
                                 if ui.button(r).clicked() {
@@ -805,7 +802,7 @@ impl MoveDialog {
                 }
                 if self.product.tracking == Tracking::Lot {
                     ui.label("Lotto");
-                    ui.add(egui::TextEdit::singleline(&mut self.lot).desired_width(160.0).hint_text("in uscita vuoto = automatico"));
+                    widgets::sized(ui, egui::TextEdit::singleline(&mut self.lot).hint_text(if self.kind == MoveKind::Load { "vuoto = N.D." } else { "vuoto = automatico" }), 160.0);
                     ui.end_row();
                     ui.label("Scadenza lotto");
                     ui.horizontal(|ui| widgets::opt_date_field(ui, "qc_move_exp", &mut self.expiry));
@@ -813,13 +810,18 @@ impl MoveDialog {
                 }
                 if self.product.tracking == Tracking::Serial {
                     ui.label("Numeri di serie");
-                    ui.add(egui::TextEdit::singleline(&mut self.serial).desired_width(330.0).hint_text("separati da virgola"));
+                    widgets::sized(ui, egui::TextEdit::singleline(&mut self.serial).hint_text("separati da virgola"), 330.0);
                     ui.end_row();
                 }
             });
             ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                if theme::primary(ui, icon::CHECK, "OK").clicked() {
+            theme::footer(ui, |ui| {
+                let verb = match self.kind {
+                    MoveKind::Load => "Registra il carico",
+                    MoveKind::Unload => "Registra lo scarico",
+                    MoveKind::Adjust => "Registra la rettifica",
+                };
+                if theme::primary(ui, icon::CHECK, verb).clicked() {
                     match self.commit(cx) {
                         Ok(m) => {
                             cx.msgs.ok(m);
@@ -828,11 +830,10 @@ impl MoveDialog {
                         Err(e) => cx.msgs.err(e),
                     }
                 }
-                if theme::button(ui, "", "Annulla").clicked() {
+                if theme::button(ui, icon::X, "Annulla").clicked() {
                     keep = false;
                 }
             });
-            self.focus = false;
         });
         keep
     }

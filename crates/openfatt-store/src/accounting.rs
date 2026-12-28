@@ -15,6 +15,7 @@ use rusqlite::{params, OptionalExtension};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
+use openfatt_core::calendar::{payment_day, working_day};
 use openfatt_core::model::CashEntry;
 use openfatt_core::vat::{Period, Register};
 
@@ -169,23 +170,15 @@ pub struct F24Proposal {
     pub items: Vec<F24Item>,
 }
 
-/// Codice tributo delle ritenute d'acconto per causale di pagamento: provvigioni (Q, R) 1038,
-/// lavoro autonomo e altri compensi 1040.
-pub fn withholding_tax_code(reason: &str) -> &'static str {
-    match reason.trim() {
-        "Q" | "R" => "1038",
-        _ => "1040",
-    }
-}
+/// Codice tributo delle ritenute d'acconto su lavoro autonomo e provvigioni. Il 1038 delle
+/// provvigioni è soppresso dal 2017 (risoluzione 13/E del 17 marzo 2016): si versa tutto con
+/// il 1040.
+pub const WITHHOLDING_TAX_CODE: &str = "1040";
 
-/// Giorno 16 del mese successivo (spostato al lunedì se cade di sabato o domenica).
+/// Giorno 16 del mese successivo, spostato al primo lavorativo (al 20 in agosto).
 pub fn sixteenth_after(d: NaiveDate) -> NaiveDate {
     let (y, m) = if d.month() == 12 { (d.year() + 1, 1) } else { (d.year(), d.month() + 1) };
-    let mut due = NaiveDate::from_ymd_opt(y, m, 16).unwrap();
-    while matches!(due.weekday(), chrono::Weekday::Sat | chrono::Weekday::Sun) {
-        due = due.succ_opt().unwrap();
-    }
-    due
+    payment_day(NaiveDate::from_ymd_opt(y, m, 16).unwrap_or(d))
 }
 
 /// Imposta di bollo delle fatture elettroniche di un trimestre (bollo virtuale).
@@ -212,22 +205,12 @@ pub fn stamp_tax_code(quarter: u32) -> &'static str {
     }
 }
 
-/// Primo giorno lavorativo da `d`: salta sabato, domenica e le festività nazionali a data
-/// fissa (Pasquetta non cade mai sulle scadenze del bollo).
-fn next_business_day(mut d: NaiveDate) -> NaiveDate {
-    const HOLIDAYS: [(u32, u32); 10] = [(1, 1), (1, 6), (4, 25), (5, 1), (6, 2), (8, 15), (11, 1), (12, 8), (12, 25), (12, 26)];
-    while matches!(d.weekday(), chrono::Weekday::Sat | chrono::Weekday::Sun) || HOLIDAYS.contains(&(d.month(), d.day())) {
-        d = d.succ_opt().unwrap();
-    }
-    d
-}
-
 /// Versamenti del bollo dell'anno: (mese che chiude i trimestri da versare, scadenza,
 /// trimestri). Scadenze: 31 maggio, 30 settembre, 30 novembre e ultimo giorno di febbraio
 /// dell'anno dopo; il primo trimestre fino a 5.000 € va con il secondo, primo e secondo
-/// insieme fino a 5.000 € vanno con il terzo. Sabato e domenica spostano al lunedì.
+/// insieme fino a 5.000 € vanno con il terzo. Sabati e festivi spostano al primo lavorativo.
 pub fn stamp_schedule(year: i32, q: &[StampQuarter; 4]) -> Vec<(u32, NaiveDate, Vec<u32>)> {
-    let d = |y: i32, m: u32, dd: u32| next_business_day(NaiveDate::from_ymd_opt(y, m, dd).unwrap());
+    let d = |y: i32, m: u32, dd: u32| working_day(NaiveDate::from_ymd_opt(y, m, dd).unwrap());
     let a = |i: usize| q[i].amount;
     let mut out = Vec::new();
     let first_two = a(0) + a(1);
@@ -249,7 +232,7 @@ pub fn stamp_schedule(year: i32, q: &[StampQuarter; 4]) -> Vec<(u32, NaiveDate, 
     nov.push(3);
     out.push((9, d(year, 11, 30), nov));
     let feb_end = NaiveDate::from_ymd_opt(year + 1, 3, 1).unwrap().pred_opt().unwrap();
-    out.push((12, next_business_day(feb_end), vec![4]));
+    out.push((12, working_day(feb_end), vec![4]));
     // trimestri senza bollo: niente da versare
     out.into_iter().map(|(m, due, qs)| (m, due, qs.into_iter().filter(|n| q[*n as usize - 1].amount > Decimal::ZERO).collect::<Vec<_>>())).filter(|(_, _, qs)| !qs.is_empty()).collect()
 }
@@ -267,15 +250,19 @@ impl Store {
     /// portale Fatture e Corrispettivi: prima di versare va confrontato con quello.
     pub fn stamp_duty_quarters(&self, year: i32) -> Result<[StampQuarter; 4]> {
         let mut q: [StampQuarter; 4] = std::array::from_fn(|i| StampQuarter { quarter: i as u32 + 1, ..Default::default() });
-        for e in self.einvoices(crate::Direction::Out, "", Some(year))? {
-            if matches!(e.status, crate::EInvoiceStatus::ToSend | crate::EInvoiceStatus::Rejected) {
-                continue;
-            }
-            let xml = String::from_utf8_lossy(&e.xml);
+        // si leggono solo le fatture che nominano il bollo: con migliaia di fatture l'anno
+        // aprirle tutte si sentirebbe
+        let mut st = self.conn().prepare_cached(
+            "SELECT doc_date, xml FROM einvoices WHERE direction = ?1 AND status NOT IN (?2, ?3) AND substr(doc_date, 1, 4) = ?4 AND instr(xml, CAST('BolloVirtuale' AS BLOB)) > 0",
+        )?;
+        let mut rows = st.query(params![crate::Direction::Out.code(), crate::EInvoiceStatus::ToSend.code(), crate::EInvoiceStatus::Rejected.code(), year.to_string()])?;
+        while let Some(row) = rows.next()? {
+            let (date, xml): (String, Vec<u8>) = (row.get(0)?, row.get(1)?);
+            let xml = String::from_utf8_lossy(&xml);
             if xml_tag(&xml, "BolloVirtuale") != Some("SI") {
                 continue;
             }
-            let Some(month) = e.doc_date.get(5..7).and_then(|m| m.parse::<u32>().ok()).filter(|m| (1..=12).contains(m)) else { continue };
+            let Some(month) = date.get(5..7).and_then(|m| m.parse::<u32>().ok()).filter(|m| (1..=12).contains(m)) else { continue };
             let amount = xml_tag(&xml, "ImportoBollo").and_then(|v| v.parse::<Decimal>().ok()).unwrap_or(Decimal::new(200, 2));
             let slot = &mut q[((month - 1) / 3) as usize];
             slot.count += 1;
@@ -465,35 +452,30 @@ impl Store {
         Ok(out)
     }
 
-    /// Versamenti F24 da fare per i pagamenti del mese: ritenute operate sui compensi
-    /// pagati (codice 1040 o 1038, entro il 16 del mese dopo) e IVA del periodo liquidato.
+    /// Versamenti F24 da fare per i pagamenti del mese: ritenute operate sui compensi pagati
+    /// (codice 1040, entro il 16 del mese dopo), bollo delle fatture elettroniche e IVA del
+    /// periodo liquidato, se non è già segnata come versata.
     pub fn f24_proposals(&self, year: i32, month: u32) -> Result<Vec<F24Proposal>> {
         let mut out = Vec::new();
         let first = NaiveDate::from_ymd_opt(year, month, 1).ok_or_else(|| StoreError::Invalid("Mese non valido".into()))?;
-        let mut by_code: BTreeMap<&'static str, Decimal> = BTreeMap::new();
-        for r in self.withholding_rows(year, true)? {
-            let Some(paid) = r.paid_on else { continue };
-            if paid.year() != year || paid.month() != month || !matches!(r.kind.as_str(), "RT01" | "RT02") {
-                continue;
-            }
-            *by_code.entry(withholding_tax_code(&r.reason)).or_default() += r.amount;
-        }
-        let items: Vec<F24Item> = by_code
-            .into_iter()
-            .filter(|(_, a)| *a > Decimal::ZERO)
-            .map(|(code, amount)| F24Item {
-                code: code.into(),
-                label: if code == "1038" { "Ritenute su provvigioni".into() } else { "Ritenute su redditi di lavoro autonomo".into() },
+        let withheld: Decimal = self
+            .withholding_rows(year, true)?
+            .iter()
+            .filter(|r| r.paid_on.is_some_and(|d| d.year() == year && d.month() == month) && matches!(r.kind.as_str(), "RT01" | "RT02"))
+            .map(|r| r.amount)
+            .sum();
+        if withheld > Decimal::ZERO {
+            let item = F24Item {
+                code: WITHHOLDING_TAX_CODE.into(),
+                label: "Ritenute su lavoro autonomo e provvigioni".into(),
                 period: format!("{:04}", month),
                 year,
-                amount: openfatt_core::money::round2(amount),
-            })
-            .collect();
-        if !items.is_empty() {
-            out.push(F24Proposal { due: sixteenth_after(first), items });
+                amount: openfatt_core::money::round2(withheld),
+            };
+            out.push(F24Proposal { due: sixteenth_after(first), items: vec![item] });
         }
         // bollo delle fatture elettroniche: trimestri che si versano dopo questo mese
-        if month % 3 == 0 {
+        if month.is_multiple_of(3) {
             let q = self.stamp_duty_quarters(year)?;
             for (m, due, quarters) in stamp_schedule(year, &q) {
                 if m != month {
@@ -503,23 +485,38 @@ impl Store {
                     .iter()
                     .map(|n| {
                         let sq = &q[*n as usize - 1];
-                        F24Item { code: stamp_tax_code(*n).into(), label: format!("Imposta di bollo fatture elettroniche, {}° trimestre ({} fatture)", n, sq.count), period: String::new(), year, amount: sq.amount }
+                        F24Item { code: stamp_tax_code(*n).into(), label: format!("Imposta di bollo fatture elettroniche, {}° trimestre ({})", n, openfatt_core::count(sq.count, "fattura", "fatture")), period: String::new(), year, amount: sq.amount }
                     })
                     .collect();
                 out.push(F24Proposal { due, items });
             }
+        }
+        // un forfettario versa solo l'IVA degli acquisti in reverse charge, ogni trimestre
+        let flat = self.flat_vat(year)?;
+        if !flat.is_empty() {
+            for q in flat.iter().filter(|q| q.quarter * 3 == month && q.tax > Decimal::ZERO && q.paid_on.is_none()) {
+                let label = format!("IVA degli acquisti in reverse charge, {}", q.label());
+                out.push(F24Proposal { due: q.due(), items: vec![F24Item { code: q.f24_code().into(), label, period: String::new(), year, amount: q.tax }] });
+            }
+            return Ok(out);
         }
         // IVA: periodo che si chiude con questo mese
         let s = self.vat_settings()?;
         let p = Period::containing(first, s.periodicity);
         if p.last().month() == month {
             let liq = self.vat_liquidations(p.year, p.index)?;
-            if let Some((_, l)) = liq.last() {
-                if l.to_pay > Decimal::ZERO {
-                    out.push(F24Proposal {
-                        due: p.payment_due(),
-                        items: vec![F24Item { code: p.f24_code().into(), label: format!("IVA {}", p.label()), period: String::new(), year: p.year, amount: l.to_pay }],
-                    });
+            if let Some((_, l)) = liq.last().filter(|(_, l)| l.inputs.paid_on.is_none()) {
+                // sotto la soglia non si versa: il debito passa al periodo dopo. Il saldo del
+                // quarto trimestre si versa a marzo con gli interessi dell'1%
+                let (amount, label) = if l.annual {
+                    (l.annual_balance(), format!("IVA {}, saldo annuale con gli interessi dell'1%", p.label()))
+                } else if l.pay_now {
+                    (l.to_pay, format!("IVA {}", p.label()))
+                } else {
+                    (Decimal::ZERO, String::new())
+                };
+                if amount > Decimal::ZERO {
+                    out.push(F24Proposal { due: p.payment_due(), items: vec![F24Item { code: p.f24_code().into(), label, period: String::new(), year: p.year, amount }] });
                 }
             }
         }
@@ -541,8 +538,24 @@ impl Store {
             params![date_to_sql(date), account.trim(), dec_to_sql(total), serde_json::to_string(items)?, entry],
         )?;
         let id = self.conn().last_insert_rowid();
+        // l'IVA versata con il modello risulta versata anche nella liquidazione: non la si
+        // registra una seconda volta da lì
+        for p in self.vat_periods_of(items)? {
+            let mut inputs = self.vat_inputs(p)?;
+            if inputs.paid_on.is_none() {
+                inputs.paid_on = Some(date);
+                self.set_vat_inputs(p, &inputs)?;
+            }
+        }
         tx.commit()?;
         Ok(id)
+    }
+
+    /// Periodi IVA che si chiudono con le voci di un F24 (il 6099 di chi liquida ogni mese è il
+    /// saldo della dichiarazione annuale e non riguarda un periodo).
+    fn vat_periods_of(&self, items: &[F24Item]) -> Result<Vec<Period>> {
+        let quarterly = self.vat_settings()?.periodicity == openfatt_core::vat::Periodicity::Quarterly;
+        Ok(items.iter().filter(|i| i.amount > Decimal::ZERO).filter_map(|i| Period::from_f24(&i.code, i.year)).filter(|p| p.quarterly == quarterly).collect())
     }
 
     pub fn f24_payments(&self, year: i32) -> Result<Vec<F24Payment>> {
@@ -562,31 +575,30 @@ impl Store {
     /// Annulla un versamento F24 e il suo movimento di prima nota.
     pub fn delete_f24(&self, id: i64) -> Result<()> {
         let _g = self.need(crate::Area::Accounting)?;
-        let entry: Option<Option<i64>> = self.conn().query_row("SELECT cash_entry_id FROM f24_payments WHERE id = ?1", [id], |r| r.get(0)).optional()?;
+        let found: Option<(Option<i64>, String, String)> =
+            self.conn().query_row("SELECT cash_entry_id, date, items FROM f24_payments WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
+        let Some((entry, date, items)) = found else { return Ok(()) };
         let tx = self.begin()?;
-        if let Some(Some(e)) = entry {
+        if let Some(e) = entry {
             self.delete_cash_entry(e)?;
         }
         self.conn().execute("DELETE FROM f24_payments WHERE id = ?1", [id])?;
+        // la liquidazione torna da versare, se l'aveva segnata questo modello
+        let date = crate::date_from_sql(&date);
+        for p in self.vat_periods_of(&serde_json::from_str::<Vec<F24Item>>(&items).unwrap_or_default())? {
+            let mut inputs = self.vat_inputs(p)?;
+            if inputs.paid_on == Some(date) {
+                inputs.paid_on = None;
+                self.set_vat_inputs(p, &inputs)?;
+            }
+        }
         tx.commit()?;
         Ok(())
     }
 }
 
 /// Importo con due decimali e la virgola.
-pub(crate) fn num2(d: Decimal) -> String {
-    format!("{:.2}", d.round_dp(2)).replace('.', ",")
-}
-
-pub(crate) fn csv_cell(s: &str) -> String {
-    // niente formule da fuori (=, +, -, @ in testa) e virgolette raddoppiate
-    let s = if s.starts_with(['=', '+', '@']) || (s.starts_with('-') && s[1..].parse::<f64>().is_err()) { format!("'{}", s) } else { s.to_string() };
-    if s.contains([';', '"', '\n', '\r']) {
-        format!("\"{}\"", s.replace('"', "\"\""))
-    } else {
-        s
-    }
-}
+pub(crate) use openfatt_interop::csv::{amount as num2, field as csv_cell};
 
 // ----------------------------------------------------------------------------
 // Riconciliazione bancaria
@@ -617,6 +629,55 @@ fn words(s: &str) -> Vec<String> {
 
 const STOP: [&str; 12] = ["srl", "spa", "snc", "sas", "s.r.l", "della", "delle", "fattura", "fatt", "pagamento", "bonifico", "saldo"];
 
+/// Numeri di documento nominati nella causale: "saldo fatt. 12, 13 e 15/A del 10/11/2026" → 12,
+/// 13, 15. Le date che seguono "del" non contano.
+fn cited_numbers(s: &str) -> std::collections::HashSet<String> {
+    let low = s.to_lowercase();
+    let mut out = std::collections::HashSet::new();
+    let mut open = false;
+    for w in low.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()) {
+        let digits: String = w.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if matches!(w, "fattura" | "fatture" | "fatt" | "fat" | "ft" | "fatt." | "n" | "nr" | "num" | "numero" | "numeri" | "doc" | "documento" | "documenti") {
+            open = true;
+        } else if open && !digits.is_empty() {
+            out.insert(digits.trim_start_matches('0').to_string());
+        } else if !(open && matches!(w, "e" | "ed" | "a" | "b" | "c")) {
+            open = false;
+        }
+    }
+    out
+}
+
+/// Numero di un documento come lo citerebbe chi paga: "Fattura 42/A del ..." → 42.
+fn cited_as(label: &str) -> String {
+    label.chars().skip_while(|c| !c.is_ascii_digit()).take_while(|c| c.is_ascii_digit()).collect::<String>().trim_start_matches('0').to_string()
+}
+
+/// Più scadenze che insieme fanno esattamente l'importo: un solo bonifico per più fatture.
+/// `dues` va in ordine di preferenza (le prime si scelgono prima).
+fn adding_up(dues: &[(i64, Decimal)], amount: Decimal) -> Option<Vec<i64>> {
+    fn go(dues: &[(i64, Decimal)], left: Decimal, taken: &mut Vec<i64>, steps: &mut u32) -> bool {
+        if left.is_zero() {
+            return true;
+        }
+        *steps += 1;
+        let Some(((id, r), rest)) = dues.split_first() else { return false };
+        if *steps > 200_000 || dues.iter().map(|d| d.1).sum::<Decimal>() < left {
+            return false;
+        }
+        if *r <= left {
+            taken.push(*id);
+            if go(rest, left - r, taken, steps) {
+                return true;
+            }
+            taken.pop();
+        }
+        go(rest, left, taken, steps)
+    }
+    let mut taken = Vec::new();
+    (go(dues, amount, &mut taken, &mut 0) && taken.len() > 1).then_some(taken)
+}
+
 impl Store {
     /// Confronta le righe dell'estratto conto con la prima nota del conto e con le
     /// scadenze aperte.
@@ -626,23 +687,43 @@ impl Store {
         let mut used_dues: std::collections::HashSet<i64> = Default::default();
         let all_dues = self.due_list(true, None)?;
         let chart = self.chart_of_accounts()?;
-        for l in lines {
-            let link = format!("camt:{}", l.key());
-            let known: Option<i64> = self.conn().query_row("SELECT id FROM cash_entries WHERE link = ?1", [&link], |r| r.get(0)).optional()?;
+        let links: Vec<String> = lines.iter().map(|l| format!("camt:{}", l.key())).collect();
+        // movimenti uguali fra loro (due commissioni dello stesso giorno): si contano
+        let mut seen: std::collections::HashMap<&str, i64> = Default::default();
+        for (l, link) in lines.iter().zip(&links) {
+            let before = seen.entry(link).or_insert(0);
+            let known: Option<i64> = self
+                .conn()
+                .query_row("SELECT MIN(id) FROM cash_entries WHERE link = ?1 GROUP BY COALESCE(payment_id, -id) ORDER BY 1 LIMIT 1 OFFSET ?2", params![link, *before], |r| r.get(0))
+                .optional()?;
+            *before += 1;
             if let Some(id) = known {
                 out.push(ReconLine { line: l.clone(), matched: ReconMatch::Recorded(id), note: "già importata".into() });
                 continue;
             }
             // stesso conto, stesso importo, entro tre giorni (non già abbinato a un'altra riga)
-            let linked: std::collections::HashSet<i64> = {
-                let mut st = self.conn().prepare_cached("SELECT id FROM cash_entries WHERE account = ?1 AND link LIKE 'camt:%' AND date BETWEEN ?2 AND ?3")?;
-                let rows = st.query_map(params![account, date_to_sql(l.date - chrono::Duration::days(3)), date_to_sql(l.date + chrono::Duration::days(3))], |r| r.get(0))?;
+            let linked: std::collections::HashMap<i64, String> = {
+                let mut st = self.conn().prepare_cached("SELECT id, link FROM cash_entries WHERE account = ?1 AND link LIKE 'camt:%' AND date BETWEEN ?2 AND ?3")?;
+                let rows = st.query_map(params![account, date_to_sql(l.date - chrono::Duration::days(3)), date_to_sql(l.date + chrono::Duration::days(3))], |r| Ok((r.get(0)?, r.get(1)?)))?;
                 rows.collect::<std::result::Result<_, _>>()?
             };
-            let near = self
-                .cash_entries(Some(l.date - chrono::Duration::days(3)), Some(l.date + chrono::Duration::days(3)), Some(account))?
+            // importato da un altro file della banca (o da una versione precedente) con un testo
+            // diverso: stesso giorno e importo, e non è un'altra riga di questo file
+            let free = |e: &CashEntry| match linked.get(&e.id) {
+                Some(k) => e.date == l.date && !links.contains(k),
+                None => true,
+            };
+            // un incasso di più fatture ha un movimento per scadenza: in banca è uno solo
+            let mut entries: Vec<CashEntry> = Vec::new();
+            for e in self.cash_entries(Some(l.date - chrono::Duration::days(3)), Some(l.date + chrono::Duration::days(3)), Some(account))? {
+                match entries.iter_mut().find(|x| e.payment_id.is_some() && x.payment_id == e.payment_id) {
+                    Some(x) => x.amount += e.amount,
+                    None => entries.push(e),
+                }
+            }
+            let near = entries
                 .into_iter()
-                .filter(|e| e.amount == l.amount && !used_entries.contains(&e.id) && !linked.contains(&e.id))
+                .filter(|e| e.amount == l.amount && !used_entries.contains(&e.id) && free(e))
                 .min_by_key(|e| (e.date - l.date).num_days().abs());
             if let Some(e) = near {
                 used_entries.insert(e.id);
@@ -651,33 +732,71 @@ impl Store {
             }
             // scadenze aperte con lo stesso importo: per nome del soggetto o numero del documento
             let receivable = l.amount > Decimal::ZERO;
-            let text = format!("{} {}", l.counterparty, l.remittance);
+            let text = format!("{} {} {}", l.counterparty, l.remittance, l.details);
             let tw = words(&text);
+            let cited = cited_numbers(&text);
+            let named = |d: &crate::DueRow| words(&d.party_name).iter().any(|w| !STOP.contains(&w.as_str()) && tw.contains(w));
+            let numbered = |d: &crate::DueRow| {
+                let n = cited_as(&d.doc_label);
+                !n.is_empty() && (cited.contains(&n) || (n.len() >= 3 && tw.contains(&n)))
+            };
+            // un incasso salda le fatture di vendita o il rimborso di un fornitore; un pagamento
+            // quelle di acquisto o il rimborso di una nota di credito a un cliente
+            let open: Vec<&crate::DueRow> = all_dues.iter().filter(|d| d.receivable == receivable && d.foreign.is_none() && !used_dues.contains(&d.id) && !d.draft).collect();
+            // scadenze di uno stesso soggetto fra quelle che passano il filtro (fatture e note di
+            // credito non si registrano insieme)
+            let groups = |keep: &dyn Fn(&crate::DueRow) -> bool| {
+                let mut by_party: Vec<Vec<&crate::DueRow>> = Vec::new();
+                for d in open.iter().copied().filter(|d| d.residual() > Decimal::ZERO && keep(d)) {
+                    match by_party.iter_mut().find(|g| g[0].party_id == d.party_id && g[0].party_name == d.party_name && g[0].is_credit() == d.is_credit()) {
+                        Some(g) => g.push(d),
+                        None => by_party.push(vec![d]),
+                    }
+                }
+                by_party
+            };
             let mut best: Option<(i32, &crate::DueRow)> = None;
-            for d in all_dues.iter().filter(|d| d.customer_side() == receivable && !used_dues.contains(&d.id) && !d.draft) {
-                if d.signed_residual().abs() != l.amount.abs() {
-                    continue;
-                }
-                let mut score = 1;
-                let name_words = words(&d.party_name);
-                if name_words.iter().filter(|w| !STOP.contains(&w.as_str())).any(|w| tw.contains(w)) {
-                    score += 2;
-                }
-                let num = d.doc_label.split_whitespace().find(|t| t.chars().any(|c| c.is_ascii_digit())).unwrap_or_default().trim_matches(|c: char| !c.is_ascii_alphanumeric());
-                if !num.is_empty() && tw.iter().any(|w| w == &num.to_lowercase()) {
-                    score += 2;
-                }
+            for d in open.iter().copied().filter(|d| d.residual() == l.amount.abs()) {
+                let score = 1 + if named(d) { 2 } else { 0 } + if numbered(d) { 2 } else { 0 };
                 if best.map(|(s, _)| score > s).unwrap_or(true) {
                     best = Some((score, d));
                 }
             }
-            match best.filter(|(s, _)| *s >= 3) {
-                Some((_, d)) => {
-                    used_dues.insert(d.id);
-                    out.push(ReconLine { line: l.clone(), matched: ReconMatch::Dues(vec![d.id]), note: format!("{} · {}", d.party_name, d.doc_label) });
+            // le fatture nominate nella causale fanno insieme l'importo: sono loro, anche se ce n'è
+            // un'altra che da sola ha lo stesso importo
+            let mut found = groups(&numbered).into_iter().find(|g| g.len() > 1 && g.iter().map(|d| d.residual()).sum::<Decimal>() == l.amount.abs()).unwrap_or_default();
+            if found.is_empty() {
+                found = best.filter(|(s, _)| *s >= 3).map(|(_, d)| vec![d]).unwrap_or_default();
+            }
+            if found.is_empty() {
+                // un bonifico solo per più scadenze dello stesso soggetto, le più vecchie prima
+                for g in &mut groups(&named) {
+                    g.sort_by_key(|d| (!numbered(d), d.date));
+                    let some: Vec<(i64, Decimal)> = g.iter().take(20).map(|d| (d.id, d.residual())).collect();
+                    if let Some(ids) = adding_up(&some, l.amount.abs()) {
+                        found = g.iter().copied().filter(|d| ids.contains(&d.id)).collect();
+                        break;
+                    }
+                }
+            }
+            match found.first() {
+                Some(first) => {
+                    used_dues.extend(found.iter().map(|d| d.id));
+                    // un documento a rate compare una volta sola, con quante rate si saldano
+                    let mut docs: Vec<(&str, usize)> = Vec::new();
+                    for d in &found {
+                        match docs.iter_mut().find(|(label, _)| *label == d.doc_label) {
+                            Some((_, n)) => *n += 1,
+                            None => docs.push((&d.doc_label, 1)),
+                        }
+                    }
+                    let docs: Vec<String> = docs.iter().map(|(label, n)| if *n == 1 { label.to_string() } else { format!("{} ({} rate)", label, n) }).collect();
+                    let note = format!("{} · {}", first.party_name, docs.join(", "));
+                    out.push(ReconLine { line: l.clone(), matched: ReconMatch::Dues(found.iter().map(|d| d.id).collect()), note });
                 }
                 None => {
-                    let guess = if l.amount < Decimal::ZERO && l.remittance.to_lowercase().contains("comm") || l.remittance.to_lowercase().contains("spese") { "Spese bancarie" } else { "" };
+                    let fee = l.amount < Decimal::ZERO && ["commissione", "commissioni", "comm", "spese"].iter().any(|k| tw.iter().any(|w| w == k));
+                    let guess = if fee { "Spese bancarie" } else { "" };
                     let guess = if chart.find(guess).is_some() { guess.to_string() } else { String::new() };
                     out.push(ReconLine { line: l.clone(), matched: ReconMatch::New(guess), note: String::new() });
                 }
@@ -816,7 +935,7 @@ mod tests {
         let _f2 = mk(&bianchi, dec!(500), d(2026, 10, 16));
         // movimento già registrato a mano
         s.add_cash_entry(&CashEntry { date: d(2026, 11, 19), description: "Bolletta".into(), account: "Banca".into(), amount: dec!(-6), category: "Utenze".into(), ..Default::default() }).unwrap();
-        let line = |date: NaiveDate, amount: Decimal, who: &str, text: &str, r: &str| openfatt_bank::camt::StatementLine { date, amount, counterparty: who.into(), remittance: text.into(), reference: r.into(), currency: "EUR".into(), value_date: None };
+        let line = |date: NaiveDate, amount: Decimal, who: &str, text: &str, r: &str| openfatt_bank::camt::StatementLine { date, amount, counterparty: who.into(), remittance: text.into(), reference: r.into(), currency: "EUR".into(), ..Default::default() };
         let lines = vec![
             line(d(2026, 11, 10), dec!(610), "Rossi Arredamenti Srl", &format!("Saldo fattura n. {} del 15/10/2026", f1.number_label()), "E2E-1"),
             line(d(2026, 11, 20), dec!(-6), "Telefonia Spa", "Addebito SDD bolletta", ""),
@@ -838,6 +957,124 @@ mod tests {
         let again = s.reconcile("Banca", &lines).unwrap();
         assert!(again.iter().all(|x| matches!(x.matched, ReconMatch::Recorded(_))), "{:?}", again);
         assert_eq!(s.apply_reconciliation("Banca", &again).unwrap(), 0);
+    }
+
+    /// Un bonifico per più fatture, movimenti uguali fra loro, e lo stesso periodo scaricato di
+    /// nuovo con un altro formato.
+    #[test]
+    fn riconciliazione_di_casi_meno_semplici() {
+        let s = Store::open_in_memory().unwrap();
+        let v = VatRef::from_code(&s.vat_codes().unwrap().into_iter().find(|v| v.code == "22").unwrap());
+        let party = |n: &str| s.save_party(&Party { name: n.into(), vat_number: "01234567897".into(), ..Default::default() }).unwrap();
+        let (rossi, bianchi) = (party("Rossi Arredamenti S.r.l."), party("Bianchi S.p.A."));
+        let mk = |p: &Party, amount: Decimal, day: u32| {
+            let mut doc = Document::new(DocKind::Invoice);
+            doc.date = d(2026, 10, day);
+            doc.party_id = Some(p.id);
+            doc.party = p.clone();
+            doc.lines.push(DocLine { description: "Merce".into(), qty: dec!(1), unit_price: amount, vat: v.clone(), ..Default::default() });
+            let doc = s.issue_document(s.save_document(&doc).unwrap().id).unwrap();
+            s.dues_of_document(doc.id).unwrap()[0].id
+        };
+        // Rossi: 122 + 244 + 366 + 122; Bianchi: 366 + 122
+        let r = [mk(&rossi, dec!(100), 1), mk(&rossi, dec!(200), 2), mk(&rossi, dec!(300), 3), mk(&rossi, dec!(100), 4)];
+        let b = [mk(&bianchi, dec!(300), 5), mk(&bianchi, dec!(100), 6)];
+        let line = |day: u32, amount: Decimal, who: &str, text: &str| openfatt_bank::camt::StatementLine { date: d(2026, 11, day), amount, counterparty: who.into(), remittance: text.into(), currency: "EUR".into(), ..Default::default() };
+        let lines = vec![
+            // la causale cita la 2 e la 4: non la 1, che ha lo stesso importo ed è più vecchia
+            line(5, dec!(366), "", "BONIFICO DA ROSSI ARREDAMENTI SRL SALDO FATT. N. 2 E 4 DEL 04/10/2026"),
+            line(6, dec!(488), "Bianchi Spa", "a saldo"),
+            line(7, dec!(-1.5), "", "Commissioni bonifico"),
+            line(7, dec!(-1.5), "", "Commissioni bonifico"),
+            line(8, dec!(-80), "", "Commerciale Verdi, acquisto"),
+        ];
+        let got = s.reconcile("Banca", &lines).unwrap();
+        assert_eq!(got[0].matched, ReconMatch::Dues(vec![r[1], r[3]]), "{}", got[0].note);
+        // si legge di chi è e quali fatture salda
+        assert!(got[0].note.starts_with("Rossi Arredamenti S.r.l. · Fattura 2") && got[0].note.contains(", Fattura 4"), "{}", got[0].note);
+        assert_eq!(got[1].matched, ReconMatch::Dues(b.to_vec()));
+        assert_eq!(got[2].matched, ReconMatch::New("Spese bancarie".into()));
+        assert_eq!(got[4].matched, ReconMatch::New(String::new()), "'Commerciale' non è una commissione");
+        assert_eq!(s.apply_reconciliation("Banca", &got).unwrap(), 5);
+        for id in [r[1], r[3], b[0], b[1]] {
+            assert!(s.dues_by_id(&[id]).unwrap()[0].residual().is_zero());
+        }
+        assert_eq!(s.dues_by_id(&[r[0]]).unwrap()[0].residual(), dec!(122));
+        let again = s.reconcile("Banca", &lines).unwrap();
+        assert!(again.iter().all(|x| matches!(x.matched, ReconMatch::Recorded(_))), "{:?}", again);
+        // una terza commissione uguale, arrivata dopo, è nuova
+        let mut more = lines.clone();
+        more.push(line(7, dec!(-1.5), "", "Commissioni bonifico"));
+        let third = s.reconcile("Banca", &more).unwrap();
+        assert!(matches!(third[5].matched, ReconMatch::New(_)) && third[..5].iter().all(|x| matches!(x.matched, ReconMatch::Recorded(_))));
+        // lo stesso giorno da un file con testi diversi: non si registra due volte
+        let other = [line(6, dec!(488), "", "BONIF. BIANCHI SPA"), line(8, dec!(-80), "", "POS VERDI")];
+        assert!(s.reconcile("Banca", &other).unwrap().iter().all(|x| matches!(x.matched, ReconMatch::Recorded(_))));
+    }
+
+    /// Una fattura a rate saldata in una volta sola compare una volta, con quante rate chiude.
+    #[test]
+    fn riconciliazione_di_una_fattura_a_rate() {
+        let s = Store::open_in_memory().unwrap();
+        let v = VatRef::from_code(&s.vat_codes().unwrap().into_iter().find(|v| v.code == "22").unwrap());
+        let rossi = s.save_party(&Party { name: "Rossi Arredamenti S.r.l.".into(), vat_number: "01234567897".into(), ..Default::default() }).unwrap();
+        let rate = |days| openfatt_core::model::Installment { days, percent: dec!(50), ..Default::default() };
+        let method = openfatt_core::model::PaymentMethod { name: "Bonifico 30/60".into(), mp_code: "MP05".into(), installments: vec![rate(30), rate(60)], active: true, ..Default::default() };
+        let method = openfatt_core::model::PaymentMethod { id: s.save_payment_method(&method).unwrap(), ..method };
+        let mut doc = Document::new(DocKind::Invoice);
+        doc.date = d(2026, 10, 1);
+        doc.party_id = Some(rossi.id);
+        doc.party = rossi;
+        (doc.payment_id, doc.payment) = (Some(method.id), Some(method));
+        doc.lines.push(DocLine { description: "Merce".into(), qty: dec!(1), unit_price: dec!(100), vat: v, ..Default::default() });
+        let doc = s.issue_document(s.save_document(&doc).unwrap().id).unwrap();
+        assert_eq!(s.dues_of_document(doc.id).unwrap().len(), 2);
+        let line = openfatt_bank::camt::StatementLine { date: d(2026, 11, 5), amount: dec!(122), counterparty: "ROSSI ARREDAMENTI".into(), remittance: "saldo fattura 1".into(), currency: "EUR".into(), ..Default::default() };
+        let got = s.reconcile("Banca", &[line]).unwrap();
+        assert!(got[0].note.starts_with("Rossi Arredamenti S.r.l. · Fattura 1") && got[0].note.ends_with("(2 rate)"), "{}", got[0].note);
+        assert_eq!(s.apply_reconciliation("Banca", &got).unwrap(), 1);
+        assert!(s.dues_of_document(doc.id).unwrap().iter().all(|x| x.residual().is_zero()));
+    }
+
+    /// Una nota di credito aperta non si chiude con il bonifico che paga una fattura dello stesso
+    /// importo: si chiude con il suo rimborso.
+    #[test]
+    fn riconciliazione_con_una_nota_di_credito() {
+        let s = Store::open_in_memory().unwrap();
+        let v = VatRef::from_code(&s.vat_codes().unwrap().into_iter().find(|v| v.code == "22").unwrap());
+        let rossi = s.save_party(&Party { name: "Rossi Arredamenti S.r.l.".into(), role: PartyRole::Both, vat_number: "01234567897".into(), ..Default::default() }).unwrap();
+        let issue = |kind: DocKind, day: u32| {
+            let lines = vec![DocLine { description: "Merce".into(), qty: dec!(1), unit_price: dec!(100), vat: v.clone(), ..Default::default() }];
+            let doc = s.save_document(&Document { date: d(2026, 10, day), party_id: Some(rossi.id), external_number: if kind.is_purchase() { format!("F{}", day) } else { String::new() }, lines, ..Document::new(kind) }).unwrap();
+            s.issue_document(doc.id).unwrap()
+        };
+        let note = issue(DocKind::CreditNote, 1);
+        let supplier_note = issue(DocKind::PurchaseCreditNote, 2);
+        let (first, second) = (issue(DocKind::Invoice, 5), issue(DocKind::Invoice, 6));
+        let open = |doc: &Document| s.dues_of_document(doc.id).unwrap()[0].residual();
+        let line = |day: u32, amount: Decimal| openfatt_bank::camt::StatementLine { date: d(2026, 11, day), amount, counterparty: "ROSSI ARREDAMENTI".into(), remittance: "bonifico".into(), currency: "EUR".into(), ..Default::default() };
+        // un bonifico per le due fatture, poi il rimborso della nota al cliente
+        let got = s.reconcile("Banca", &[line(5, dec!(244)), line(20, dec!(-122))]).unwrap();
+        assert_eq!(s.apply_reconciliation("Banca", &got).unwrap(), 2, "{:?}", got);
+        assert_eq!((open(&first), open(&second), open(&note), open(&supplier_note)), (dec!(0), dec!(0), dec!(0), dec!(122)));
+        assert_eq!(s.balance_at("Banca", d(2026, 11, 30)).unwrap(), dec!(122));
+        // il fornitore rimborsa la sua nota: è un incasso
+        let got = s.reconcile("Banca", &[line(25, dec!(122))]).unwrap();
+        assert_eq!(s.apply_reconciliation("Banca", &got).unwrap(), 1);
+        assert_eq!((open(&supplier_note), s.balance_at("Banca", d(2026, 11, 30)).unwrap()), (dec!(0), dec!(244)));
+    }
+
+    #[test]
+    fn numeri_citati_nella_causale() {
+        let c = |t: &str| {
+            let mut v: Vec<String> = cited_numbers(t).into_iter().collect();
+            v.sort();
+            v.join(" ")
+        };
+        assert_eq!(c("SALDO FATT. 12, 13 E 15/A DEL 10/11/2026"), "12 13 15");
+        assert_eq!(c("Fattura n. 0042 del 3/4/2026 e n. 7"), "42 7");
+        assert_eq!(c("Bonifico 12345 del 10/11"), "");
+        assert_eq!(cited_as("Fattura 42/A del 15/10/2026"), "42");
     }
 
     #[test]
@@ -863,10 +1100,8 @@ mod tests {
         let w = &p[0];
         // ottobre: versamento entro lunedì 16 novembre 2026
         assert_eq!(w.due, d(2026, 11, 16));
-        let get = |c: &str| w.items.iter().find(|i| i.code == c).map(|i| i.amount);
-        assert_eq!(get("1040"), Some(dec!(200.00)));
-        assert_eq!(get("1038"), Some(dec!(230.00)));
-        assert_eq!(w.items[0].period, "0010");
+        // compensi e provvigioni con lo stesso codice: il 1038 è soppresso dal 2017
+        assert_eq!((w.items.len(), w.items[0].code.as_str(), w.items[0].amount, w.items[0].period.as_str()), (1, "1040", dec!(430.00), "0010"));
         assert!(s.f24_proposals(2026, 9).unwrap().is_empty());
         let id = s.record_f24(d(2026, 11, 16), "Banca", &w.items).unwrap();
         let reg = s.f24_payments(2026).unwrap();
@@ -876,8 +1111,8 @@ mod tests {
         s.delete_f24(id).unwrap();
         assert_eq!(s.balance_at("Banca", d(2026, 12, 31)).unwrap(), bal + dec!(430));
         assert!(s.f24_payments(2026).unwrap().is_empty());
-        // scadenza al 16 spostata dal fine settimana
-        assert_eq!(sixteenth_after(d(2026, 7, 3)), d(2026, 8, 17));
+        // scadenza al 16 spostata dal fine settimana, e al 20 in agosto
+        assert_eq!(sixteenth_after(d(2026, 7, 3)), d(2026, 8, 20));
         assert_eq!(sixteenth_after(d(2026, 12, 3)), d(2027, 1, 18));
     }
 

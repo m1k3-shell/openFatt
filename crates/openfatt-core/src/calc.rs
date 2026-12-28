@@ -423,21 +423,27 @@ pub fn compute(doc: &Document) -> Result<Totals, CalcError> {
     let mut vat_rows = Vec::new();
     for (key, mut row) in rows {
         let computed = row.lines_total + row.pension_fund;
+        let mut by_difference = None;
         if doc.prices_include_vat && !row.rate.is_zero() {
-            if let Some(gross) = gross_by_key.get(&key) {
+            if let Some(shown) = gross_by_key.get(&key) {
                 // imponibile scorporato dal totale ivato; l'eventuale differenza con la
                 // somma delle righe va in Arrotondamento (tolleranza SdI 00422: 1 euro)
-                let gross = *gross + row.pension_fund * (Decimal::ONE + row.rate / Decimal::ONE_HUNDRED);
+                let gross = *shown + row.pension_fund * (Decimal::ONE + row.rate / Decimal::ONE_HUNDRED);
                 let taxable = round2(gross * Decimal::ONE_HUNDRED / (Decimal::ONE_HUNDRED + row.rate));
                 row.rounding = taxable - computed;
                 row.taxable = taxable;
+                // il totale resta quello dei prezzi esposti: l'imposta così ottenuta dista meno
+                // di un centesimo da aliquota per imponibile (tolleranza SdI 00421)
+                if doc.exact_gross && row.pension_fund.is_zero() {
+                    by_difference = Some(*shown - taxable);
+                }
             } else {
                 row.taxable = computed;
             }
         } else {
             row.taxable = computed;
         }
-        row.tax = round2(pct_of(row.taxable, row.rate));
+        row.tax = by_difference.unwrap_or_else(|| round2(pct_of(row.taxable, row.rate)));
         row.liability = if row.rate.is_zero() {
             String::new()
         } else if row.natura.as_deref().map(|n| n.starts_with("N6")).unwrap_or(false) {
@@ -446,6 +452,9 @@ pub fn compute(doc: &Document) -> Result<Totals, CalcError> {
             liability.clone()
         };
         vat_rows.push(row);
+    }
+    if !doc.declared_vat.is_empty() && (doc.kind.is_purchase() || doc.legacy_fe) && !apply_declared(&mut vat_rows, &doc.declared_vat) {
+        warnings.push(format!("Gli importi delle righe non corrispondono al riepilogo IVA della fattura{}", if doc.kind.is_purchase() { " del fornitore" } else { "" }));
     }
     // ordine: aliquote decrescenti, poi nature
     vat_rows.sort_by(|a, b| b.rate.cmp(&a.rate).then(a.natura.cmp(&b.natura)));
@@ -512,6 +521,48 @@ pub fn compute(doc: &Document) -> Result<Totals, CalcError> {
         net_to_pay,
         warnings,
     })
+}
+
+/// Documento con prezzi ivati fatto da un altro programma: si tiene l'arrotondamento che dà
+/// proprio il totale dichiarato. Se non lo dà nessuno dei due, o il totale non è indicato
+/// (zero), resta la regola del documento.
+pub fn fit_gross_rounding(doc: &mut Document, total: Decimal) {
+    if !doc.prices_include_vat || total.is_zero() {
+        return;
+    }
+    let fits = |d: &Document| compute(d).is_ok_and(|t| t.total.abs() == total.abs());
+    if !fits(doc) {
+        doc.exact_gross = !doc.exact_gross;
+        if !fits(doc) {
+            doc.exact_gross = !doc.exact_gross;
+        }
+    }
+}
+
+/// Fattura ricevuta: imponibili e imposte sono quelli dichiarati dal fornitore, se quelli
+/// ricalcolati dalle righe differiscono solo per arrotondamenti (la tolleranza dello SdI è un
+/// euro). Se le righe sono state cambiate restano gli importi calcolati e si restituisce false.
+fn apply_declared(rows: &mut [VatRow], declared: &[DeclaredVat]) -> bool {
+    let mut sums: BTreeMap<VatKey, (Decimal, Decimal)> = BTreeMap::new();
+    for d in declared {
+        let e = sums.entry(VatKey { rate: d.rate, natura: d.natura.clone().unwrap_or_default() }).or_default();
+        e.0 += d.taxable;
+        e.1 += d.tax;
+    }
+    sums.retain(|_, v| !v.0.is_zero() || !v.1.is_zero());
+    let of = |r: &VatRow| VatKey { rate: r.rate, natura: r.natura.clone().unwrap_or_default() };
+    let full: Vec<usize> = (0..rows.len()).filter(|i| !rows[*i].taxable.is_zero() || !rows[*i].tax.is_zero()).collect();
+    let near = |a: Decimal, b: Decimal| (a - b).abs() < Decimal::ONE;
+    if full.len() != sums.len() || !full.iter().all(|i| sums.get(&of(&rows[*i])).is_some_and(|s| near(s.0, rows[*i].taxable) && near(s.1, rows[*i].tax))) {
+        return false;
+    }
+    for i in full {
+        let (taxable, tax) = sums[&of(&rows[i])];
+        rows[i].rounding += taxable - rows[i].taxable;
+        rows[i].taxable = taxable;
+        rows[i].tax = tax;
+    }
+    true
 }
 
 /// Calcolo inverso di una riga: prezzo unitario che dà il totale indicato.
@@ -608,6 +659,16 @@ pub fn end_of_month(d: NaiveDate) -> NaiveDate {
 /// Calcola le scadenze di un documento in base alla modalità di pagamento.
 /// L'ultima rata assorbe le differenze di arrotondamento.
 pub fn due_dates(doc_date: NaiveDate, amount: Decimal, payment: &PaymentMethod) -> Vec<DueDate> {
+    installment_dates(doc_date, amount, payment, true)
+}
+
+/// Come le calcolavano le versioni fino alla 0.1.26, contando i giorni anche nel "fine mese":
+/// serve solo a riconoscere le bozze da ricalcolare.
+pub fn due_dates_by_days(doc_date: NaiveDate, amount: Decimal, payment: &PaymentMethod) -> Vec<DueDate> {
+    installment_dates(doc_date, amount, payment, false)
+}
+
+fn installment_dates(doc_date: NaiveDate, amount: Decimal, payment: &PaymentMethod, whole_months: bool) -> Vec<DueDate> {
     let mut inst = payment.installments.clone();
     if inst.is_empty() {
         inst.push(Installment::default());
@@ -616,7 +677,10 @@ pub fn due_dates(doc_date: NaiveDate, amount: Decimal, payment: &PaymentMethod) 
     let mut allocated = Decimal::ZERO;
     let n = inst.len();
     for (i, it) in inst.iter().enumerate() {
-        let mut date = doc_date + Duration::days(it.days as i64);
+        // "30 giorni fine mese" sono mesi interi: contando i giorni, una fattura del 31 gennaio
+        // scadrebbe a fine marzo invece che a fine febbraio
+        let months = if whole_months && it.end_of_month && it.days % 30 == 0 { doc_date.checked_add_months(chrono::Months::new(it.days / 30)) } else { None };
+        let mut date = months.unwrap_or(doc_date + Duration::days(it.days as i64));
         if it.end_of_month {
             date = end_of_month(date);
         }
@@ -774,11 +838,51 @@ mod tests {
         doc.prices_include_vat = true;
         doc.lines.push(line(dec!(3), dec!(9.99), "", vat(dec!(22), None)));
         let t = compute(&doc).unwrap();
-        // totale ivato 29,97 => imponibile 24,57, imposta 5,41 (24,57+5,41 = 29,98: 1 cent)
-        assert_eq!(t.taxable, dec!(24.57));
-        assert_eq!(t.vat_rows[0].tax, dec!(5.41));
+        // totale ivato 29,97 => imponibile 24,57, imposta 5,40: il totale è quello esposto
+        assert_eq!((t.taxable, t.vat_rows[0].tax, t.total), (dec!(24.57), dec!(5.40), dec!(29.97)));
         let diff = (t.vat_rows[0].taxable - t.vat_rows[0].lines_total).abs();
         assert!(diff < dec!(1));
+    }
+
+    #[test]
+    fn prezzi_ivati_col_totale_esposto() {
+        // per ogni prezzo fino a 400 euro e ogni aliquota il totale è quello esposto e
+        // l'imposta resta entro la tolleranza dello SdI (meno di un centesimo)
+        for rate in [4u32, 5, 10, 22] {
+            for cents in (1..40_000i64).step_by(7) {
+                let price = Decimal::new(cents, 2);
+                let mut doc = Document::new(DocKind::RetailSale);
+                doc.prices_include_vat = true;
+                doc.lines.push(line(dec!(1), price, "", vat(Decimal::from(rate), None)));
+                let t = compute(&doc).unwrap();
+                assert_eq!(t.total, price, "{} al {}%", price, rate);
+                assert!((pct_of(t.taxable, Decimal::from(rate)) - t.tax).abs() < dec!(0.01), "{} al {}%", price, rate);
+            }
+        }
+        // i documenti registrati prima conservano il loro centesimo: chi li rilegge, anche
+        // dall'archivio (dove il dato non c'è), trova lo stesso totale di allora
+        let mut doc = Document::new(DocKind::Invoice);
+        doc.prices_include_vat = true;
+        doc.lines.push(line(dec!(3), dec!(9.99), "", vat(dec!(22), None)));
+        let mut json = serde_json::to_value(&doc).unwrap();
+        assert_eq!(json["exact_gross"], serde_json::Value::Bool(true));
+        json.as_object_mut().unwrap().remove("exact_gross");
+        let old: Document = serde_json::from_value(json).unwrap();
+        assert!(!old.exact_gross && !serde_json::to_string(&old).unwrap().contains("exact_gross"));
+        let t = compute(&old).unwrap();
+        assert_eq!((t.taxable, t.tax, t.total), (dec!(24.57), dec!(5.41), dec!(29.98)));
+        // da un altro programma si tiene l'arrotondamento che dà il suo totale
+        for (total, exact) in [(dec!(29.98), false), (dec!(29.97), true), (dec!(0), true), (dec!(31), true)] {
+            let mut d = doc.clone();
+            fit_gross_rounding(&mut d, total);
+            assert_eq!(d.exact_gross, exact, "{}", total);
+        }
+        // con la cassa previdenziale il contributo si aggiunge ai prezzi: si calcola come prima
+        doc.pension_fund = Some(PensionFund { rate: dec!(4), vat: vat(dec!(22), None), ..Default::default() });
+        doc.lines[0].pension_fund = true;
+        let with_fund = compute(&doc).unwrap();
+        doc.exact_gross = false;
+        assert_eq!(with_fund, compute(&doc).unwrap());
     }
 
     #[test]

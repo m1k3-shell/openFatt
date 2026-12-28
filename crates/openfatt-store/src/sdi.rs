@@ -17,7 +17,7 @@
 use chrono::NaiveDate;
 use rusqlite::params;
 
-use crate::{date_from_sql, now_sql, EInvoice, EInvoiceStatus, Result, Store};
+use crate::{date_from_sql, now_sql, EInvoiceInfo, EInvoiceStatus, Result, Store};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SdiAction {
@@ -91,7 +91,7 @@ impl Store {
     }
 
     /// La fattura è già stata stornata da una nota di credito emessa che la cita.
-    fn credited(&self, e: &EInvoice) -> Result<bool> {
+    fn credited(&self, e: &EInvoiceInfo) -> Result<bool> {
         let Some(doc_id) = e.document_id else { return Ok(false) };
         let d = self.document(doc_id)?;
         let number = d.number_label();
@@ -107,7 +107,11 @@ impl Store {
     /// Fatture elettroniche inviate che richiedono un'azione o sono in attesa di un esito.
     pub fn sdi_tasks(&self, today: NaiveDate) -> Result<Vec<SdiTask>> {
         let mut out = Vec::new();
-        let list = self.einvoices(crate::Direction::Out, "", None)?;
+        use EInvoiceStatus::*;
+        // delle consegnate interessano solo quelle alla PA che aspettano una risposta: dopo
+        // qualche mese non c'è più niente da aspettare
+        let mut list = self.einvoices_in(crate::Direction::Out, &[ToSend, Sent, Rejected, NotDelivered, Refused], None)?;
+        list.extend(self.einvoices_in(crate::Direction::Out, &[Delivered], Some(today - chrono::Duration::days(120)))?.into_iter().filter(|e| e.is_pa()));
         for e in list {
             let created = date_from_sql(&e.created_at);
             let sent = e.sent_at.as_deref().map(date_from_sql).unwrap_or(created);
@@ -127,9 +131,21 @@ impl Store {
             };
             let task = match e.status {
                 EInvoiceStatus::ToSend if e.doc_type == "TD24" || e.doc_type == "TD25" => {
-                    use chrono::Datelike;
-                    let (y, m) = if doc_date.month() == 12 { (doc_date.year() + 1, 1) } else { (doc_date.year(), doc_date.month() + 1) };
-                    Some(base(created, NaiveDate::from_ymd_opt(y, m, 15), SdiAction::Send, "Fattura differita: da trasmettere entro il 15 del mese successivo".into()))
+                    use chrono::{Datelike, Duration, Months};
+                    // il termine parte dalle consegne, non dalla data della fattura: quella del
+                    // 10 gennaio per i DDT di dicembre scade il 15 gennaio
+                    let delivery = e.document_id.map(|id| self.last_delivery(id)).transpose()?.flatten().filter(|d| *d <= doc_date);
+                    let next = delivery.unwrap_or(doc_date).with_day(1).unwrap_or(doc_date) + Months::new(1);
+                    let (deadline, term) = if e.doc_type == "TD25" {
+                        (next + Months::new(1) - Duration::days(1), "la fine del mese successivo")
+                    } else {
+                        (next + Duration::days(14), "il 15 del mese successivo")
+                    };
+                    let what = match delivery {
+                        Some(d) => format!("Fattura differita, ultima consegna il {}: da trasmettere entro {}", d.format("%d/%m/%Y"), term),
+                        None => format!("Fattura differita: da trasmettere entro {}", term),
+                    };
+                    Some(base(created, Some(deadline), SdiAction::Send, what))
                 }
                 EInvoiceStatus::ToSend => Some(base(created, Some(doc_date + chrono::Duration::days(12)), SdiAction::Send, "Fattura immediata: da trasmettere entro 12 giorni dalla data dell'operazione".into())),
                 EInvoiceStatus::Sent if (today - sent).num_days() > 5 => Some(base(sent, None, SdiAction::CheckMailbox, format!("Inviata il {} e nessun esito dopo {} giorni: scaricare la posta PEC o controllare la ricevuta di consegna", sent.format("%d/%m/%Y"), (today - sent).num_days()))),
@@ -186,7 +202,10 @@ mod tests {
 
     fn sample(kind: &str, file: &str) -> String {
         let p = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("../../specs/notifiche/IT01234567890_11111_{}_001.xml", kind));
-        std::fs::read_to_string(p).expect("esempi ufficiali delle notifiche in specs/notifiche").replace("IT01234567890_11111.xml.p7m", file)
+        let xml = std::fs::read_to_string(p).expect("esempi ufficiali delle notifiche in specs/notifiche").replace("IT01234567890_11111.xml.p7m", file);
+        // ricevuta oggi, come la fattura: quelle di anni prima sarebbero di un altro file
+        let today = crate::now().format("%Y-%m-%d").to_string();
+        ["2013-06-06", "2014-04-01"].iter().fold(xml, |x, day| x.replace(day, &today))
     }
 
     fn notify(s: &Store, kind: &str, file: &str, n: u32, edit: impl Fn(String) -> String) {
@@ -214,7 +233,7 @@ mod tests {
         Env { s, company, v, b2b, pa }
     }
 
-    fn send(e: &Env, p: &Party, n: &str) -> (Document, EInvoice) {
+    fn send(e: &Env, p: &Party, n: &str) -> (Document, crate::EInvoice) {
         let mut doc = Document::new(DocKind::Invoice);
         doc.date = chrono::Local::now().date_naive();
         doc.party_id = Some(p.id);
@@ -344,7 +363,7 @@ mod tests {
         use crate::{stamp_schedule, StampQuarter};
         // calendario: soglie di 5.000 euro e spostamento al lunedì
         let q = |a: [i64; 4]| -> [StampQuarter; 4] { std::array::from_fn(|i| StampQuarter { quarter: i as u32 + 1, count: 1, amount: rust_decimal::Decimal::from(a[i]) }) };
-        let plan = |a| stamp_schedule(2026, &q(a)).into_iter().map(|(m, due, qs)| (m, due, qs)).collect::<Vec<_>>();
+        let plan = |a| stamp_schedule(2026, &q(a));
         // importi piccoli: primo e secondo trimestre con il terzo, al 30/11/2026 (lunedì)
         assert_eq!(plan([100, 200, 300, 400]), vec![(9, d(2026, 11, 30), vec![1, 2, 3]), (12, d(2027, 3, 1), vec![4])], "28/2/2027 è domenica: 1° marzo");
         // primo trimestre sotto soglia ma insieme al secondo sopra: al 30/9
@@ -466,5 +485,33 @@ mod tests {
         // periodo senza fatture: errore chiaro
         assert!(e.s.accountant_package(d(2020, 1, 1), d(2020, 1, 31), false).is_err());
         assert!(e.s.accountant_package(today, today - chrono::Duration::days(1), false).is_err());
+    }
+
+    /// Il nome di una fattura ricevuta lo sceglie chi la manda: nei pacchetti ne resta solo
+    /// l'ultima parte, così aprendoli nessun file finisce fuori dalla sua cartella.
+    #[test]
+    fn nomi_scelti_da_altri_nei_pacchetti() {
+        let e = env();
+        let today = chrono::Local::now().date_naive();
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../specs/esempi/IT01234567890_FPR01.xml");
+        let (f, xml) = openfatt_fatturapa::read_any(&std::fs::read(&path).expect("esempio ufficiale FPR01")).unwrap();
+        e.s.import_incoming(r"..\..\avvio/../fuori.xml", &xml, None, &f, "321").unwrap().unwrap();
+        let names = |zip: &[u8]| -> Vec<String> {
+            let z = zip::ZipArchive::new(std::io::Cursor::new(zip.to_vec())).unwrap();
+            let n = z.file_names().map(|n| n.unwrap().into_owned()).collect();
+            n
+        };
+        let accountant = names(&e.s.accountant_package(today - chrono::Duration::days(1), today, false).unwrap().zip);
+        assert!(accountant.iter().any(|n| n == "ricevute/fuori.xml"), "{:?}", accountant);
+        let year = chrono::Datelike::year(&f.bodies[0].dati_generali.documento.data.unwrap());
+        let zip = e.s.conservation_package(year).unwrap().zip;
+        let kept = names(&zip);
+        assert!(kept.iter().any(|n| n.ends_with("/fuori.xml")), "{:?}", kept);
+        for n in accountant.iter().chain(&kept) {
+            assert!(!n.contains("..") && !n.contains('\\') && !n.starts_with('/'), "{}", n);
+        }
+        // l'indice e i file del pacchetto continuano a corrispondere
+        let check = crate::verify_conservation_package(&zip).unwrap();
+        assert!(check.problems.is_empty() && check.files > 0 && check.ok == check.files, "{:?}", check);
     }
 }

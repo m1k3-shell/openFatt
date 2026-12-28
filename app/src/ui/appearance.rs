@@ -10,7 +10,7 @@ use eframe::egui::{self, Color32, RichText, Sense, Vec2};
 use serde::{Deserialize, Serialize};
 
 use super::theme::{self, icon, Section};
-use super::{Ctx, Nav};
+use super::{dark, Ctx, Nav};
 
 const PREF: &str = "aspetto";
 
@@ -170,7 +170,6 @@ pub fn window(ctx: &egui::Context, cx: &mut Ctx, st: &mut State) {
     crate::ui::theme::window(format!("{}  Aspetto dell'interfaccia", icon::PALETTE))
         .id(egui::Id::new("finestra_aspetto"))
         .open(&mut open)
-        .collapsible(false)
         .default_width(760.0)
         .default_height(620.0)
         .default_pos(ctx.screen_rect().center())
@@ -179,10 +178,12 @@ pub fn window(ctx: &egui::Context, cx: &mut Ctx, st: &mut State) {
             ui.label(theme::muted("Le scelte valgono per il tuo utente e si salvano nell'archivio: le ritrovi su ogni computer che lo apre."));
             ui.add_space(6.0);
             egui::ScrollArea::vertical().max_height(ctx.screen_rect().height() * 0.7).show(ui, |ui| {
-                ui.columns(2, |c| {
+                theme::columns(ui, 2, |c| {
                     let left = egui::Layout::top_down(egui::Align::Min);
                     changed |= c[0].with_layout(left, |ui| colors(ui, &mut st.prefs)).inner;
                     c[1].with_layout(left, |ui| {
+                        look(ui, cx);
+                        ui.add_space(14.0);
                         changed |= dock(ui, &mut st.prefs);
                         ui.add_space(14.0);
                         windows(ui, cx);
@@ -242,7 +243,7 @@ fn colors(ui: &mut egui::Ui, p: &mut Prefs) -> bool {
             // selettore non deve tornare indietro mentre si trascina verso un colore chiaro
             let raw = p.color(s).unwrap_or(s.default_main());
             let mut rgb = [raw.r(), raw.g(), raw.b()];
-            if ui.color_edit_button_srgb(&mut rgb).on_hover_text("Scegli un colore qualsiasi").changed() {
+            if super::colors::button(ui, &mut rgb).on_hover_text("Scegli un colore qualsiasi").changed() {
                 p.set_color(s, Some(Color32::from_rgb(rgb[0], rgb[1], rgb[2])));
                 changed = true;
             }
@@ -252,19 +253,22 @@ fn colors(ui: &mut egui::Ui, p: &mut Prefs) -> bool {
                 ui.memory_mut(|m| m.toggle_popup(id));
             }
             egui::popup_below_widget(ui, id, &resp, egui::PopupCloseBehavior::CloseOnClick, |ui| {
-                ui.set_min_width(190.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::splat(4.0);
-                    for (r, g, b) in SWATCHES {
-                        let c = Color32::from_rgb(r, g, b);
-                        let (rr, resp) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
-                        ui.painter().circle_filled(rr.center(), 10.0, c);
-                        if resp.clicked() {
-                            p.set_color(s, Some(c));
-                            changed = true;
-                        }
+                // campioni attaccati: nel tema scuro restano con i colori veri tutti insieme
+                let (all, _) = ui.allocate_exact_size(Vec2::new(192.0, 60.0), Sense::hover());
+                dark::keep(ui, all, 0.0);
+                for (n, (r, g, b)) in SWATCHES.into_iter().enumerate() {
+                    let c = Color32::from_rgb(r, g, b);
+                    let cell = egui::Rect::from_min_size(all.min + Vec2::new((n % 6) as f32 * 32.0, (n / 6) as f32 * 30.0), Vec2::new(32.0, 30.0));
+                    let resp = ui.interact(cell, ui.id().with(("campione", n)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+                    ui.painter().rect_filled(cell, 0, c);
+                    if c == cur || resp.hovered() {
+                        ui.painter().rect_stroke(cell.shrink(1.0), 0, egui::Stroke::new(2.0_f32, Color32::WHITE), egui::StrokeKind::Inside);
                     }
-                });
+                    if resp.clicked() {
+                        p.set_color(s, Some(c));
+                        changed = true;
+                    }
+                }
             });
             if custom && ui.add(egui::Button::new(RichText::new("Predefinito").size(12.0).color(theme::MUTED)).frame(false)).on_hover_text("Torna al colore originale della sezione").clicked() {
                 p.set_color(s, None);
@@ -318,6 +322,24 @@ fn dock(ui: &mut egui::Ui, p: &mut Prefs) -> bool {
         p.dock = items;
     }
     changed
+}
+
+/// Tema chiaro o scuro.
+fn look(ui: &mut egui::Ui, cx: &mut Ctx) {
+    heading(ui, icon::MOON, "Tema");
+    ui.label(RichText::new("Lo scuro riposa gli occhi la sera e in ambienti poco illuminati; stampe e PDF non cambiano. Vale per questo computer.").size(12.5).color(theme::MUTED));
+    ui.add_space(6.0);
+    let now = dark::chosen(ui.ctx());
+    ui.horizontal(|ui| {
+        for (l, name) in dark::Look::ALL {
+            if ui.selectable_label(now == l, name).clicked() && now != l {
+                cx.nav.push(Nav::Look(l));
+            }
+        }
+    });
+    if dark::failed() {
+        ui.label(RichText::new("La scheda grafica di questo computer non lo permette: il programma resta chiaro.").size(12.5).color(theme::WARNING));
+    }
 }
 
 fn windows(ui: &mut egui::Ui, cx: &mut Ctx) {

@@ -1,6 +1,6 @@
 //! Estratti conto per la riconciliazione: ISO 20022 camt.053 (BankToCustomerStatement, lo
-//! standard pubblico usato anche nel circuito CBI per la rendicontazione dei movimenti) e
-//! CSV esportati dall'home banking (data, descrizione, importo o dare/avere).
+//! standard pubblico usato anche nel circuito CBI per la rendicontazione dei movimenti). I file
+//! dell'home banking (CSV, Excel) si leggono in `movements`.
 //!
 //! Il camt si legge per nome degli elementi, così vanno bene tutte le versioni
 //! (001.02 ... 001.08) e la camt.054 (avvisi di accredito e addebito), che ha le stesse
@@ -21,6 +21,9 @@ pub struct StatementLine {
     pub counterparty: String,
     /// Causale (informazioni di rimessa).
     pub remittance: String,
+    /// Altro testo della riga (colonne in più dell'home banking): serve a riconoscere cliente e
+    /// documento, non fa parte della chiave.
+    pub details: String,
     /// Riferimento della banca o end-to-end (CRO/TRN).
     pub reference: String,
 }
@@ -143,106 +146,17 @@ pub fn parse_camt(xml: &str) -> Result<Statement, String> {
                 counterparty,
                 remittance: remittance.into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" "),
                 reference,
+                ..Default::default()
             });
         }
     }
     Ok(out)
 }
 
-fn parse_it_amount(s: &str) -> Option<Decimal> {
-    let s = s.trim().trim_start_matches('€').trim().replace(' ', "");
-    if s.is_empty() {
-        return None;
-    }
-    // 1.234,56 oppure 1234.56
-    let s = if s.contains(',') { s.replace('.', "").replace(',', ".") } else { s };
-    Decimal::from_str(&s).ok()
-}
-
-fn parse_it_date(s: &str) -> Option<NaiveDate> {
-    let s = s.trim();
-    for f in ["%d/%m/%Y", "%Y-%m-%d", "%d-%m-%Y", "%d.%m.%Y", "%d/%m/%y"] {
-        if let Ok(d) = NaiveDate::parse_from_str(s, f) {
-            return Some(d);
-        }
-    }
-    None
-}
-
-fn split_csv(line: &str, sep: char) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut quoted = false;
-    let mut chars = line.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '"' if quoted && chars.peek() == Some(&'"') => {
-                cur.push('"');
-                chars.next();
-            }
-            '"' => quoted = !quoted,
-            c if c == sep && !quoted => out.push(std::mem::take(&mut cur)),
-            c => cur.push(c),
-        }
-    }
-    out.push(cur);
-    out.into_iter().map(|s| s.trim().to_string()).collect()
-}
-
-/// Legge un CSV di movimenti: riconosce le colonne dall'intestazione (data contabile/valuta,
-/// descrizione/causale, importo oppure dare/avere o entrate/uscite).
-pub fn parse_csv(text: &str) -> Result<Statement, String> {
-    let text = text.trim_start_matches('\u{feff}');
-    let mut lines = text.lines().filter(|l| !l.trim().is_empty());
-    let header = lines.next().ok_or("File vuoto")?;
-    let sep = [';', '\t', ','].into_iter().max_by_key(|c| header.matches(*c).count()).unwrap_or(';');
-    let h: Vec<String> = split_csv(header, sep).into_iter().map(|s| s.to_lowercase()).collect();
-    let find = |keys: &[&str]| h.iter().position(|c| keys.iter().any(|k| c.contains(k)));
-    let date_col = find(&["data contab", "data oper", "data reg", "data"]).ok_or("Colonna della data non trovata")?;
-    let value_col = find(&["valuta"]).filter(|c| *c != date_col);
-    let desc_col = find(&["descriz", "causale", "dettagli", "operazione"]);
-    let amount_col = find(&["importo", "amount"]);
-    let out_col = find(&["dare", "uscit", "addebit"]);
-    let in_col = find(&["avere", "entrat", "accredit"]);
-    if amount_col.is_none() && out_col.is_none() && in_col.is_none() {
-        return Err("Colonna dell'importo non trovata (importo, oppure dare/avere)".into());
-    }
-    let mut st = Statement::default();
-    for l in lines {
-        let c = split_csv(l, sep);
-        let get = |i: Option<usize>| i.and_then(|i| c.get(i)).map(|s| s.as_str()).unwrap_or("");
-        let Some(date) = parse_it_date(get(Some(date_col))) else { continue };
-        let amount = match amount_col.and_then(|i| parse_it_amount(get(Some(i)))) {
-            Some(a) => a,
-            None => {
-                let inn = parse_it_amount(get(in_col)).unwrap_or_default().abs();
-                let out = parse_it_amount(get(out_col)).unwrap_or_default().abs();
-                inn - out
-            }
-        };
-        if amount.is_zero() {
-            continue;
-        }
-        st.lines.push(StatementLine { date, value_date: parse_it_date(get(value_col)), amount, currency: "EUR".into(), counterparty: String::new(), remittance: get(desc_col).to_string(), reference: String::new() });
-    }
-    if st.lines.is_empty() {
-        return Err("Nessun movimento riconosciuto nel file".into());
-    }
-    Ok(st)
-}
-
-/// Legge un estratto conto camt (XML) o CSV.
-pub fn parse_statement(content: &str) -> Result<Statement, String> {
-    if content.trim_start_matches('\u{feff}').trim_start().starts_with('<') {
-        parse_camt(content)
-    } else {
-        parse_csv(content)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::movements::parse_statement;
     use rust_decimal_macros::dec;
 
     pub const CAMT: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -300,23 +214,5 @@ mod tests {
         // chiave stabile e diversa per righe diverse
         assert_eq!(a.key(), parse_statement(CAMT).unwrap().lines[0].key());
         assert_ne!(a.key(), s.lines[1].key());
-    }
-
-    #[test]
-    fn csv_con_dare_avere_o_importo() {
-        let a = "Data contabile;Data valuta;Descrizione;Dare;Avere\n10/11/2026;10/11/2026;\"Bonifico da Rossi; fattura 42\";;610,00\n30/11/2026;30/11/2026;Commissioni;2,50;\n";
-        let s = parse_statement(a).unwrap();
-        assert_eq!(s.lines.len(), 2);
-        assert_eq!(s.lines[0].amount, dec!(610.00));
-        assert_eq!(s.lines[0].remittance, "Bonifico da Rossi; fattura 42");
-        assert_eq!(s.lines[1].amount, dec!(-2.50));
-        let b = "data,descrizione,importo
-2026-11-10,Incasso,\"1.234,56\"
-";
-        assert_eq!(parse_statement(b).unwrap().lines[0].amount, dec!(1234.56));
-        let c = "Data;Operazione;Importo\n10/11/2026;Incasso POS;-1.234,56\n";
-        assert_eq!(parse_statement(c).unwrap().lines[0].amount, dec!(-1234.56));
-        assert!(parse_statement("nulla").is_err());
-        assert!(parse_statement("<x/>").is_err());
     }
 }

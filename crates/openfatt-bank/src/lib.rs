@@ -1,13 +1,18 @@
 //! File da caricare nell'home banking:
 //! - Ri.Ba.: tracciato CBI a record fissi di 120 caratteri (`riba`);
 //! - addebiti diretti SEPA (SDD Core e B2B): XML CBI `CBISDDReqLogMsg.00.01.01` (`sepa`);
-//! - bonifici SEPA (SCT): XML CBI `CBIPaymentRequest.00.04.01` (`sepa`).
+//! - bonifici SEPA (SCT): XML CBI `CBIPaymentRequest.00.04.01` (`sepa`);
+//! - bonifici da inquadrare con il telefono: testo del codice QR EPC069-12 (`epc`).
+//!
+//! Dalla banca: estratti conto camt.053 (`camt`) e liste movimenti in CSV o Excel (`movements`).
 //!
 //! Fonti: standard CBI pubblici (schemi XSD in `specs/cbi`) e regolamento SEPA dell'EPC.
 //! Le funzioni sono pure: ricevono i dati già raccolti e restituiscono il testo del file,
 //! oppure l'elenco dei problemi da correggere (nessun file parziale).
 
 pub mod camt;
+pub mod epc;
+pub mod movements;
 pub mod riba;
 pub mod sepa;
 
@@ -74,7 +79,7 @@ pub fn creditor_id_valid(id: &str) -> bool {
 /// lunghezza massima `max`.
 pub fn sepa_text(s: &str, max: usize) -> String {
     let mut out = String::new();
-    for c in s.chars() {
+    for c in openfatt_core::translit::compose(s).chars() {
         let mapped = deaccent(c);
         for m in mapped.chars() {
             let ok = m.is_ascii_alphanumeric() || "/-?:().,'+ ".contains(m);
@@ -88,7 +93,7 @@ pub fn sepa_text(s: &str, max: usize) -> String {
 /// Testo per i record RiBa: maiuscolo, senza accenti, solo caratteri stampabili ASCII.
 pub fn riba_text(s: &str) -> String {
     let mut out = String::new();
-    for c in s.chars() {
+    for c in openfatt_core::translit::compose(s).chars() {
         for m in deaccent(c).chars() {
             out.push(if m.is_ascii_graphic() || m == ' ' { m.to_ascii_uppercase() } else { ' ' });
         }
@@ -96,6 +101,7 @@ pub fn riba_text(s: &str) -> String {
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Lettera senza accento; quelle di altre lingue con la più vicina ("Ł" → "L").
 fn deaccent(c: char) -> String {
     let m = match c {
         'à' | 'á' | 'â' | 'ä' | 'ã' | 'å' => "a",
@@ -115,9 +121,18 @@ fn deaccent(c: char) -> String {
         'ß' => "ss",
         '’' | '‘' | '`' | '´' => "'",
         '“' | '”' | '"' => "",
-        '–' | '—' => "-",
-        '€' => "EUR",
-        _ => return c.to_string(),
+        'Æ' => "AE",
+        'æ' => "ae",
+        'Ø' => "O",
+        'ø' => "o",
+        'Ý' => "Y",
+        'ý' | 'ÿ' => "y",
+        'Ð' => "D",
+        'ð' => "d",
+        '°' | 'º' => "o",
+        'ª' => "a",
+        '×' => "x",
+        _ => return openfatt_core::translit::near_latin(c).map(|s| s.to_string()).unwrap_or_else(|| c.to_string()),
     };
     m.to_string()
 }

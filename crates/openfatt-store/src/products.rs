@@ -49,7 +49,7 @@ impl ScanHit {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct StockRow {
     pub product: Product,
     pub stock: Decimal,
@@ -110,18 +110,28 @@ impl Store {
 
     /// Come `products`, ma al massimo `limit` articoli: per le ricerche mentre si scrive.
     /// Con molti articoli i codici che iniziano con il testo cercato vengono prima.
+    /// La ricerca guarda codice, descrizione, categoria e codice a barre; se lì non c'è niente,
+    /// anche codici dei fornitori, produttore, ubicazione e note.
     pub fn products_page(&self, search: &str, include_inactive: bool, limit: usize) -> Result<Vec<Product>> {
-        let like = format!("%{}%", search.trim());
+        let found = self.products_where(search, include_inactive, limit, "trova(?1, code, description, category) OR barcode = ?1")?;
+        if found.is_empty() && !search.trim().is_empty() {
+            return self.products_where(search, include_inactive, limit, "trova_dati(?1, 'A', data)");
+        }
+        Ok(found)
+    }
+
+    fn products_where(&self, search: &str, include_inactive: bool, limit: usize, test: &str) -> Result<Vec<Product>> {
         let prefix = format!("{}%", search.trim());
         let limit = limit.min(i64::MAX as usize) as i64;
-        let mut st = self.conn().prepare_cached(
+        let mut st = self.conn().prepare_cached(&format!(
             "SELECT id, version, data FROM products
-             WHERE (?1 = '%%' OR code LIKE ?1 OR description LIKE ?1 OR barcode = ?2 OR category LIKE ?1)
-               AND (?3 = 1 OR active = 1)
-             ORDER BY CASE WHEN ?1 <> '%%' AND code LIKE ?5 THEN 0 ELSE 1 END, code COLLATE NOCASE
-             LIMIT ?4",
-        )?;
-        let rows = st.query_map(params![like, search.trim(), include_inactive as i64, limit, prefix], |r| {
+             WHERE (?1 = '' OR {})
+               AND (?2 = 1 OR active = 1)
+             ORDER BY CASE WHEN ?1 <> '' AND code LIKE ?4 THEN 0 ELSE 1 END, code COLLATE NOCASE
+             LIMIT ?3",
+            test
+        ))?;
+        let rows = st.query_map(params![search.trim(), include_inactive as i64, limit, prefix], |r| {
             Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?))
         })?;
         let mut out = Vec::new();
@@ -161,9 +171,19 @@ impl Store {
             .conn()
             .query_row("SELECT product_id, variant FROM product_barcodes WHERE barcode = ?1", [code.trim()], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()?;
-        match row {
-            Some((id, variant)) => Ok(self.product(id)?.map(|p| (p, variant))),
-            None => Ok(None),
+        if let Some((id, variant)) = row {
+            return Ok(self.product(id)?.map(|p| (p, variant)));
+        }
+        // codice scritto a mano: maiuscole e minuscole non contano, se l'articolo è uno solo
+        let ids: Vec<i64> = {
+            let conn = self.conn();
+            let mut st = conn.prepare_cached("SELECT id FROM products WHERE code = ?1 COLLATE NOCASE LIMIT 2")?;
+            let ids = st.query_map([code.trim()], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+            ids
+        };
+        match ids[..] {
+            [id] => Ok(self.product(id)?.map(|p| (p, String::new()))),
+            _ => Ok(None),
         }
     }
 
@@ -251,11 +271,15 @@ impl Store {
         for id in ids {
             if let Some(mut p) = self.product(*id)? {
                 f(&mut p);
-                self.save_product(&p)?;
+                // con molti articoli si dice quale ha fermato la modifica
+                self.save_product(&p).map_err(|e| match e {
+                    StoreError::Invalid(t) => StoreError::Invalid(format!("{} {}: {}. Nessun articolo è stato modificato", p.code, p.description, t)),
+                    e => e,
+                })?;
                 n += 1;
             }
         }
-        self.audit("product", 0, "bulk_update", &format!("{} articoli", n))?;
+        self.audit("product", 0, "bulk_update", &openfatt_core::count(n, "articolo", "articoli"))?;
         tx.commit()?;
         Ok(n)
     }
@@ -303,11 +327,19 @@ impl Store {
                 return Err(StoreError::Invalid(format!("Il codice a barre {} è già usato da {} {}", p.barcode, o.code, o.description)));
             }
         }
-        if p.code.is_empty() {
-            p.code = format!("ART{:05}", self.next_counter("product_code")?);
-        }
         if p.description.trim().is_empty() {
             return Err(StoreError::Invalid("La descrizione dell'articolo è obbligatoria".into()));
+        }
+        // "Vini >  Rossi > " diventa "Vini > Rossi"
+        p.category = p.category.split('>').map(|c| c.trim()).filter(|c| !c.is_empty()).collect::<Vec<_>>().join(" > ");
+        let tx = self.begin()?;
+        while p.code.is_empty() {
+            // un codice già scritto a mano (o importato) si salta
+            let code = format!("ART{:05}", self.next_counter("product_code")?);
+            let used: i64 = self.conn().query_row("SELECT COUNT(*) FROM products WHERE code = ?1 COLLATE NOCASE", [&code], |r| r.get(0))?;
+            if used == 0 {
+                p.code = code;
+            }
         }
         p.other_suppliers.retain(|s| s.supplier_id != 0 && Some(s.supplier_id) != p.supplier_id);
         if p.is_service {
@@ -332,20 +364,20 @@ impl Store {
             }
         }
         let data = serde_json::to_string(&p)?;
+        let taken = |e: rusqlite::Error, code: &str| match e {
+            rusqlite::Error::SqliteFailure(f, _) if f.code == rusqlite::ErrorCode::ConstraintViolation => StoreError::Invalid(format!("Esiste già un articolo con codice '{}'", code)),
+            other => StoreError::Db(other),
+        };
         if p.id == 0 {
+            let id = self.new_row_id("products")?;
             self.conn()
                 .execute(
-                    "INSERT INTO products(code, description, barcode, category, active, version, data, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?7)",
-                    params![p.code, p.description, p.barcode, p.category, p.active as i64, data, now_sql()],
+                    "INSERT INTO products(code, description, barcode, category, active, version, data, updated_at, id)
+                     VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?7, ?8)",
+                    params![p.code, p.description, p.barcode, p.category, p.active as i64, data, now_sql(), id],
                 )
-                .map_err(|e| match e {
-                    rusqlite::Error::SqliteFailure(f, _) if f.code == rusqlite::ErrorCode::ConstraintViolation => {
-                        StoreError::Invalid(format!("Esiste già un articolo con codice '{}'", p.code))
-                    }
-                    other => StoreError::Db(other),
-                })?;
-            p.id = self.conn().last_insert_rowid();
+                .map_err(|e| taken(e, &p.code))?;
+            p.id = id;
             p.version = 1;
             self.write_variant_barcodes(&p)?;
             self.audit("product", p.id, "insert", &p.code)?;
@@ -354,7 +386,8 @@ impl Store {
                 "UPDATE products SET code=?1, description=?2, barcode=?3, category=?4, active=?5, version=version+1, data=?6, updated_at=?7
                  WHERE id=?8 AND version=?9",
                 params![p.code, p.description, p.barcode, p.category, p.active as i64, data, now_sql(), p.id, p.version],
-            )?;
+            )
+            .map_err(|e| taken(e, &p.code))?;
             if n == 0 {
                 return Err(StoreError::Conflict(format!("L'articolo '{}' è stato modificato altrove: ricaricare", p.code)));
             }
@@ -362,11 +395,15 @@ impl Store {
             self.write_variant_barcodes(&p)?;
             self.audit("product", p.id, "update", &p.code)?;
         }
+        tx.commit()?;
         Ok(p)
     }
 
+    /// Elimina un articolo mai usato (resta nel cestino).
     pub fn delete_product(&self, id: i64) -> Result<()> {
         let _g = self.need(crate::Area::Registry)?;
+        let p = self.product(id)?.ok_or_else(|| StoreError::NotFound("articolo".into()))?;
+        let tx = self.begin()?;
         let used: i64 = self.conn().query_row(
             "SELECT (SELECT COUNT(*) FROM doc_lines WHERE product_id = ?1) + (SELECT COUNT(*) FROM stock_moves WHERE product_id = ?1)",
             [id],
@@ -375,10 +412,25 @@ impl Store {
         if used > 0 {
             return Err(StoreError::Invalid("L'articolo ha movimenti o righe di documento: si può solo disattivare".into()));
         }
+        let kit: Option<String> = self
+            .conn()
+            .query_row(
+                "SELECT p.code FROM products p, json_each(p.data, '$.components') j WHERE json_extract(j.value, '$.product_id') = ?1 AND p.id <> ?1 ORDER BY p.code LIMIT 1",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(code) = kit {
+            return Err(StoreError::Invalid(format!("L'articolo è un componente di {}: toglierlo prima da lì, oppure disattivarlo", code)));
+        }
+        let counted: i64 = self.conn().query_row("SELECT COUNT(*) FROM inventory_lines WHERE product_id = ?1", [id], |r| r.get(0))?;
+        if counted > 0 {
+            return Err(StoreError::Invalid("L'articolo è in un inventario: si può solo disattivare".into()));
+        }
+        self.trash_product(&p)?;
         self.conn().execute("DELETE FROM products WHERE id = ?1", [id])?;
-        self.drop_pinned_notes("product", id)?;
-        self.audit("product", id, "delete", "")?;
-        Ok(())
+        self.audit("product", id, "delete", &p.code)?;
+        tx.commit()
     }
 
     // ------------------------------------------------------------------
@@ -400,7 +452,7 @@ impl Store {
         self.stock_map()
     }
 
-    fn stock_map(&self) -> Result<HashMap<i64, Decimal>> {
+    pub(crate) fn stock_map(&self) -> Result<HashMap<i64, Decimal>> {
         let mut st = self.conn().prepare("SELECT product_id, qty FROM stock_moves")?;
         let rows = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
         let mut m: HashMap<i64, Decimal> = HashMap::new();
@@ -526,6 +578,33 @@ impl Store {
     }
 
     pub fn stock_report(&self, search: &str, warehouse: Option<&str>) -> Result<Vec<StockRow>> {
+        self.stock_rows(self.products(search, false)?, warehouse)
+    }
+
+    /// Come `stock_report`, ma solo gli articoli che hanno una scorta minima: la scrivania e le
+    /// proposte di riordino non rileggono tutte le schede.
+    pub fn stock_with_minimum(&self) -> Result<Vec<StockRow>> {
+        let list = {
+            // il confronto sul testo lascia passare qualche articolo in più, mai uno in meno
+            let mut st = self.conn().prepare_cached("SELECT id, version, data FROM products WHERE active = 1 AND instr(data, '\"min_stock\":\"0\"') = 0 ORDER BY code COLLATE NOCASE")?;
+            let rows = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?)))?;
+            let mut list = Vec::new();
+            for row in rows {
+                let (id, version, data) = row?;
+                let mut p: Product = serde_json::from_str(&data)?;
+                if p.min_stock.is_zero() {
+                    continue;
+                }
+                p.id = id;
+                p.version = version;
+                list.push(p);
+            }
+            list
+        };
+        self.stock_rows(list, None)
+    }
+
+    fn stock_rows(&self, products: Vec<Product>, warehouse: Option<&str>) -> Result<Vec<StockRow>> {
         let stock = match warehouse {
             None => self.stock_map()?,
             Some(w) => {
@@ -542,7 +621,7 @@ impl Store {
         let ordered = self.open_orders("ORC", None)?;
         let incoming = self.open_orders("ORF", None)?;
         let mut out = Vec::new();
-        for p in self.products(search, false)? {
+        for p in products {
             if !p.manage_stock {
                 continue;
             }
@@ -655,7 +734,7 @@ impl Store {
         let tx = self.begin()?;
         let moves = self.post_tracked_move(&product, m.clone(), &serials, 0)?;
         let first = moves.first().map(|x| x.id).unwrap_or(0);
-        self.audit("stock", first, "manual", &format!("articolo {} qta {} magazzino {}", m.product_id, m.qty, m.warehouse))?;
+        self.audit("stock", first, "manual", &format!("{}: quantità {}, magazzino {}", product.code, openfatt_core::money::fmt_it_trim(m.qty, 0, 4), m.warehouse))?;
         tx.commit()?;
         Ok(first)
     }

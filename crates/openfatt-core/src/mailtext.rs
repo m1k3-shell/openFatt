@@ -31,6 +31,8 @@ pub struct MailTemplates {
     pub document: MailTemplate,
     pub reminders: [MailTemplate; 3],
     pub communication: MailTemplate,
+    /// Invio dell'estratto conto.
+    pub statement: MailTemplate,
     /// Giorni di tolleranza dopo la scadenza prima di proporre il sollecito.
     pub grace_days: u32,
     /// Giorni minimi tra due solleciti allo stesso cliente.
@@ -59,6 +61,10 @@ impl Default for MailTemplates {
                 ),
             ],
             communication: MailTemplate::new("Comunicazione da {azienda}", "Gentile {cliente},\n\n\n\nCordiali saluti\n{firma}"),
+            statement: MailTemplate::new(
+                "Estratto conto {periodo} - {azienda}",
+                "Gentile {cliente},\n\nin allegato trova l'estratto conto {periodo}.\nSaldo alla data: € {saldo}{scaduto}\n{invito}\nRestiamo a disposizione per verificare eventuali differenze con la Sua contabilità.\n\nCordiali saluti\n{firma}",
+            ),
             grace_days: 5,
             min_days_between: 7,
         }
@@ -109,6 +115,13 @@ pub const REMINDER_PLACEHOLDERS: &[(&str, &str)] = &[
     ("{totale_scaduto}", "somma degli importi scaduti"),
     ("{giorni_ritardo}", "giorni di ritardo della scadenza più vecchia"),
     ("{coordinate}", "«, con bonifico intestato a ..., IBAN ...» se l'IBAN è impostato"),
+];
+
+pub const STATEMENT_PLACEHOLDERS: &[(&str, &str)] = &[
+    ("{periodo}", "es. dal 01/01/2027 al 30/06/2027"),
+    ("{saldo}", "saldo alla fine del periodo"),
+    ("{scaduto}", "«, di cui scaduto € ...» se c'è"),
+    ("{invito}", "invito al pagamento con l'IBAN, se c'è qualcosa di scaduto"),
 ];
 
 /// Sostituisce i segnaposto `{nome}` con i valori indicati.
@@ -217,7 +230,7 @@ pub fn reminder_vars(items: &[OverdueItem], c: &Company, today: NaiveDate) -> Ve
     let mut elenco = String::new();
     for it in items {
         let late = (today - it.due).num_days().max(0);
-        elenco.push_str(&format!("- {}, scaduta il {} ({} giorni): € {}\n", it.doc_label, it.due.format("%d/%m/%Y"), late, fmt_eur(it.residual)));
+        elenco.push_str(&format!("- {}, scaduta il {} ({}): € {}\n", it.doc_label, it.due.format("%d/%m/%Y"), crate::count(late as usize, "giorno", "giorni"), fmt_eur(it.residual)));
     }
     let total: Decimal = items.iter().map(|i| i.residual).sum();
     let oldest = items.iter().map(|i| i.due).min().unwrap_or(today);
@@ -232,6 +245,24 @@ pub fn reminder_vars(items: &[OverdueItem], c: &Company, today: NaiveDate) -> Ve
         ("totale_scaduto", fmt_eur(total)),
         ("giorni_ritardo", (today - oldest).num_days().max(0).to_string()),
         ("coordinate", coordinate),
+    ]
+}
+
+/// Segnaposto per l'estratto conto. `overdue` è lo scaduto alla data.
+pub fn statement_vars(period: &str, balance: Decimal, overdue: Decimal, c: &Company) -> Vec<(&'static str, String)> {
+    let late = overdue > Decimal::ZERO;
+    let invito = if !late {
+        String::new()
+    } else if c.iban.trim().is_empty() {
+        "\nLe saremmo grati se potesse provvedere al pagamento di quanto scaduto.\n".to_string()
+    } else {
+        format!("\nLe saremmo grati se potesse provvedere al pagamento di quanto scaduto con bonifico intestato a {}, IBAN {}.\n", c.display_name(), c.iban.trim())
+    };
+    vec![
+        ("periodo", period.to_string()),
+        ("saldo", fmt_eur(balance)),
+        ("scaduto", if late { format!(", di cui scaduto € {}", fmt_eur(overdue)) } else { String::new() }),
+        ("invito", invito),
     ]
 }
 

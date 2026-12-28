@@ -10,7 +10,7 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
 use super::theme::{self, icon};
-use super::widgets::GRAY;
+use super::widgets::{count, GRAY};
 use super::{Ctx, Nav};
 
 /// Un negozio collegato. Le chiavi segrete stanno nel Gestore credenziali di Windows.
@@ -32,10 +32,20 @@ pub struct ShopSettings {
     pub publish_stock: bool,
     /// Chiave che distingue gli ordini di questo negozio già importati.
     pub link: String,
+    /// Si scaricano solo gli ordini da questo giorno in poi.
+    pub since: Option<chrono::NaiveDate>,
+}
+
+/// Ordini letti dal negozio.
+#[derive(Debug, Default)]
+struct Download {
+    orders: Vec<ShopOrder>,
+    /// Ci si è fermati al numero massimo di pagine: sul negozio ce ne sono altri più vecchi.
+    more: bool,
 }
 
 enum Job {
-    Orders { link: String, name: String, result: Result<Vec<ShopOrder>, String> },
+    Orders { link: String, name: String, result: Result<Download, String> },
     Published { name: String, created: usize, updated: usize, errors: Vec<String> },
     Done,
 }
@@ -57,8 +67,11 @@ const KEYRING: &str = "gestionale-aperto-shop";
 /// più vecchia ancora attiva).
 const SHOPIFY_API: &str = "2026-10";
 /// Ordini letti per pagina, e pagine al massimo per ogni scarico.
-const PAGE: usize = 50;
-const MAX_PAGES: usize = 10;
+const PAGE: usize = 100;
+const MAX_PAGES: usize = 20;
+/// Pagine di fila senza niente di nuovo dopo le quali ci si ferma: un ordine vecchio può
+/// arrivare allo stato giusto (pagato, da evadere) dopo che quelli più recenti sono già qui.
+const QUIET_PAGES: usize = 3;
 
 /// Negozi dell'archivio. Gli archivi della versione con un solo negozio (impostazione
 /// "shop") lo ritrovano come primo dell'elenco, con gli ordini già importati.
@@ -186,74 +199,80 @@ fn default_status(kind: ShopKind) -> &'static str {
     }
 }
 
+/// Legge le pagine degli ordini, dai più recenti, tenendo quelli che non sono già
+/// nell'archivio. `read` dà gli ordini della pagina (da 1) e se dopo ce ne sono altre.
+fn pages(known: &HashSet<String>, read: &mut dyn FnMut(usize) -> Result<(Vec<ShopOrder>, bool), String>) -> Result<Download, String> {
+    let mut out = Download::default();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut quiet = 0;
+    for p in 1..=MAX_PAGES {
+        let (page, more) = read(p)?;
+        let before = out.orders.len();
+        // un ordine nuovo arrivato mentre si legge sposta gli altri di un posto: ne ricompare uno
+        out.orders.extend(page.into_iter().filter(|o| !known.contains(&o.id) && seen.insert(o.id.clone())));
+        quiet = if out.orders.len() > before { 0 } else { quiet + 1 };
+        if !more || quiet >= QUIET_PAGES {
+            return Ok(out);
+        }
+    }
+    out.more = true;
+    Ok(out)
+}
+
 /// Ordini nuovi del negozio (quelli in `known` sono già nell'archivio), dai più recenti.
-/// Si ferma alla prima pagina che non porta niente di nuovo.
-fn download(cfg: &ShopSettings, secret: &str, known: &HashSet<String>) -> Result<Vec<ShopOrder>, String> {
+fn download(cfg: &ShopSettings, secret: &str, known: &HashSet<String>) -> Result<Download, String> {
     let a = agent();
     let (h, v) = auth(&a, cfg, secret)?;
     let get = |url: &str| send(a.get(url).set(h, &v).call());
     let status = if cfg.status.trim().is_empty() { default_status(cfg.kind).to_string() } else { cfg.status.trim().to_string() };
-    let mut out = Vec::new();
-    // aggiunge gli ordini nuovi; false se la pagina non ne aveva (e quindi ci si ferma)
-    let take = |page: Vec<ShopOrder>, out: &mut Vec<ShopOrder>| {
-        let before = out.len();
-        out.extend(page.into_iter().filter(|o| !known.contains(&o.id)));
-        out.len() > before
-    };
+    let since = |template: &str| cfg.since.map(|d| template.replace("DATA", &d.format("%Y-%m-%d").to_string())).unwrap_or_default();
     match cfg.kind {
         ShopKind::WooCommerce => {
-            for p in 1..=MAX_PAGES {
-                let r = get(&format!("{}/wp-json/wc/v3/orders?per_page={}&page={}&status={}", base(cfg), PAGE, p, enc(&status)))?;
-                let pages: usize = r.header("X-WP-TotalPages").and_then(|x| x.trim().parse().ok()).unwrap_or(1);
-                let page = api::parse_woocommerce(&text(r)?)?;
-                let n = page.len();
-                if !take(page, &mut out) || n < PAGE || p >= pages {
-                    break;
-                }
-            }
+            let from = since("&after=DATAT00%3A00%3A00");
+            pages(known, &mut |p| {
+                let r = get(&format!("{}/wp-json/wc/v3/orders?per_page={}&page={}&status={}{}", base(cfg), PAGE, p, enc(&status), from))?;
+                let last: usize = r.header("X-WP-TotalPages").and_then(|x| x.trim().parse().ok()).unwrap_or(1);
+                Ok((api::parse_woocommerce(&text(r)?)?, p < last))
+            })
         }
         ShopKind::Shopify => {
-            let mut url = format!("{}/admin/api/{}/orders.json?status={}&limit=250", base(cfg), SHOPIFY_API, enc(&status));
-            for _ in 0..MAX_PAGES {
+            let mut url = format!("{}/admin/api/{}/orders.json?status={}&limit=250{}", base(cfg), SHOPIFY_API, enc(&status), since("&created_at_min=DATAT00%3A00%3A00"));
+            pages(known, &mut |_| {
                 let r = get(&url)?;
                 let next = r.header("Link").and_then(api::next_link);
-                // l'ordine delle pagine di Shopify non è fissato qui: si leggono tutte
-                take(api::parse_shopify(&text(r)?)?, &mut out);
-                match next {
-                    Some(n) => url = n,
-                    None => break,
-                }
-            }
+                let page = api::parse_shopify(&text(r)?)?;
+                let more = next.is_some();
+                url = next.unwrap_or_default();
+                Ok((page, more))
+            })
         }
         ShopKind::PrestaShop => {
             // senza stato: solo gli ordini validi (pagamento accettato)
-            let filter = if status.is_empty() { "filter%5Bvalid%5D=%5B1%5D".to_string() } else { format!("filter%5Bcurrent_state%5D=%5B{}%5D", enc(&status)) };
-            for p in 0..MAX_PAGES {
-                let xml = text(get(&format!("{}/api/orders?display=full&sort=%5Bid_DESC%5D&limit={},{}&{}", base(cfg), p * PAGE, PAGE, filter))?)?;
+            let mut filter = if status.is_empty() { "filter%5Bvalid%5D=%5B1%5D".to_string() } else { format!("filter%5Bcurrent_state%5D=%5B{}%5D", enc(&status)) };
+            filter.push_str(&since("&date=1&filter%5Bdate_add%5D=%5BDATA,9999-12-31%5D"));
+            pages(known, &mut |p| {
+                let xml = text(get(&format!("{}/api/orders?display=full&sort=%5Bid_DESC%5D&limit={},{}&{}", base(cfg), (p - 1) * PAGE, PAGE, filter))?)?;
                 let n = xml.matches("<order>").count() + xml.matches("<order ").count();
-                let mut fetch = |path: &str| text(get(&format!("{}/api/{}", base(cfg), path))?);
-                let page = api::prestashop_orders(&xml, &|id| known.contains(id), &mut fetch)?;
-                if page.is_empty() || n < PAGE {
-                    out.extend(page);
-                    break;
-                }
-                out.extend(page);
-            }
+                let mut fetch = |path: &str| match a.get(&format!("{}/api/{}", base(cfg), path)).set(h, &v).call() {
+                    // indirizzo o cliente cancellato dal negozio: si va avanti con quello che c'è
+                    Err(ureq::Error::Status(404, _)) => Ok(String::new()),
+                    r => text(send(r)?),
+                };
+                Ok((api::prestashop_orders(&xml, &|id| known.contains(id), &mut fetch)?, n >= PAGE))
+            })
         }
         ShopKind::Magento => {
-            let filter = if status == "*" { String::new() } else { format!("&searchCriteria%5Bfilter_groups%5D%5B0%5D%5Bfilters%5D%5B0%5D%5Bfield%5D=status&searchCriteria%5Bfilter_groups%5D%5B0%5D%5Bfilters%5D%5B0%5D%5Bvalue%5D={}", enc(&status)) };
-            for p in 1..=MAX_PAGES {
+            let mut filter = if status == "*" { String::new() } else { format!("&searchCriteria%5Bfilter_groups%5D%5B0%5D%5Bfilters%5D%5B0%5D%5Bfield%5D=status&searchCriteria%5Bfilter_groups%5D%5B0%5D%5Bfilters%5D%5B0%5D%5Bvalue%5D={}", enc(&status)) };
+            filter.push_str(&since("&searchCriteria%5Bfilter_groups%5D%5B1%5D%5Bfilters%5D%5B0%5D%5Bfield%5D=created_at&searchCriteria%5Bfilter_groups%5D%5B1%5D%5Bfilters%5D%5B0%5D%5Bvalue%5D=DATA%2000%3A00%3A00&searchCriteria%5Bfilter_groups%5D%5B1%5D%5Bfilters%5D%5B0%5D%5Bcondition_type%5D=gteq"));
+            pages(known, &mut |p| {
                 let url = format!("{}/rest/V1/orders?searchCriteria%5BpageSize%5D={}&searchCriteria%5BcurrentPage%5D={}&searchCriteria%5BsortOrders%5D%5B0%5D%5Bfield%5D=created_at&searchCriteria%5BsortOrders%5D%5B0%5D%5Bdirection%5D=DESC{}", base(cfg), PAGE, p, filter);
                 let body = text(get(&url)?)?;
                 // ci si ferma all'ultima pagina, secondo il totale dichiarato
                 let total = serde_json::from_str::<serde_json::Value>(&body).ok().and_then(|v| v.get("total_count")?.as_u64()).unwrap_or(0) as usize;
-                if !take(api::parse_magento(&body)?, &mut out) || p * PAGE >= total {
-                    break;
-                }
-            }
+                Ok((api::parse_magento(&body)?, p * PAGE < total))
+            })
         }
     }
-    Ok(out)
 }
 
 /// Pubblica gli articoli: quelli che il negozio ha già (stesso codice) si aggiornano, gli
@@ -375,39 +394,47 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
         ui.set_width(ui.available_width());
         egui::Grid::new("shop_cfg").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
             ui.label("Nome");
-            ui.add(egui::TextEdit::singleline(&mut c.name).desired_width(240.0));
+            super::widgets::sized(ui, egui::TextEdit::singleline(&mut c.name), 240.0);
             ui.end_row();
             ui.label("Piattaforma");
             ui.horizontal_wrapped(|ui| {
                 for k in ShopKind::ALL {
-                    ui.radio_value(&mut c.kind, k, k.label());
+                    theme::choice(ui, &mut c.kind, k, k.label());
                 }
             });
             ui.end_row();
             ui.label(if c.kind == ShopKind::Shopify { "Negozio" } else { "Indirizzo del sito" });
-            ui.add(egui::TextEdit::singleline(&mut c.url).desired_width(320.0).hint_text(if c.kind == ShopKind::Shopify { "nome.myshopify.com" } else { "https://negozio.example" }));
+            super::widgets::sized(ui, egui::TextEdit::singleline(&mut c.url).hint_text(if c.kind == ShopKind::Shopify { "nome.myshopify.com" } else { "https://negozio.example" }), 320.0);
             ui.end_row();
             match c.kind {
                 ShopKind::WooCommerce => {
                     ui.label("Consumer key");
-                    ui.add(egui::TextEdit::singleline(&mut c.key).desired_width(320.0));
+                    super::widgets::sized(ui, egui::TextEdit::singleline(&mut c.key), 320.0);
                     ui.end_row();
                 }
                 ShopKind::Shopify => {
                     ui.label("Client ID");
-                    ui.add(egui::TextEdit::singleline(&mut c.key).desired_width(320.0).hint_text("vuoto con il token delle app create prima del 2026"));
+                    super::widgets::sized(ui, egui::TextEdit::singleline(&mut c.key).hint_text("vuoto con il token delle app create prima del 2026"), 320.0);
                     ui.end_row();
                 }
                 _ => {}
             }
             ui.label(secret_label(c.kind));
-            ui.add(egui::TextEdit::singleline(&mut st.secret).password(true).desired_width(240.0).hint_text(if saved { "salvato" } else { "" }));
+            super::widgets::sized(ui, egui::TextEdit::singleline(&mut st.secret).password(true).hint_text(if saved { "salvato" } else { "" }), 240.0);
             ui.end_row();
             ui.label("Stato degli ordini");
-            ui.add(egui::TextEdit::singleline(&mut c.status).desired_width(120.0).hint_text(match c.kind {
+            super::widgets::sized(ui, egui::TextEdit::singleline(&mut c.status).hint_text(match c.kind {
                 ShopKind::PrestaShop => "validi",
                 k => default_status(k),
-            }));
+            }), 120.0);
+            ui.end_row();
+            ui.label("Ordini dal");
+            ui.horizontal(|ui| {
+                super::widgets::opt_date_field(ui, "shop_since", &mut c.since);
+                if c.since.is_none() {
+                    ui.label(theme::muted("tutti, fino ai 2.000 più recenti").size(12.0));
+                }
+            });
             ui.end_row();
             if c.kind == ShopKind::WooCommerce {
                 ui.label("");
@@ -527,7 +554,7 @@ fn start_download(cx: &mut Ctx, st: &mut State, shops: Vec<ShopSettings>) {
     let (tx, rx): (Sender<Job>, Receiver<Job>) = channel();
     std::thread::spawn(move || {
         for (s, secret, known) in work {
-            let result = download(&s, &secret, &known);
+            let result = crate::recovery::guarded(|| download(&s, &secret, &known));
             let _ = tx.send(Job::Orders { link: s.link.clone(), name: s.name.clone(), result });
         }
         let _ = tx.send(Job::Done);
@@ -545,7 +572,7 @@ fn start_publish(cx: &mut Ctx, st: &mut State, c: &ShopSettings) {
             let (tx, rx) = channel();
             let cc = c.clone();
             std::thread::spawn(move || {
-                let job = match publish(&cc, &secret, &items) {
+                let job = match crate::recovery::guarded(|| publish(&cc, &secret, &items)) {
                     Ok((created, updated, errors)) => Job::Published { name: cc.name.clone(), created, updated, errors },
                     Err(e) => Job::Published { name: cc.name.clone(), created: 0, updated: 0, errors: vec![e] },
                 };
@@ -563,15 +590,23 @@ fn poll(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
         let Some(rx) = &st.busy else { return };
         match rx.try_recv() {
             Ok(Job::Orders { link, name, result }) => match result {
-                Ok(orders) if orders.is_empty() => st.log.push(format!("{}: nessun ordine nuovo", name)),
-                Ok(orders) => import(cx, st, &link, &name, &orders),
+                Ok(d) => {
+                    if d.orders.is_empty() {
+                        st.log.push(format!("{}: nessun ordine nuovo", name));
+                    } else {
+                        import(cx, st, &link, &name, &d.orders);
+                    }
+                    if d.more {
+                        st.log.push(format!("{}: sul negozio ci sono altri ordini più vecchi, che non sono stati letti. Per averli scegliere uno stato degli ordini più preciso", name));
+                    }
+                }
                 Err(e) => {
                     st.log.push(format!("{}: {}", name, e));
                     cx.msgs.err(format!("{}: {}", name, e));
                 }
             },
             Ok(Job::Published { name, created, updated, errors }) => {
-                st.log.push(format!("{}: {} articoli creati, {} aggiornati{}", name, created, updated, if errors.is_empty() { String::new() } else { format!(", {} errori", errors.len()) }));
+                st.log.push(format!("{}: {}, {}{}", name, count(created, "articolo creato", "articoli creati"), count(updated, "aggiornato", "aggiornati"), if errors.is_empty() { String::new() } else { format!(", {}", count(errors.len(), "errore", "errori")) }));
                 st.log.extend(errors);
             }
             Ok(Job::Done) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -608,12 +643,21 @@ fn online_products(cx: &mut Ctx, publish_stock: bool) -> Vec<ShopProduct> {
 
 fn import(cx: &mut Ctx, st: &mut State, link: &str, name: &str, orders: &[ShopOrder]) {
     if let Some(r) = cx.msgs.check(cx.store.import_shop_orders(link, name, orders), "") {
-        let msg = format!("{}: {} ordini importati come ordini cliente in bozza, {} già presenti, {} clienti nuovi", name, r.created.len(), r.already, r.new_customers);
+        let mut msg = format!("{}: {}, {}, {}", name, count(r.created.len(), "ordine importato come ordine cliente in bozza", "ordini importati come ordini cliente in bozza"), count(r.already, "già presente", "già presenti"), count(r.new_customers, "cliente nuovo", "clienti nuovi"));
+        if r.cancelled > 0 {
+            msg.push_str(&format!(", {}", count(r.cancelled, "annullato sul negozio e non importato", "annullati sul negozio e non importati")));
+        }
         cx.msgs.ok(msg.clone());
+        if !r.errors.is_empty() || !r.notes.is_empty() {
+            let part = |title: &str, list: &[String]| if list.is_empty() { String::new() } else { format!("\n\n{}\n{}", title, list.iter().take(60).map(|l| format!("•  {}", l)).collect::<Vec<_>>().join("\n")) };
+            cx.msgs.info_dialog("Ordini da controllare", format!("{}.{}{}", msg, part("Non importati (si riproveranno al prossimo scarico):", &r.errors), part("Importati, da controllare (è scritto anche nel commento interno dell'ordine):", &r.notes)));
+        }
         st.log.push(msg);
         if !r.unknown_skus.is_empty() {
             st.log.push(format!("Codici non presenti in anagrafica: {}", r.unknown_skus.join(", ")));
         }
+        // l'elenco qui sotto si legge dal più recente: in cima resta ciò che va guardato
+        st.log.extend(r.notes.iter().chain(&r.errors).cloned());
         if r.created.len() == 1 {
             cx.nav.push(Nav::OpenDocument(r.created[0]));
         }
@@ -679,6 +723,35 @@ mod tests {
         // e non si ripete nemmeno con un negozio ancora in elenco
         let third = new_shop(&store, std::slice::from_ref(&second));
         assert_eq!(third.link, "negozio-3");
+    }
+
+    /// Si va avanti oltre le pagine già importate, senza leggere tutto il negozio, e si dice
+    /// quando restano ordini non letti.
+    #[test]
+    fn pagine_degli_ordini() {
+        let order = |n: usize| ShopOrder { id: n.to_string(), ..Default::default() };
+        let page = |p: usize| (0..PAGE).map(|i| order((p - 1) * PAGE + i)).collect::<Vec<_>>();
+        // le prime due pagine sono già in archivio, nella terza c'è un ordine da prendere
+        let known: HashSet<String> = (0..2 * PAGE + 50).map(|n| n.to_string()).collect();
+        let mut asked = 0;
+        let d = pages(&known, &mut |p| {
+            asked = p;
+            Ok((page(p), p < 4))
+        })
+        .unwrap();
+        assert_eq!((d.orders.len(), d.more, asked), (50 + PAGE, false, 4));
+        // tutto già importato: tre pagine bastano
+        let all: HashSet<String> = (0..100 * PAGE).map(|n| n.to_string()).collect();
+        let d = pages(&all, &mut |p| {
+            asked = p;
+            Ok((page(p), true))
+        })
+        .unwrap();
+        assert_eq!((d.orders.len(), d.more, asked), (0, false, QUIET_PAGES));
+        // negozio enorme: ci si ferma e si dice; un ordine ricomparso si prende una volta
+        let d = pages(&HashSet::new(), &mut |p| Ok((if p % 2 == 0 { page(p - 1) } else { page(p) }, true))).unwrap();
+        assert_eq!((d.orders.len(), d.more), (MAX_PAGES / 2 * PAGE, true));
+        assert!(pages(&HashSet::new(), &mut |_| Err("rete".into())).is_err());
     }
 
     #[test]

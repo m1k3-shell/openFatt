@@ -10,7 +10,7 @@ use rust_decimal::Decimal;
 
 use super::grid::{Col, Grid, Val};
 use super::theme::{self, icon, Tone, MUTED};
-use super::widgets::{self, eur, ORANGE, RED};
+use super::widgets::{self, eur};
 use super::{Ctx, DocGroup, Nav};
 use crate::services;
 
@@ -22,13 +22,14 @@ pub struct State {
     pub(super) selected: BTreeSet<i64>,
     last_group: Option<DocGroup>,
     confirm: Option<(String, Action)>,
-    issues: Option<(String, Vec<openfatt_fatturapa::Issue>)>,
     status: Option<DocStatus>,
     quick: Quick,
     grids: Vec<(DocGroup, Grid)>,
     data: super::Cache<(String, Option<i32>, String, Option<&'static str>), Vec<DocSummary>>,
     progress: super::Cache<String, std::collections::HashMap<i64, openfatt_store::OrderProgress>>,
     agents: super::Cache<(), Vec<openfatt_store::Agent>>,
+    /// Ultimo invio per email di ogni documento.
+    mailed: super::Cache<(), std::collections::HashMap<i64, chrono::NaiveDate>>,
     /// Finestra della fatturazione differita dei DDT.
     pub deferred: Option<super::deferred::Window>,
     /// Stato di fatturazione dei DDT (fattura che li ha ripresi).
@@ -73,7 +74,6 @@ impl Default for State {
             selected: BTreeSet::new(),
             last_group: None,
             confirm: None,
-            issues: None,
             status: None,
             quick: Quick::All,
             grids: Vec::new(),
@@ -82,9 +82,19 @@ impl Default for State {
             agents: Default::default(),
             deferred: None,
             billing: Default::default(),
+            mailed: Default::default(),
             note_edit: None,
             can_write: true,
         }
+    }
+}
+
+#[cfg(test)]
+impl State {
+    /// Spunta questi documenti nell'elenco.
+    pub fn select(&mut self, ids: &[i64]) {
+        self.selected = ids.iter().copied().collect();
+        self.year = None;
     }
 }
 
@@ -95,10 +105,41 @@ enum Action {
     Issue(Vec<i64>),
 }
 
+/// Fa la stessa operazione su più documenti e la riassume in un messaggio solo, con il motivo
+/// per ogni documento su cui non è riuscita.
+fn for_each<T>(cx: &mut Ctx, ids: &[i64], one: &str, many: &str, f: impl Fn(&openfatt_store::Store, i64) -> openfatt_store::Result<T>) {
+    let mut failed = Vec::new();
+    for id in ids {
+        let title = cx.store.document(*id).map(|d| d.title()).unwrap_or_default();
+        if let Err(e) = f(cx.store, *id) {
+            failed.push(format!("{}: {}", title, e));
+        }
+    }
+    match ids.len() - failed.len() {
+        0 => {}
+        1 => cx.msgs.ok(one),
+        n => cx.msgs.ok(format!("{} {}", n, many)),
+    }
+    match failed.len() {
+        0 => {}
+        1 => cx.msgs.err(failed.remove(0)),
+        n => {
+            cx.msgs.err(format!("Operazione non riuscita su {} documenti", n));
+            cx.msgs.info_dialog(&format!("Operazione non riuscita su {} documenti", n), failed.join("\n\n"));
+        }
+    }
+}
+
 /// Emette le bozze nell'ordine dato.
 fn issue_all(cx: &mut Ctx, ids: &[i64]) {
-    for id in ids {
-        cx.msgs.check(cx.store.issue_document(*id), "Documento emesso");
+    for_each(cx, ids, "Documento emesso", "documenti emessi", |s, id| s.issue_document(id));
+}
+
+/// I documenti scelti, da nominare nelle domande: il titolo se è uno, altrimenti quanti sono.
+fn named(docs: &[&DocSummary]) -> String {
+    match docs {
+        [d] => format!("«{} {}{}»", d.kind.label(), if d.number_label.is_empty() { "in bozza" } else { &d.number_label }, if d.party_name.is_empty() { String::new() } else { format!(" di {}", d.party_name) }),
+        _ => format!("{} documenti", docs.len()),
     }
 }
 
@@ -117,24 +158,31 @@ fn risky_customers(store: &openfatt_store::Store, drafts: &[&DocSummary]) -> Vec
     out
 }
 
-/// Genera la fattura elettronica di uno o più documenti emessi.
-pub fn generate_einvoices(cx: &mut Ctx, ids: &[i64], issues_out: &mut Option<(String, Vec<openfatt_fatturapa::Issue>)>) {
+/// Genera la fattura elettronica di uno o più documenti emessi. Gli avvisi vanno nella finestra
+/// dei messaggi: si leggono subito, anche se intanto si passa a un'altra schermata.
+pub fn generate_einvoices(cx: &mut Ctx, ids: &[i64]) {
     let mut ok = 0;
-    let mut errors = Vec::new();
+    let (mut errors, mut warned) = (Vec::new(), Vec::new());
     for id in ids {
         match services::create_einvoice(cx.store, *id) {
             Ok((e, issues)) => {
                 ok += 1;
-                let warns: Vec<_> = issues.into_iter().filter(|i| i.severity == openfatt_fatturapa::Severity::Warning).collect();
-                if !warns.is_empty() && ids.len() == 1 {
-                    *issues_out = Some((format!("{} generata con avvisi", e.file_name), warns));
+                let warns: Vec<_> = issues.iter().filter(|i| i.severity == openfatt_fatturapa::Severity::Warning).map(|i| format!("•  {}", i)).collect();
+                if !warns.is_empty() {
+                    warned.push(format!("Fattura {} di {} ({})\n{}", e.doc_number, e.party_name, e.file_name, warns.join("\n")));
                 }
             }
             Err(e) => errors.push(e),
         }
     }
     if ok > 0 {
-        cx.msgs.ok(format!("{} fatture elettroniche generate: si inviano da 'Fatture elettr. > Fatture inviate'", ok));
+        cx.msgs.ok(match ok {
+            1 => "Fattura elettronica generata: si invia da 'Fatture elettr. > Fatture inviate'".to_string(),
+            n => format!("{} fatture elettroniche generate: si inviano da 'Fatture elettr. > Fatture inviate'", n),
+        });
+    }
+    if !warned.is_empty() {
+        cx.msgs.info_dialog(if warned.len() == 1 { "Fattura elettronica generata con avvisi" } else { "Fatture elettroniche generate con avvisi" }, warned.join("\n\n"));
     }
     if !errors.is_empty() {
         cx.msgs.err(errors.join("\n\n"));
@@ -149,19 +197,16 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, group: DocGroup) {
     let kinds = group.kinds();
 
     if let Some((text, action)) = st.confirm.clone() {
-        match widgets::confirm(ui.ctx(), "Conferma", &text) {
+        let title = match action {
+            Action::Delete(_) => "Elimina documenti",
+            Action::Cancel(_) => "Annulla documenti",
+            Action::Issue(_) => "Emetti documenti",
+        };
+        match widgets::confirm(ui.ctx(), title, &text) {
             Some(true) => {
                 match action {
-                    Action::Delete(ids) => {
-                        for id in ids {
-                            cx.msgs.check(cx.store.delete_document(id), "Documento eliminato");
-                        }
-                    }
-                    Action::Cancel(ids) => {
-                        for id in ids {
-                            cx.msgs.check(cx.store.cancel_document(id), "Documento annullato");
-                        }
-                    }
+                    Action::Delete(ids) => for_each(cx, &ids, "Documento eliminato: è nel cestino", "documenti eliminati: sono nel cestino", |s, id| s.delete_document(id)),
+                    Action::Cancel(ids) => for_each(cx, &ids, "Documento annullato", "documenti annullati", |s, id| s.cancel_document(id)),
                     Action::Issue(ids) => issue_all(cx, &ids),
                 }
                 st.selected.clear();
@@ -175,23 +220,6 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, group: DocGroup) {
     if let Some(w) = &mut st.deferred {
         if !w.show(ui.ctx(), cx) {
             st.deferred = None;
-        }
-    }
-
-    if let Some((title, issues)) = &st.issues {
-        let mut close = false;
-        crate::ui::theme::window(title.as_str()).collapsible(false).default_width(640.0).show(ui.ctx(), |ui| {
-            egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
-                for i in issues {
-                    ui.label(RichText::new(i.to_string()).color(if i.severity == openfatt_fatturapa::Severity::Error { RED } else { ORANGE }));
-                }
-            });
-            if ui.button("Chiudi").clicked() {
-                close = true;
-            }
-        });
-        if close {
-            st.issues = None;
         }
     }
 
@@ -234,7 +262,7 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, group: DocGroup) {
     // ---- titolo ----
     let open: Decimal = all.iter().map(|d| d.open_amount).sum();
     let open_txt = format!("€ {} {}", eur(open), if purchase { "da pagare" } else { "da incassare" });
-    let n_txt = if all.len() == 1 { "1 voce".to_string() } else { format!("{} voci", all.len()) };
+    let n_txt = widgets::count(all.len(), "voce", "voci");
     let mut parts: Vec<(&str, bool)> = vec![(&n_txt, false)];
     if open > Decimal::ZERO {
         parts.push((" · ", false));
@@ -242,8 +270,8 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, group: DocGroup) {
     }
     theme::title_row(ui, &[], group.label(), Some(theme::subline(&parts)), |ui| {
         if group == DocGroup::SelfInvoices {
-            egui::menu::menu_custom_button(ui, theme::button_widget(icon::PLUS, "Nuova autofattura"), |ui| {
-                if ui.button("TD01  Acquisto da produttore agricolo esonerato (art. 34 c. 6)").on_hover_text("La emette l'acquirente per conto dell'agricoltore, con le percentuali di compensazione come aliquote (da aggiungere in Impostazioni > Aliquote IVA)").clicked() {
+            theme::menu_with(ui, theme::button_widget(icon::PLUS, "Nuova autofattura"), |ui| {
+                if ui.button("TD01  Acquisto da produttore agricolo esonerato (art. 34 c. 6)").on_hover_text("La emette l'acquirente per conto dell'agricoltore, con le percentuali di compensazione come aliquote (da aggiungere in Opzioni > Aliquote IVA)").clicked() {
                     let mut d = openfatt_core::model::Document::new(DocKind::SelfInvoice);
                     d.fe_type = "TD01".into();
                     d.causale = openfatt_core::model::AGRI_SELF_INVOICE_NOTE.into();
@@ -268,7 +296,7 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, group: DocGroup) {
                 st.deferred = Some(super::deferred::Window::new(None));
             }
             if kinds.len() > 1 {
-                egui::menu::menu_custom_button(ui, theme::button_widget(icon::CARET_DOWN, "Altri"), |ui| {
+                theme::menu_with(ui, theme::button_widget(icon::CARET_DOWN, "Altri"), |ui| {
                     for k in kinds.iter().skip(1) {
                         if ui.button(format!("{}  {}", icon::PLUS, k.label())).clicked() {
                             cx.nav.push(Nav::NewDocument(*k));
@@ -301,6 +329,8 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, group: DocGroup) {
         let today = chrono::Local::now().date_naive();
         let agents_rc = st.agents.get(cx.store.generation(), &(), || cx.store.agents(true).unwrap_or_default());
         let agents: &Vec<openfatt_store::Agent> = &agents_rc;
+        let mailed_rc = st.mailed.get(cx.store.generation(), &(), || cx.store.mailed_documents().unwrap_or_default());
+        let mailed: &std::collections::HashMap<i64, chrono::NaiveDate> = &mailed_rc;
         let effective = move |d: &DocSummary| {
             let p = prog.get(&d.id);
             d.order_status.effective(p.map(|x| x.any).unwrap_or(false), p.map(|x| x.all).unwrap_or(false))
@@ -348,14 +378,14 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, group: DocGroup) {
                             ui.label(label);
                         }
                         [(id, t)] => {
-                            if ui.link(format!("{}:   -> {}", label, t)).clicked() {
+                            if ui.link(format!("{}  {}  {}", label, icon::ARROW_RIGHT, t)).clicked() {
                                 open_ref.set(Some(*id));
                             }
                         }
                         many => {
                             ui.visuals_mut().button_frame = false;
-                            let txt = RichText::new(format!("{}:   -> Documenti...", label)).color(ui.visuals().hyperlink_color);
-                            ui.menu_button(txt, |ui| {
+                            let txt = RichText::new(format!("{}  {}  {} {}", label, icon::ARROW_RIGHT, widgets::count(many.len(), "documento", "documenti"), icon::CARET_DOWN)).color(ui.visuals().hyperlink_color);
+                            theme::menu(ui, txt, |ui| {
                                 for (id, t) in many {
                                     if ui.button(t).clicked() {
                                         open_ref.set(Some(*id));
@@ -461,6 +491,7 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, group: DocGroup) {
                 // preventivi, DDT, proforma...: al posto della colonna della fattura elettronica
                 v.push(notes_col("notes", "Note interne", 260.0, note_ref));
             }
+            v.push(Col::new("mailed", "Email inviata", 105.0, move |d: &&DocSummary| Val::Date(mailed.get(&d.id).copied())).hidden());
             v
         };
         // la produzione non ha cliente né importi
@@ -478,7 +509,10 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, group: DocGroup) {
         egui::Frame::new().inner_margin(egui::Margin { left: 6, right: 6, top: 4, bottom: 4 }).show(ui, |ui| {
             // filtri a sinistra, comandi dell'elenco a destra (sotto, se non c'è spazio)
             super::theme::split_row(ui, ("doc_filters", group.label()), |ui| {
-                ui.add(egui::TextEdit::singleline(&mut st.search).hint_text(format!("{}  Cliente, numero, testo...", icon::MAGNIFYING_GLASS)).desired_width(240.0));
+                // l'altezza dei filtri rapidi, i più alti: così campo e tendine restano a metà riga
+                ui.set_min_height(28.0);
+                let hint = if internal { "Numero, articolo" } else if purchase { "Fornitore, numero, articolo, importo" } else { "Cliente, numero, articolo, importo" };
+                widgets::sized(ui, egui::TextEdit::singleline(&mut st.search).hint_text(format!("{}  {}", icon::MAGNIFYING_GLASS, hint)), 260.0).on_hover_text("Anche più parole insieme, in qualunque ordine: \"rossi sedia\", \"3/2026\", \"278,16\", \"27/12/2026\"");
                 egui::ComboBox::from_id_salt("doc_year").height(300.0).selected_text(format!("{}  {}", icon::CALENDAR_BLANK, st.year.map(|y| y.to_string()).unwrap_or_else(|| "Tutti gli anni".into()))).show_ui(ui, |ui| {
                     ui.selectable_value(&mut st.year, None, "Tutti gli anni");
                     let mut ys = years.clone();
@@ -506,17 +540,26 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, group: DocGroup) {
                     seg.push((Quick::ToSend, "Da inviare allo SdI".into(), count_send));
                 }
                 seg.push((Quick::Drafts, "Bozze".into(), count_drafts));
+                let seg: Vec<_> = seg
+                    .into_iter()
+                    .map(|(q, label, n)| {
+                        let on = st.quick == q;
+                        let mut job = egui::text::LayoutJob::default();
+                        job.append(&label, 0.0, egui::TextFormat { font_id: egui::FontId::new(14.0, theme::medium_family()), color: if on { theme::INK } else { MUTED }, ..Default::default() });
+                        job.append(&n.to_string(), 6.0, egui::TextFormat { font_id: egui::FontId::new(12.0, egui::FontFamily::Proportional), color: MUTED, ..Default::default() });
+                        (q, on, ui.fonts(|f| f.layout_job(job)))
+                    })
+                    .collect();
+                // stanno in un riquadro solo: se non entra in questa riga va tutto su quella sotto
+                let padding = 2.0 * ui.spacing().button_padding.x + 2.0;
+                theme::room_for(ui, seg.iter().map(|(_, _, g)| g.size().x + padding).sum::<f32>() + 8.0);
                 egui::Frame::new().fill(theme::RAISED).stroke(egui::Stroke::new(1.0_f32, theme::BORDER)).corner_radius(6).inner_margin(2).show(ui, |ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
-                    for (q, label, n) in seg {
-                        let on = st.quick == q;
+                    for (q, on, text) in seg {
                         let r = ui
                             .scope(|ui| {
                                 theme::flat_visuals(ui, if on { theme::SURFACE } else { egui::Color32::TRANSPARENT }, if on { theme::SURFACE } else { theme::ACTIVE }, theme::ACTIVE);
-                                let mut job = egui::text::LayoutJob::default();
-                                job.append(&label, 0.0, egui::TextFormat { font_id: egui::FontId::new(14.0, theme::medium_family()), color: if on { theme::INK } else { MUTED }, ..Default::default() });
-                                job.append(&n.to_string(), 6.0, egui::TextFormat { font_id: egui::FontId::new(12.0, egui::FontFamily::Proportional), color: MUTED, ..Default::default() });
-                                ui.add(egui::Button::new(job).min_size(Vec2::new(0.0, 22.0)))
+                                ui.add(egui::Button::new(text).min_size(Vec2::new(0.0, 22.0)))
                             })
                             .inner;
                         if r.clicked() {
@@ -533,13 +576,16 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, group: DocGroup) {
         // ---- barra delle azioni sulla selezione ----
         let bar_fill = if selected.is_empty() { theme::SURFACE } else { egui::Color32::from_rgb(0xf5, 0xf8, 0xfc) };
         egui::Frame::new().fill(bar_fill).inner_margin(egui::Margin::symmetric(6, 3)).show(ui, |ui| {
-            ui.set_min_height(26.0);
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
+                ui.set_min_height(theme::BUTTON);
                 ui.spacing_mut().item_spacing.x = 2.0;
-                let all_sel = !list.is_empty() && selected.len() == list.len();
+                // con un filtro attivo "tutti" sono quelli che si vedono
+                let shown = grid.visible_keys().len();
+                let all_sel = shown > 0 && selected.len() >= shown;
                 let mut chk = all_sel;
-                if ui.checkbox(&mut chk, "").on_hover_text("Seleziona tutti").changed() {
+                let text = if selected.is_empty() { theme::muted("Seleziona tutti") } else { RichText::new("") };
+                if ui.add_enabled(!list.is_empty(), egui::Checkbox::new(&mut chk, text)).on_hover_text("Seleziona tutti").changed() {
                     if chk {
                         st.selected = list.iter().map(|d| d.id).collect();
                     } else {
@@ -547,6 +593,10 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, group: DocGroup) {
                     }
                 }
                 if selected.is_empty() {
+                    if !list.is_empty() {
+                        ui.add_space(6.0);
+                        ui.label(theme::muted("·  un clic sceglie un documento, con Ctrl se ne aggiungono altri, doppio clic per aprirlo"));
+                    }
                     return;
                 }
                 let sel_total: Decimal = selected.iter().map(|d| d.total).sum();
@@ -565,13 +615,17 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, group: DocGroup) {
                     if risky.is_empty() {
                         issue_all(cx, &ids);
                     } else {
-                        let more = if risky.len() > 6 { format!("\n\ne altri {} clienti", risky.len() - 6) } else { String::new() };
+                        let more = match risky.len().saturating_sub(6) {
+                            0 => String::new(),
+                            1 => "\n\ne un altro cliente".to_string(),
+                            n => format!("\n\ne altri {} clienti", n),
+                        };
                         st.confirm = Some((format!("Clienti con posizioni aperte:\n\n{}{}\n\nEmettere comunque?", risky.iter().take(6).cloned().collect::<Vec<_>>().join("\n\n"), more), Action::Issue(ids)));
                     }
                 }
                 let fiscal: Vec<i64> = selected.iter().filter(|d| d.kind.is_fiscal() && d.status == DocStatus::Issued && (d.fe_status.is_none() || d.fe_status.as_deref() == Some("SCARTATA"))).map(|d| d.id).collect();
                 if !fiscal.is_empty() && !purchase && theme::ghost(ui, true, icon::FILE_ARROW_UP, "Genera fattura elettronica").clicked() {
-                    generate_einvoices(cx, &fiscal, &mut st.issues);
+                    generate_einvoices(cx, &fiscal);
                 }
                 let pdf_label = if selected.len() > 1 { format!("Stampa {} in un PDF", selected.len()) } else { "PDF".to_string() };
                 if theme::ghost(ui, true, icon::FILE_PDF, &pdf_label).on_hover_text("Più documenti: un unico PDF, ciascuno da una nuova pagina").clicked() {
@@ -623,27 +677,28 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, group: DocGroup) {
                 }
                 if theme::ghost(ui, true, icon::PROHIBIT, "Annulla").on_hover_text("Annulla il documento: resta in archivio con il suo numero").clicked() {
                     st.confirm = Some((
-                        format!("Annullare {} documenti? Resteranno in archivio con il loro numero, senza effetti su magazzino e scadenze.", selected.len()),
+                        format!("Annullare {}?\n\nIn archivio resta con il suo numero, senza effetti su magazzino e scadenze.", named(&selected)),
                         Action::Cancel(selected.iter().map(|d| d.id).collect()),
                     ));
                 }
                 if theme::ghost_colored(ui, true, icon::TRASH, "Elimina", theme::NEGATIVE).clicked() {
-                    st.confirm = Some((format!("Eliminare definitivamente {} documenti?", selected.len()), Action::Delete(selected.iter().map(|d| d.id).collect())));
+                    st.confirm = Some((format!("Eliminare {}?\n\n{}", named(&selected), super::history::trash_note()), Action::Delete(selected.iter().map(|d| d.id).collect())));
                 }
             });
         });
         theme::rule(ui);
 
         // ---- tabella ----
-        if list.is_empty() {
-            egui::Frame::new().inner_margin(24).show(ui, |ui| {
-                ui.label(theme::muted(if all.is_empty() { "Nessun documento con questi filtri. Usa il pulsante in alto a destra per crearne uno." } else { "Nessun documento in questa vista." }));
-            });
-            return;
-        }
         grid.selected = st.selected.clone();
         let avail = ui.available_height() - 4.0;
         grid.version = st.data.version.wrapping_mul(7).wrapping_add(st.quick as u64 + 1);
+        grid.empty = if !all.is_empty() {
+            "Nessun documento in questa vista"
+        } else if !filter.search.trim().is_empty() || st.status.is_some() {
+            "Nessun documento con questi filtri"
+        } else {
+            "Nessun documento: si crea con il pulsante in alto a destra"
+        };
         let ev = grid.show(ui, cx.store, &cols, &list, |d| d.id, avail, false, 24.0);
         st.selected = grid.selected.clone();
         if let Some(id) = open_req.get() {
@@ -713,7 +768,6 @@ fn note_window(ctx: &egui::Context, cx: &mut Ctx, st: &mut State) {
     let mut save = false;
     crate::ui::theme::window(format!("{}  Note ad uso interno", icon::NOTE_PENCIL))
         .id(egui::Id::new("note_documento"))
-        .collapsible(false)
         .resizable(false)
         .default_pos(ctx.screen_rect().center())
         .pivot(egui::Align2::CENTER_CENTER)
@@ -731,7 +785,7 @@ fn note_window(ctx: &egui::Context, cx: &mut Ctx, st: &mut State) {
                 if theme::primary(ui, icon::CHECK, "Salva").clicked() || ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Enter)) {
                     save = true;
                 }
-                if theme::button(ui, "", "Annulla").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                if theme::button(ui, icon::X, "Annulla").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                     close = true;
                 }
                 ui.label(RichText::new("Ctrl+Invio per salvare").size(12.0).color(MUTED));
@@ -754,7 +808,6 @@ fn note_window(ctx: &egui::Context, cx: &mut Ctx, st: &mut State) {
 /// Testo del pulsante "Nuovo/Nuova ..." con l'articolo giusto.
 fn new_label(k: DocKind) -> String {
     let l = k.label();
-    let fem = l.starts_with("Fattura") || l.starts_with("Nota") || l.starts_with("Parcella") || l.starts_with("Proforma") || l.starts_with("Autofattura") || l.starts_with("Integrazione") || l.starts_with("Vendita") || l.starts_with("Produzione");
     let l = if l == "DDT" { l.to_string() } else { l.to_lowercase() };
-    format!("{} {}", if fem { "Nuova" } else { "Nuovo" }, l)
+    format!("{} {}", if k.feminine() { "Nuova" } else { "Nuovo" }, l)
 }

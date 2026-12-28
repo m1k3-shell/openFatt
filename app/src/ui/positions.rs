@@ -76,7 +76,6 @@ pub fn window(ctx: &egui::Context, name: &str, pos: &OpenPositions) -> Option<An
     let mut out = None;
     theme::window(if pos.urgent() { "Attenzione: posizioni aperte" } else { "Posizioni aperte" })
         .id(egui::Id::new("posizioni_aperte"))
-        .collapsible(false)
         .resizable(false)
         // sugli schermi piccoli la finestra scorre e prende la larghezza di partenza
         .default_width(580.0)
@@ -111,12 +110,15 @@ pub fn window(ctx: &egui::Context, name: &str, pos: &OpenPositions) -> Option<An
                         ui.label(widgets::truncate(&d.due.doc_label, 42));
                         ui.label(d.due.date.format("%d/%m/%Y").to_string());
                         ui.label(RichText::new(state).color(col));
-                        right(ui, RichText::new(format!("€ {}", eur(d.due.residual()))).color(col));
+                        right(ui, RichText::new(format!("€ {}", eur(d.due.residual_eur()))).color(col));
                         ui.end_row();
                     }
                 });
                 if pos.dues.len() > MAX_ROWS {
-                    ui.label(theme::muted(format!("e altre {} scadenze, nella scheda del cliente", pos.dues.len() - MAX_ROWS)));
+                    ui.label(theme::muted(match pos.dues.len() - MAX_ROWS {
+                        1 => "e un'altra scadenza, nella scheda del cliente".to_string(),
+                        n => format!("e altre {} scadenze, nella scheda del cliente", n),
+                    }));
                 }
             }
             ui.add_space(12.0);
@@ -282,7 +284,8 @@ mod tests {
         click(&mut b, &mut st, "Emetti");
         assert!(b.ui.shows("Cliente Moroso: 1 scadenza non pagata") && !b.ui.shows("Cliente Puntuale: "));
         assert_eq!((status(&b, ok), status(&b, bad)), (DocStatus::Draft, DocStatus::Draft));
-        click(&mut b, &mut st, "Conferma");
+        // il pulsante, non il titolo della finestra
+        click(&mut b, &mut st, "  Conferma");
         assert_eq!((status(&b, ok), status(&b, bad)), (DocStatus::Issued, DocStatus::Issued));
     }
 

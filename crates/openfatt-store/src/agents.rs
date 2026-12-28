@@ -103,8 +103,10 @@ impl Store {
         let mut a = a.clone();
         let data = serde_json::to_string(&a)?;
         if a.id == 0 {
-            self.conn().execute("INSERT INTO agents(name, active, data) VALUES (?1, ?2, ?3)", params![a.name.trim(), a.active as i64, data])?;
-            a.id = self.conn().last_insert_rowid();
+            let tx = self.begin()?;
+            a.id = self.new_row_id("agents")?;
+            self.conn().execute("INSERT INTO agents(id, name, active, data) VALUES (?1, ?2, ?3, ?4)", params![a.id, a.name.trim(), a.active as i64, data])?;
+            tx.commit()?;
         } else {
             self.conn().execute("UPDATE agents SET name=?1, active=?2, data=?3 WHERE id=?4", params![a.name.trim(), a.active as i64, data, a.id])?;
         }
@@ -116,10 +118,12 @@ impl Store {
         let _g = self.need(crate::Area::Analysis)?;
         let used: i64 = self.conn().query_row("SELECT COUNT(*) FROM documents WHERE agent_id = ?1", [id], |r| r.get(0))?;
         if used > 0 {
-            return Err(StoreError::Invalid(format!("L'agente è indicato su {} documenti: disattivarlo invece di eliminarlo", used)));
+            return Err(StoreError::Invalid(format!("L'agente è indicato su {}: disattivarlo invece di eliminarlo", openfatt_core::count(used as usize, "documento", "documenti"))));
         }
+        let name = self.text_of("SELECT name FROM agents WHERE id = ?1", id);
         self.conn().execute("DELETE FROM agents WHERE id = ?1", [id])?;
-        self.audit("agent", id, "delete", "")?;
+        self.retire_row_id("agents", id)?;
+        self.audit("agent", id, "delete", &name)?;
         Ok(())
     }
 
@@ -195,7 +199,7 @@ impl Store {
             let total_due: Decimal = d.due_dates.iter().map(|x| x.amount).sum();
             let paid: Decimal = d.due_dates.iter().map(|x| x.paid + x.writeoff).sum();
             let collected = if total_due.is_zero() { Decimal::ONE } else { (paid / total_due).min(Decimal::ONE) };
-            let overdue: Decimal = d.due_dates.iter().filter(|x| x.date < today && !x.is_paid()).map(|x| x.residual()).sum();
+            let overdue: Decimal = d.to_eur(d.due_dates.iter().filter(|x| x.date < today && !x.is_paid()).map(|x| x.residual()).sum());
             let matured = if agent.on_collected && !d.kind.is_credit() { round2(commission * collected) } else { commission };
             out.push(CommissionRow {
                 document_id: d.id,
@@ -238,7 +242,7 @@ impl Store {
             params![agent_id, date_to_sql(from), date_to_sql(to), s.created_at, dec_to_sql(total), serde_json::to_string(&s)?],
         )?;
         let id = self.conn().last_insert_rowid();
-        self.audit("commission", id, "settle", &format!("agente {} totale {}", agent_id, total))?;
+        self.audit("commission", id, "settle", &format!("{}: {} dal {} al {}", self.text_of("SELECT name FROM agents WHERE id = ?1", agent_id), crate::euro(total), crate::day(from), crate::day(to)))?;
         Ok(Settlement { id, ..s })
     }
 
@@ -260,8 +264,9 @@ impl Store {
 
     pub fn delete_settlement(&self, id: i64) -> Result<()> {
         let _g = self.need(crate::Area::Analysis)?;
+        let name = self.text_of("SELECT a.name FROM commission_settlements s JOIN agents a ON a.id = s.agent_id WHERE s.id = ?1", id);
         self.conn().execute("DELETE FROM commission_settlements WHERE id = ?1", [id])?;
-        self.audit("commission", id, "delete", "")?;
+        self.audit("commission", id, "delete", &name)?;
         Ok(())
     }
 }

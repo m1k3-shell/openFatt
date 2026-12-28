@@ -2,8 +2,9 @@
 //!
 //! Il documento commerciale si apre con beginFiscalReceipt, contiene una printRecItem per
 //! riga (importi IVA inclusa, separatore decimale virgola), i pagamenti con printRecTotal e si
-//! chiude con endFiscalReceipt. Gli sconti sono applicati al prezzo della riga, così il totale
-//! emesso coincide sempre con quello del gestionale. Da collaudare sul modello in uso.
+//! chiude con endFiscalReceipt. Gli sconti sono applicati al prezzo della riga (vedi
+//! `ReceiptLine::exact`), così il totale emesso coincide sempre con quello del gestionale.
+//! Da collaudare sul modello in uso.
 
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -45,10 +46,9 @@ pub fn receipt_xml(r: &Receipt) -> String {
     }
     b.push_str(&format!("<beginFiscalReceipt operator=\"{}\" />\n", op));
     for l in &r.lines {
-        let qty = l.qty.abs();
         // prezzo unitario già scontato (il registratore calcola totale = quantità x prezzo)
-        let unit = if qty.is_zero() { l.unit_price } else { openfatt_core::money::round2((l.unit_price * qty - l.discount) / qty) };
-        let mut desc = printable(&l.description, 38);
+        let (qty, unit, desc) = l.exact(l.total().abs());
+        let mut desc = printable(&desc, 38);
         if !l.discount.is_zero() && !l.discount_label.is_empty() {
             desc = printable(&format!("{} {}", desc, l.discount_label), 38);
         }
@@ -99,15 +99,15 @@ pub fn z_report_xml(operator: u32) -> String {
 pub fn post(host: &str, port: u16, timeout_ms: u32, body: &str) -> Result<String> {
     let host = host.trim();
     if host.is_empty() {
-        return Err(RtError("Indirizzo IP del registratore non impostato".into()));
+        return Err(RtError::Refused("Indirizzo IP del registratore non impostato".into()));
     }
     let timeout = Duration::from_millis(timeout_ms.max(2000) as u64);
     let addr = (host, if port == 0 { 80 } else { port })
         .to_socket_addrs()
-        .map_err(|e| RtError(format!("Indirizzo {}: {}", host, e)))?
+        .map_err(|e| RtError::Refused(format!("Indirizzo {}: {}", host, e)))?
         .next()
-        .ok_or_else(|| RtError(format!("Indirizzo {} non valido", host)))?;
-    let mut s = TcpStream::connect_timeout(&addr, timeout).map_err(|e| RtError(format!("Registratore non raggiungibile ({}): {}", host, e)))?;
+        .ok_or_else(|| RtError::Refused(format!("Indirizzo {} non valido", host)))?;
+    let mut s = TcpStream::connect_timeout(&addr, timeout).map_err(|e| RtError::Refused(format!("Registratore non raggiungibile ({}): {}", host, e)))?;
     s.set_read_timeout(Some(timeout + Duration::from_secs(5))).ok();
     s.set_write_timeout(Some(timeout)).ok();
     let path = format!("/cgi-bin/fpmate.cgi?devid=local_printer&timeout={}", timeout_ms.max(2000));
@@ -118,26 +118,35 @@ pub fn post(host: &str, port: u16, timeout_ms: u32, body: &str) -> Result<String
         body.len(),
         body
     );
-    s.write_all(req.as_bytes()).map_err(|e| RtError(format!("Invio al registratore: {}", e)))?;
+    // da qui in poi il registratore può aver ricevuto il documento
+    s.write_all(req.as_bytes()).map_err(|e| RtError::Unconfirmed(format!("invio interrotto ({})", e)))?;
     let mut buf = Vec::new();
-    s.read_to_end(&mut buf).map_err(|e| RtError(format!("Risposta del registratore: {}", e)))?;
+    if let Err(e) = s.read_to_end(&mut buf) {
+        if buf.is_empty() {
+            return Err(RtError::Unconfirmed(format!("nessuna risposta ({})", e)));
+        }
+    }
     let text = String::from_utf8_lossy(&buf).to_string();
     let status_ok = text.starts_with("HTTP/1.1 200") || text.starts_with("HTTP/1.0 200");
     let body = text.split_once("\r\n\r\n").map(|(_, b)| b.to_string()).unwrap_or_default();
     if !status_ok {
-        return Err(RtError(format!("Il registratore ha risposto: {}", text.lines().next().unwrap_or(""))));
+        let line = text.lines().next().unwrap_or("").to_string();
+        // un errore del server interno non dice se il documento è uscito; un 4xx sì (non preso)
+        let refused = line.starts_with("HTTP/1.1 4") || line.starts_with("HTTP/1.0 4");
+        let m = format!("il registratore ha risposto: {}", if line.is_empty() { "niente" } else { &line });
+        return Err(if refused { RtError::Refused(m) } else { RtError::Unconfirmed(m) });
     }
     Ok(body)
 }
 
 /// Interpreta la risposta: <response success="true" code="..." status="..."><addInfo>...</addInfo></response>
 pub fn parse_response(xml: &str) -> Result<RtOutcome> {
-    let start = xml.find('<').ok_or_else(|| RtError("Risposta vuota dal registratore".into()))?;
-    let doc = roxmltree::Document::parse(&xml[start..]).map_err(|e| RtError(format!("Risposta non leggibile: {}", e)))?;
+    let start = xml.find('<').ok_or_else(|| RtError::Unconfirmed("risposta vuota dal registratore".into()))?;
+    let doc = roxmltree::Document::parse(&xml[start..]).map_err(|e| RtError::Unconfirmed(format!("risposta non leggibile: {}", e)))?;
     let resp = doc
         .descendants()
         .find(|n| n.is_element() && n.tag_name().name() == "response")
-        .ok_or_else(|| RtError("Risposta senza elemento 'response'".into()))?;
+        .ok_or_else(|| RtError::Unconfirmed("risposta senza elemento 'response'".into()))?;
     let get = |name: &str| -> String {
         resp.descendants().find(|n| n.is_element() && n.tag_name().name() == name).and_then(|n| n.text()).unwrap_or("").trim().to_string()
     };
@@ -151,7 +160,12 @@ pub fn parse_response(xml: &str) -> Result<RtOutcome> {
             "LAN_TIME_OUT" => "tempo scaduto",
             _ => "",
         };
-        return Err(RtError(format!("Il registratore ha rifiutato l'operazione: {} {}", code, hint).trim().to_string()));
+        let m = format!("{} {}", code, hint).trim().to_string();
+        // la scheda di rete non ha avuto risposta dalla stampante: può aver stampato lo stesso
+        if matches!(code.as_str(), "LAN_TIME_OUT" | "FP_NO_ANSWER" | "FP_NO_ANSWER_NETWORK") {
+            return Err(RtError::Unconfirmed(m));
+        }
+        return Err(RtError::Refused(format!("operazione rifiutata: {}", m)));
     }
     let receipt = get("fiscalReceiptNumber");
     let z = get("zRepNumber");

@@ -10,6 +10,7 @@ use openfatt_core::model::{Party, PartyRole};
 use openfatt_store::{BankBatch, BankKind, BankSettings, BatchStatus, DueRow};
 use rust_decimal::Decimal;
 
+use super::edited::Edited;
 use super::grid::{Col, Grid, Val};
 use super::quick::Ref;
 use super::theme::{self, icon, Tone};
@@ -132,8 +133,12 @@ fn row_problem(kind: BankKind, p: Option<&Party>) -> Option<String> {
 }
 
 fn bank_text(kind: BankKind, p: &Party) -> String {
-    let iban = p.iban.trim().replace(' ', "");
-    let short = if iban.len() > 12 { format!("{}…{}", &iban[..6], &iban[iban.len() - 4..]) } else { iban.clone() };
+    // anche gli IBAN incollati da una pagina web, con spazi particolari
+    let iban = openfatt_bank::normalize_iban(&p.iban);
+    let short = match (iban.get(..6), iban.len().checked_sub(4).and_then(|n| iban.get(n..))) {
+        (Some(a), Some(b)) if iban.len() > 12 => format!("{}…{}", a, b),
+        _ => iban.clone(),
+    };
     match kind {
         BankKind::Riba if !p.bank_name.trim().is_empty() => format!("{} · {}", p.bank_name.trim(), if iban.is_empty() { format!("ABI {} CAB {}", p.bank_abi, p.bank_cab) } else { short }),
         BankKind::Sdd => format!("{} · mandato {}{}", short, p.sdd_mandate_id.trim(), if p.sdd_scheme == "B2B" { " (B2B)" } else { "" }),
@@ -188,7 +193,7 @@ fn dialogs(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
     let ctx = ui.ctx().clone();
     if let Some(list) = &st.problems {
         let mut close = false;
-        crate::ui::theme::window(format!("{}  Dati da completare", icon::WARNING)).collapsible(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).default_width(560.0).show(&ctx, |ui| {
+        crate::ui::theme::window(format!("{}  Dati da completare", icon::WARNING)).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).default_width(560.0).show(&ctx, |ui| {
             ui.label("Il file non è stato creato. Correggere:");
             ui.add_space(4.0);
             egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
@@ -211,11 +216,10 @@ fn dialogs(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
         let b = cx.store.batches(None).unwrap_or_default().into_iter().find(|b| b.id == *id);
         let incoming = b.as_ref().map(|b| b.kind != BankKind::Sct).unwrap_or(true);
         crate::ui::theme::window(if incoming { "Registra gli incassi della distinta" } else { "Registra i pagamenti della distinta" })
-            .collapsible(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(&ctx, |ui| {
                 if let Some(b) = &b {
-                    ui.label(theme::medium(format!("{} · {} voci aperte", b.label(), b.open_items)));
+                    ui.label(theme::medium(format!("{} · {}", b.label(), widgets::count(b.open_items.max(0) as usize, "voce aperta", "voci aperte"))));
                 }
                 ui.label(theme::muted(if incoming { "Per le Ri.Ba. e gli SDD conviene registrare l'incasso alla data dell'accredito indicata dalla banca." } else { "Data in cui la banca ha eseguito i bonifici." }));
                 egui::Grid::new("settle").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
@@ -234,7 +238,7 @@ fn dialogs(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
                 ui.horizontal(|ui| {
                     if theme::primary(ui, icon::CHECK, "Registra").clicked() {
                         if let Some(n) = cx.msgs.check(cx.store.settle_batch(*id, *date, account), "") {
-                            cx.msgs.ok(format!("{} {} registrati in prima nota", n, if incoming { "incassi" } else { "pagamenti" }));
+                            cx.msgs.ok(if incoming { widgets::count(n, "incasso registrato in prima nota", "incassi registrati in prima nota") } else { widgets::count(n, "pagamento registrato in prima nota", "pagamenti registrati in prima nota") });
                             close = true;
                         }
                     }
@@ -292,9 +296,10 @@ fn pending_view(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, kind: BankKind,
     if let Some(msg) = company_problem(kind, &settings, &company.iban) {
         egui::Frame::new().fill(egui::Color32::from_rgb(0xff, 0xf4, 0xd6)).corner_radius(8.0).inner_margin(egui::Margin::symmetric(14, 10)).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
+            theme::split_row(ui, "bank:avviso", |ui| {
                 ui.label(RichText::new(format!("{}  {}", icon::WARNING, msg)).color(theme::WARNING));
                 ui.label(theme::muted("I codici li comunica la banca insieme al servizio di home banking."));
+            }, |ui| {
                 if theme::ghost(ui, true, icon::ARROW_RIGHT, "Inserisci i codici").clicked() {
                     cx.nav.push(Nav::BankSettings);
                 }
@@ -314,14 +319,13 @@ fn pending_view(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, kind: BankKind,
         if theme::button_enabled(ui, has, icon::PRINTER, "Stampa distinta").on_hover_text("Solo stampa: non registra la distinta").clicked() {
             st.ask = Some(BankOp::Print);
         }
-        ui.label(theme::muted(format!("{} spuntate · € {}", selected.len(), eur(sel_total))));
+        ui.label(theme::muted(format!("{} · € {}", widgets::count(selected.len(), "spuntata", "spuntate"), eur(sel_total))));
         if kind == BankKind::Sct {
             ui.label(theme::muted("Esecuzione il"));
             widgets::date_field(ui, "sct_exec", &mut st.execution);
         }
         }, |ui| {
-            widgets::opt_date_field(ui, "bank_until", &mut st.until);
-            ui.label(theme::muted("Solo scadenze fino al"));
+            widgets::opt_date(ui, "bank_until", "Solo scadenze fino al", &mut st.until);
         });
     ui.add_space(6.0);
     if list.is_empty() {
@@ -382,7 +386,7 @@ fn pending_view(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, kind: BankKind,
         let mut close = false;
         let cur: Option<DueRow> = st.current.and_then(|id| visible.iter().find(|d| d.id == id)).cloned();
         let sel_ok: Vec<DueRow> = visible.iter().filter(|d| st.sel.contains(&d.id)).cloned().collect();
-        crate::ui::theme::window("Conferma").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ui.ctx(), |ui| {
+        crate::ui::theme::window("Conferma").resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ui.ctx(), |ui| {
             ui.label(RichText::new("Su che voci vuoi eseguire l'operazione?").size(14.0));
             ui.add_space(8.0);
             ui.horizontal(|ui| {
@@ -395,7 +399,7 @@ fn pending_view(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, kind: BankKind,
                 if theme::button(ui, "", &format!("Voci visibili ({})", visible.len())).clicked() {
                     chosen = Some(visible.clone());
                 }
-                if theme::button(ui, "", "Annulla").clicked() {
+                if theme::button(ui, icon::X, "Annulla").clicked() {
                     close = true;
                 }
             });
@@ -416,8 +420,8 @@ fn pending_view(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, kind: BankKind,
         }
     }
     super::theme::split_row(ui, "bank:420", |_| {}, |ui| {
-            st.grid.toolbar(ui, cx.store, cx.msgs, &cols, &list, "Voci della distinta");
-        });
+        st.grid.toolbar(ui, cx.store, cx.msgs, &cols, list, "Voci della distinta");
+    });
     let avail = ui.available_height();
     theme::card_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -453,7 +457,7 @@ fn create(cx: &mut Ctx, st: &mut State, kind: BankKind, dues: &[DueRow]) {
     }
     match bankfiles::issue(cx.store, &p) {
         Ok(b) => {
-            cx.msgs.ok(format!("{} creata: {} voci, € {}. File salvato in {}", b.label(), p.entries, eur(p.total), path.display()));
+            cx.msgs.ok(format!("{} creata: {}, € {}. File salvato in {}", b.label(), widgets::count(p.entries, "voce", "voci"), eur(p.total), path.display()));
             if !p.warnings.is_empty() {
                 cx.msgs.info_dialog("Distinta creata con avvisi", p.warnings.join("\n"));
             }
@@ -497,7 +501,7 @@ fn batches_view(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, list: &[BankBat
         Col::text("kind", "Tipo", 80.0, |b: &BankBatch| b.kind.code().to_string()).hidden().group(),
         Col::new("created", "Creata il", 100.0, |b: &BankBatch| Val::Date(Some(b.created_at.date()))),
         Col::new("date", "Data", 100.0, |b: &BankBatch| Val::Date(Some(b.date))),
-        Col::new("count", "Voci", 60.0, |b: &BankBatch| Val::Num(Decimal::from(b.count as i64), 0)).right(),
+        Col::new("count", "Voci", 60.0, |b: &BankBatch| Val::Num(Decimal::from(b.count), 0)).right(),
         Col::money("total", "Totale", 120.0, |b: &BankBatch| b.total).total(),
         Col::text("status", "Stato", 130.0, |b: &BankBatch| match b.status {
             BatchStatus::Cancelled => "Annullata".to_string(),
@@ -564,7 +568,8 @@ fn batches_view(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, list: &[BankBat
         None => {}
     }
     let Some(id) = st.open_batch else { return };
-    let Ok((b, items)) = cx.store.batch(id) else { return };
+    let (open, _) = super::memo(ui.ctx(), "distinta aperta", cx.store.generation(), id, || cx.store.batch(id).ok());
+    let Some((b, items)) = open.as_ref() else { return };
     ui.add_space(12.0);
     theme::card(
         ui,
@@ -576,17 +581,24 @@ fn batches_view(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, list: &[BankBat
             let today = chrono::Local::now().date_naive();
             egui::ScrollArea::vertical().id_salt("batch_items").max_height(ui.available_height() - 10.0).show(ui, |ui| {
                 egui::Grid::new("batch_items_grid").num_columns(6).spacing([18.0, 10.0]).striped(true).show(ui, |ui| {
-                    for t in ["Scadenza", "Soggetto", "Documento", "Importo", "Stato", ""] {
-                        ui.label(theme::medium(t).size(13.0).color(theme::MUTED));
+                    widgets::heads(ui, &["Scadenza", "Soggetto", "Documento", ">Importo", "Stato", ""]);
+                    // distinta annullata: le voci com'erano (le scadenze sono tornate libere)
+                    for it in &b.old_items {
+                        ui.label(it.date.format("%d/%m/%Y").to_string());
+                        ui.label(&it.party_name);
+                        ui.label(&it.doc_label);
+                        widgets::right(ui, eur(it.amount));
+                        theme::pill(ui, "Annullata", Tone::Neutral);
+                        ui.label("");
+                        ui.end_row();
                     }
-                    ui.end_row();
-                    for it in &items {
+                    for it in items {
                         ui.label(it.due.date.format("%d/%m/%Y").to_string());
                         ui.label(&it.due.party_name);
                         if ui.link(&it.due.doc_label).clicked() {
                             cx.nav.push(Nav::OpenDocument(it.due.document_id));
                         }
-                        ui.label(format!("€ {}", eur(it.amount)));
+                        widgets::right(ui, eur(it.amount));
                         let (t, tone) = if it.unpaid {
                             ("Insoluta", Tone::Negative)
                         } else if it.due.residual() <= Decimal::ZERO {
@@ -616,49 +628,67 @@ fn batches_view(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, list: &[BankBat
 // Impostazioni
 // ----------------------------------------------------------------------
 
-pub fn settings_tab(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut Option<BankSettings>) {
-    let s = st.get_or_insert_with(|| cx.store.bank_settings().unwrap_or_default());
+pub fn save_settings(cx: &mut Ctx, d: &mut Edited<BankSettings>) -> bool {
+    let Some((_, s)) = d.both() else { return true };
+    let s = BankSettings { sia: s.sia.trim().to_ascii_uppercase(), cuc: s.cuc.trim().to_string(), creditor_id: openfatt_bank::normalize_iban(&s.creditor_id), ..s.clone() };
+    let ok = cx.msgs.check(cx.store.set_bank_settings(&s), "Codici della banca salvati").is_some();
+    if ok {
+        d.close();
+    }
+    ok
+}
+
+pub fn settings_tab(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut Edited<BankSettings>) {
+    theme::card(ui, "Codici per l'home banking", |_| {}, |ui| codes_form(ui, cx, st));
+}
+
+fn codes_form(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut Edited<BankSettings>) {
+    let s = st.edit(cx.store.generation(), || cx.store.bank_settings().unwrap_or_default());
     let c = cx.store.company().unwrap_or_default();
-    ui.label("Codici per creare i file da caricare nell'home banking: li comunica la banca insieme al servizio di remote banking (CBI).");
+    ui.label("Codici per creare i file da caricare nell'home banking: li comunica la banca insieme al servizio di remote banking (CBI). Il conto è quello scritto nei dati dell'azienda (Opzioni > Azienda).");
     ui.add_space(8.0);
-    egui::Grid::new("bank_cfg").num_columns(3).spacing([12.0, 10.0]).show(ui, |ui| {
-        ui.label("Conto dell'azienda");
-        let ok = openfatt_bank::it_bank_codes(&c.iban);
+    let name = |ui: &mut egui::Ui, text: &str| theme::field_name(ui, 184.0, text);
+    // la spiegazione accanto al campo va a capo se la finestra è stretta
+    let note = |ui: &mut egui::Ui, text: RichText| {
+        ui.add(egui::Label::new(text).wrap());
+        ui.end_row();
+    };
+    ui.horizontal_wrapped(|ui| {
+        name(ui, "Conto dell'azienda");
         ui.label(theme::medium(if c.iban.is_empty() { "IBAN non indicato".to_string() } else { format!("{}  {}", c.iban, c.bank_name) }));
-        ui.label(match &ok {
-            Some((abi, cab, _)) => RichText::new(format!("ABI {} · CAB {} (si modifica in Azienda)", abi, cab)).color(theme::MUTED),
-            None => RichText::new("serve un IBAN italiano valido in Opzioni > Azienda").color(theme::NEGATIVE),
+        ui.label(match openfatt_bank::it_bank_codes(&c.iban) {
+            Some((abi, cab, _)) => RichText::new(format!("ABI {} · CAB {}", abi, cab)).color(theme::MUTED),
+            None => RichText::new("serve un IBAN italiano valido").color(theme::NEGATIVE),
         });
-        ui.end_row();
-        ui.label("Codice SIA");
-        ui.add(egui::TextEdit::singleline(&mut s.sia).desired_width(90.0).char_limit(5).hint_text("A1B2C"));
-        ui.label(theme::muted("5 caratteri, per le Ri.Ba."));
-        ui.end_row();
-        ui.label("Codice CUC");
-        ui.add(egui::TextEdit::singleline(&mut s.cuc).desired_width(160.0).char_limit(35));
-        ui.label(theme::muted("Codice Unico CBI, per bonifici e addebiti SDD"));
-        ui.end_row();
-        ui.label("Identificativo creditore (CID)");
+    });
+    ui.add_space(4.0);
+    egui::Grid::new("bank_cfg").num_columns(3).spacing([10.0, 8.0]).show(ui, |ui| {
+        name(ui, "Codice SIA");
+        widgets::sized(ui, egui::TextEdit::singleline(&mut s.sia).char_limit(5).hint_text("A1B2C"), 90.0);
+        note(ui, theme::muted("5 caratteri, per le Ri.Ba."));
+        name(ui, "Codice CUC");
+        widgets::sized(ui, egui::TextEdit::singleline(&mut s.cuc).char_limit(35), 160.0);
+        note(ui, theme::muted("Codice Unico CBI, per bonifici e addebiti SDD"));
+        name(ui, "Identificativo creditore (CID)");
         let valid = s.creditor_id.trim().is_empty() || openfatt_bank::creditor_id_valid(&s.creditor_id);
-        ui.add(egui::TextEdit::singleline(&mut s.creditor_id).desired_width(220.0).char_limit(35).text_color(if valid { theme::INK } else { theme::NEGATIVE }).hint_text("IT00ZZZ01234567890"));
-        ui.label(if valid { theme::muted("per gli addebiti SDD") } else { RichText::new("cifre di controllo errate").color(theme::NEGATIVE) });
-        ui.end_row();
-        ui.label("Conto di prima nota");
+        widgets::sized(ui, egui::TextEdit::singleline(&mut s.creditor_id).char_limit(35).text_color(if valid { theme::INK } else { theme::NEGATIVE }).hint_text("IT00ZZZ01234567890"), 220.0);
+        note(ui, if valid { theme::muted("per gli addebiti SDD") } else { RichText::new("cifre di controllo errate").color(theme::NEGATIVE) });
+        name(ui, "Conto di prima nota");
         let accounts = cx.store.accounts().unwrap_or_default();
-        egui::ComboBox::from_id_salt("bank_account").selected_text(if s.account.is_empty() { "Banca".to_string() } else { s.account.clone() }).show_ui(ui, |ui| {
+        egui::ComboBox::from_id_salt("bank_account").width(168.0).selected_text(if s.account.is_empty() { "Banca".to_string() } else { s.account.clone() }).show_ui(ui, |ui| {
             for a in &accounts {
                 ui.selectable_value(&mut s.account, a.clone(), a);
             }
         });
-        ui.label(theme::muted("dove registrare incassi e pagamenti delle distinte"));
-        ui.end_row();
+        note(ui, theme::muted("dove registrare incassi e pagamenti delle distinte"));
     });
     ui.add_space(10.0);
-    if theme::primary(ui, icon::FLOPPY_DISK, "Salva").clicked() {
-        s.sia = s.sia.trim().to_ascii_uppercase();
-        s.creditor_id = openfatt_bank::normalize_iban(&s.creditor_id);
-        cx.msgs.check(cx.store.set_bank_settings(s), "Codici della banca salvati");
-    }
+    ui.horizontal(|ui| {
+        if theme::primary(ui, icon::FLOPPY_DISK, "Salva").clicked() {
+            save_settings(cx, st);
+        }
+        st.status(ui);
+    });
     ui.add_space(14.0);
     ui.label(theme::muted("Formati prodotti: Ri.Ba. nel tracciato CBI a 120 caratteri; addebiti diretti SEPA (Core e B2B) nel formato XML CBI SDD 00.01.01; bonifici SEPA nel formato XML CBI CBIPaymentRequest 00.04.01 (in vigore dal 17/03/2024). Se la banca chiede un formato diverso, verificare con la banca prima del caricamento."));
 }

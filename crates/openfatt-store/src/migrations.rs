@@ -469,21 +469,81 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     );
     CREATE INDEX ix_pinned_notes ON pinned_notes(entity, entity_id);
     "#,
+    // cronologia dei documenti e cestino; incasso registrato da ogni voce di distinta; voci
+    // delle distinte annullate tenute come copia (così i loro documenti si possono correggere);
+    // invii PEC di cui non si conosce l'esito
+    r#"
+    CREATE TABLE doc_history(
+        id INTEGER PRIMARY KEY,
+        document_id INTEGER NOT NULL,
+        ts TEXT NOT NULL,
+        user TEXT NOT NULL DEFAULT '',
+        version INTEGER NOT NULL,
+        total TEXT NOT NULL DEFAULT '0',
+        data TEXT NOT NULL
+    );
+    CREATE INDEX ix_doc_history ON doc_history(document_id, id);
+    CREATE TABLE trash(
+        id INTEGER PRIMARY KEY,
+        ts TEXT NOT NULL,
+        user TEXT NOT NULL DEFAULT '',
+        entity TEXT NOT NULL,
+        entity_id INTEGER NOT NULL,
+        kind TEXT NOT NULL DEFAULT '',
+        title TEXT NOT NULL DEFAULT '',
+        data TEXT NOT NULL
+    );
+    ALTER TABLE bank_batch_items ADD COLUMN payment_id INTEGER;
+    ALTER TABLE bank_batches ADD COLUMN old_items TEXT;
+    ALTER TABLE einvoices ADD COLUMN unsure INTEGER NOT NULL DEFAULT 0;
+    CREATE INDEX ix_parties_tax_code ON parties(tax_code);
+    -- partite IVA scritte con "IT" davanti: le fatture ricevute non trovavano il fornitore
+    UPDATE parties SET data = json_set(data, '$.vat_number', substr(vat_number, 3)), vat_number = substr(vat_number, 3)
+     WHERE vat_number GLOB 'IT[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]' AND json_valid(data);
+    CREATE INDEX ix_einvoices_hash ON einvoices(direction, hash);
+    CREATE INDEX ix_einvoices_number ON einvoices(direction, doc_number, doc_date);
+    -- acquisti registrati (o arrivati) molto dopo la loro data, e documenti in valuta: pochi, da
+    -- trovare senza rileggere tutti gli altri
+    CREATE INDEX ix_einvoices_received ON einvoices(direction, created_at, document_id);
+    CREATE INDEX ix_documents_registered ON documents(json_extract(data, '$.registered')) WHERE json_extract(data, '$.registered') IS NOT NULL;
+    CREATE INDEX ix_documents_foreign ON documents(id) WHERE COALESCE(json_extract(data, '$.currency'), '') NOT IN ('', 'EUR');
+    UPDATE bank_batches SET old_items = (
+        SELECT json_group_array(json_object('party', COALESCE(d.party_name, ''), 'kind', d.kind, 'number', d.number, 'series', COALESCE(d.series, ''),
+                                            'doc_date', d.date, 'date', s.date, 'amount', i.amount, 'reference', COALESCE(i.ref, '')))
+        FROM bank_batch_items i JOIN due_dates s ON s.id = i.due_id JOIN documents d ON d.id = s.document_id WHERE i.batch_id = bank_batches.id)
+     WHERE status = 'ANNULLATA';
+    DELETE FROM bank_batch_items WHERE batch_id IN (SELECT id FROM bank_batches WHERE status = 'ANNULLATA');
+    "#,
 ];
 
-pub fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
-    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+pub fn migrate(conn: &mut Connection) -> crate::Result<()> {
+    let version = user_version(conn)?;
+    // un archivio aggiornato da una versione più recente può avere dati che questa non conosce e
+    // che cancellerebbe salvando
+    if version > MIGRATIONS.len() as i64 {
+        return Err(crate::StoreError::Invalid(
+            "Questo archivio è stato aggiornato da una versione più recente di openFatt: per aprirlo installare l'ultima versione anche su questo computer".into(),
+        ));
+    }
     for (i, sql) in MIGRATIONS.iter().enumerate() {
         let v = (i + 1) as i64;
         if v <= version {
             continue;
         }
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        // intanto un'altra postazione può averlo già aggiornato
+        if user_version(&tx)? >= v {
+            continue;
+        }
         tx.execute_batch(sql)?;
         tx.pragma_update(None, "user_version", v)?;
         tx.commit()?;
     }
     Ok(())
+}
+
+fn user_version(conn: &Connection) -> rusqlite::Result<i64> {
+    conn.query_row("PRAGMA user_version", [], |r| r.get(0))
 }
 
 /// Trigger e viste dell'archivio: (tipo, nome, istruzione).

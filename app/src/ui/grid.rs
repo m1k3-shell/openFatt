@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use chrono::NaiveDate;
 use eframe::egui::{self, Ui};
 use egui_extras::{Column, TableBuilder};
+use openfatt_core::find::{fold, Query};
 use openfatt_interop::table::{XColumn, XValue};
 use openfatt_store::Store;
 use rust_decimal::prelude::ToPrimitive;
@@ -15,8 +16,86 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
 use super::theme::{self, icon};
-use super::widgets::eur;
+use super::widgets::{count, eur};
 use super::Msgs;
+
+/// Contenuto di una cella allineato a destra come gli importi delle altre colonne.
+pub fn right_cell(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        ui.add_space(8.0);
+        add(ui);
+    });
+}
+
+/// Altezza minima delle righe di un elenco: sotto questa misura scorre la schermata (se ne può
+/// scegliere un'altra con [`Grid::min_body`]).
+const MIN_BODY: f32 = 200.0;
+
+/// Rientro del testo dal bordo dell'elenco (prima colonna, totali).
+const INDENT: f32 = 6.0;
+
+/// Margini dell'elenco che si disegna da solo il suo riquadro: a sinistra e a destra quanto
+/// sporgono le fasce delle righe scelte e dell'intestazione.
+const FRAME: egui::Margin = egui::Margin { left: 4, right: 4, top: 1, bottom: 7 };
+
+/// Dietro l'elenco c'è già un fondo bianco (una scheda, una finestra)? Altrimenti se lo fa lui.
+fn on_surface(ui: &Ui) -> bool {
+    ui.stack().iter().map(|s| s.frame().fill).find(|c| c.a() > 0).is_some_and(|c| c == theme::SURFACE)
+}
+
+fn next_shape(ui: &Ui) -> egui::layers::ShapeIdx {
+    ui.ctx().graphics_mut(|g| g.entry(ui.layer_id()).next_idx())
+}
+
+/// Sulle righe scelte a fondo pieno i testi colorati (stati, importi, collegamenti) non si
+/// leggerebbero: quelli disegnati da `from` in poi prendono il colore della riga scelta, tranne
+/// quelli che hanno già un loro riquadro (pulsanti, etichette).
+fn readable_on_selection(ui: &Ui, from: egui::layers::ShapeIdx) {
+    fn recolor(shape: &mut egui::Shape, color: egui::Color32, boxes: &mut Vec<egui::Rect>) {
+        match shape {
+            egui::Shape::Vec(v) => v.iter_mut().for_each(|s| recolor(s, color, boxes)),
+            egui::Shape::Rect(r) if r.fill.a() > 128 => boxes.push(r.rect),
+            egui::Shape::Text(t) => {
+                let middle = t.visual_bounding_rect().center();
+                if !boxes.iter().any(|b| b.contains(middle)) {
+                    t.override_text_color = Some(color);
+                }
+            }
+            _ => {}
+        }
+    }
+    let color = ui.visuals().selection.stroke.color;
+    ui.ctx().graphics_mut(|g| {
+        let list = g.entry(ui.layer_id());
+        let mut boxes = Vec::new();
+        for i in from.0..list.next_idx().0 {
+            list.mutate_shape(egui::layers::ShapeIdx(i), |s| recolor(&mut s.shape, color, &mut boxes));
+        }
+    });
+}
+
+/// Di quanti gradini del 5% si stringono al massimo le colonne di testo larghe quando manca poco
+/// spazio; oltre, l'elenco tiene le sue larghezze e scorre di lato.
+const TIGHTEST: u8 = 6;
+
+#[cfg(test)]
+thread_local! {
+    /// Gli elenchi disegnati (collaudi): nome, larghezza delle colonne visibili e spazio che c'era.
+    /// Vero = scorre di lato.
+    pub static WIDE: std::cell::RefCell<Vec<(&'static str, f32, f32, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Le zone che nella finestra stretta scorrono di lato, come un foglio di calcolo: elenchi con
+    /// tante colonne e righe dei documenti.
+    pub static SIDEWAYS: std::cell::RefCell<Vec<egui::Rect>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Una tabella che, se la finestra è stretta, scorre di lato per scelta: la prova delle misure
+/// non la conta fra le cose tagliate.
+pub fn note_sideways<R>(_out: &egui::scroll_area::ScrollAreaOutput<R>) {
+    #[cfg(test)]
+    if _out.content_size.x > _out.inner_rect.width() + 0.5 {
+        SIDEWAYS.with_borrow_mut(|v| v.push(_out.inner_rect));
+    }
+}
 
 /// Valore di una cella: serve per ordinare, raggruppare, sommare ed esportare.
 #[derive(Debug, Clone, PartialEq)]
@@ -97,6 +176,10 @@ impl<'a, T> Col<'a, T> {
         let mut c = Self::new(id, title, width, move |t| Val::Money(f(t)));
         c.right = true;
         c
+    }
+    /// Può stringersi un po' quando manca spazio: testi larghi, non i comandi (senza titolo).
+    fn elastic(&self) -> bool {
+        self.width >= 180.0 && !self.right && !self.total && !self.title.is_empty()
     }
     /// Nascosta finché l'utente non la mostra.
     pub fn hidden(mut self) -> Self {
@@ -210,8 +293,8 @@ impl Filter {
     }
 
     fn text_matches(&self, value: &str) -> bool {
-        let v = value.trim().to_lowercase();
-        let q = self.text.trim().to_lowercase();
+        let v = fold(value.trim());
+        let q = fold(self.text.trim());
         match self.op {
             TextOp::IsEmpty => v.is_empty(),
             TextOp::NotEmpty => !v.is_empty(),
@@ -280,6 +363,8 @@ pub struct Grid {
     collapsed: BTreeSet<String>,
     pub selected: BTreeSet<i64>,
     anchor: Option<i64>,
+    /// Riga corrente quando si estende la scelta con Maiusc e le frecce (l'altro capo è `anchor`).
+    cursor: Option<i64>,
     /// Versione dei dati passati dalla schermata: finché non cambia (con le stesse scelte di
     /// ordinamento e gruppi) ordine, gruppi e totali non si ricalcolano. 0 = sempre.
     pub version: u64,
@@ -293,9 +378,18 @@ pub struct Grid {
     pub keep_selection: bool,
     /// Righe scelte con fondo chiaro invece che pieno (elenchi con azioni nelle righe).
     pub soft_selection: bool,
+    /// Cosa si legge al posto delle righe quando non ce ne sono.
+    pub empty: &'static str,
+    /// Altezza minima delle righe quando l'elenco divide la schermata con altro (0 = la solita).
+    pub min_body: f32,
     /// Revisione delle larghezze: egui le ricorda per posizione, quindi quando le colonne
     /// di un elenco cambiano si alza per ripartire dalle larghezze iniziali.
     widths_rev: u8,
+    /// Come era disposto l'elenco l'ultima volta (scorre di lato, gradini tolti alle colonne) e a
+    /// che altezza era arrivato: cambiando disposizione per egui la tabella è un'altra, e
+    /// ripartirebbe dalla prima riga.
+    layout: (bool, u8),
+    offset: f32,
 }
 
 struct Cached {
@@ -314,7 +408,135 @@ pub struct Events {
     pub clicked: Option<i64>,
 }
 
+/// Cosa chiede la tastiera all'elenco.
+enum Step {
+    /// Di quante righe spostarsi.
+    By(i64),
+    First,
+    Last,
+}
+
+/// Elenco che riceve i tasti: nome e ultimo passaggio in cui è stato disegnato.
+type Active = (&'static str, u64);
+
+/// Un campo aveva il cursore? (passaggio, adesso, nel passaggio prima)
+#[derive(Clone, Copy, Default)]
+struct Typing {
+    pass: u64,
+    now: bool,
+    before: bool,
+}
+
+/// Elenco senza righe: lo dice al centro, dove ci sarebbero.
+pub fn nothing_here(ui: &Ui, area: egui::Rect, text: &str) {
+    let mut job = egui::text::LayoutJob::simple(text.to_string(), egui::FontId::proportional(13.5), theme::MUTED, (area.width() - 40.0).clamp(80.0, 460.0));
+    job.halign = egui::Align::Center;
+    let galley = ui.fonts(|f| f.layout_job(job));
+    let symbol = ui.fonts(|f| f.layout_no_wrap(icon::TRAY.to_string(), egui::FontId::proportional(26.0), theme::CHART_MUTED));
+    let height = symbol.size().y + 6.0 + galley.size().y;
+    // un po' sopra la metà; negli elenchi alti non oltre un terzo, altrimenti sembra perso nel vuoto
+    let top = area.top() + ((area.height() - height) * 0.38).clamp(4.0, 150.0);
+    let p = ui.painter().with_clip_rect(area.intersect(ui.clip_rect()));
+    p.galley(egui::pos2(area.center().x - symbol.size().x / 2.0, top), symbol.clone(), theme::CHART_MUTED);
+    p.galley(egui::pos2(area.center().x, top + symbol.size().y + 6.0), galley, theme::MUTED);
+}
+
+fn active_id() -> egui::Id {
+    egui::Id::new("grid_active")
+}
+
 impl Grid {
+    /// I tasti sono per questo elenco: è l'ultimo cliccato (o il primo della schermata), non si
+    /// sta scrivendo in un campo e non c'è una domanda aperta sopra.
+    fn takes_keys(&self, ui: &Ui) -> bool {
+        let ctx = ui.ctx();
+        let pass = ctx.cumulative_pass_nr();
+        // un campo lasciato con Invio non è più attivo già in questo passaggio: quell'Invio era
+        // per lui, non per l'elenco
+        let now = ctx.memory(|m| m.focused().is_some());
+        let typing_id = egui::Id::new("grid_typing");
+        let mut t: Typing = ctx.data(|d| d.get_temp(typing_id)).unwrap_or_default();
+        if t.pass != pass {
+            t = Typing { pass, now, before: t.pass + 1 == pass && t.now };
+            ctx.data_mut(|d| d.insert_temp(typing_id, t));
+        }
+        let (name, seen): Active = ctx.data(|d| d.get_temp(active_id())).unwrap_or(("", 0));
+        if name != self.name && seen + 1 >= pass {
+            return false;
+        }
+        ctx.data_mut(|d| d.insert_temp(active_id(), (self.name, pass)));
+        !now && !t.before && ui.is_enabled() && ctx.memory(|m| m.allows_interaction(ui.layer_id()) && !m.any_popup_open())
+    }
+
+    /// Frecce, Pag su e giù, Inizio e Fine spostano la riga corrente (con Maiusc estendono la
+    /// scelta), Invio la apre, Ctrl A sceglie tutte. Restituisce la riga da rendere visibile.
+    fn keyboard(&mut self, ui: &mut Ui, lines: &[Line], key_of: impl Fn(usize) -> i64, page: i64, checkboxes: bool, ev: &mut Events) -> Option<usize> {
+        if !self.takes_keys(ui) {
+            return None;
+        }
+        use egui::{Key, Modifiers};
+        let (step, extend, enter, all) = ui.input_mut(|i| {
+            let mut count = |m: Modifiers, k: Key| i.count_and_consume_key(m, k) as i64;
+            let moves = |count: &mut dyn FnMut(Modifiers, Key) -> i64, m: Modifiers| {
+                let by = count(m, Key::ArrowDown) - count(m, Key::ArrowUp) + page * (count(m, Key::PageDown) - count(m, Key::PageUp));
+                if by != 0 {
+                    Some(Step::By(by))
+                } else if count(m, Key::Home) > 0 {
+                    Some(Step::First)
+                } else if count(m, Key::End) > 0 {
+                    Some(Step::Last)
+                } else {
+                    None
+                }
+            };
+            // con Maiusc prima: i tasti senza modificatori valgono anche con Maiusc premuto
+            let extended = moves(&mut count, Modifiers::SHIFT);
+            let extend = extended.is_some();
+            let step = extended.or_else(|| moves(&mut count, Modifiers::NONE));
+            (step, extend, count(Modifiers::NONE, Key::Enter) > 0, count(Modifiers::COMMAND, Key::A) > 0)
+        });
+        let current = self.cursor.or(self.anchor).filter(|k| self.keep_selection || self.selected.contains(k));
+        if enter {
+            if let Some(k) = current {
+                ev.opened = Some(k);
+            }
+        }
+        if step.is_none() && !all {
+            return None;
+        }
+        let items: Vec<(usize, i64)> = lines.iter().enumerate().filter_map(|(n, l)| if let Line::Item(r) = l { Some((n, key_of(*r))) } else { None }).collect();
+        if items.is_empty() {
+            return None;
+        }
+        if all && (checkboxes || !self.keep_selection) {
+            self.selected = items.iter().map(|x| x.1).collect();
+        }
+        let step = step?;
+        let last = items.len() as i64 - 1;
+        let at = current.and_then(|k| items.iter().position(|x| x.1 == k)).map(|p| p as i64);
+        let to = match (step, at) {
+            (Step::First, _) => 0,
+            (Step::Last, _) => last,
+            (Step::By(n), Some(p)) => (p + n).clamp(0, last),
+            (Step::By(_), None) => 0,
+        };
+        let (line, k) = items[to as usize];
+        let from = self.anchor.filter(|_| extend && !self.keep_selection).and_then(|a| items.iter().position(|x| x.1 == a)).map(|p| p as i64);
+        if let Some(a) = from {
+            self.selected = items[a.min(to) as usize..=a.max(to) as usize].iter().map(|x| x.1).collect();
+            self.cursor = Some(k);
+        } else {
+            self.cursor = None;
+            self.anchor = Some(k);
+            if !self.keep_selection {
+                self.selected.clear();
+                self.selected.insert(k);
+            }
+        }
+        ev.clicked = Some(k);
+        Some(line)
+    }
+
     pub fn new(name: &'static str) -> Self {
         Grid { name, ..Default::default() }
     }
@@ -322,6 +544,12 @@ impl Grid {
     /// Nuova revisione delle larghezze delle colonne (vedi `widths_rev`).
     pub fn widths_rev(mut self, rev: u8) -> Self {
         self.widths_rev = rev;
+        self
+    }
+
+    /// Avviso al posto delle righe quando non ce ne sono (vedi `empty`).
+    pub fn empty(mut self, text: &'static str) -> Self {
+        self.empty = text;
         self
     }
 
@@ -385,7 +613,19 @@ impl Grid {
 
     /// La riga rispetta i filtri in vigore.
     pub fn accepts<T>(&self, cols: &[Col<T>], row: &T) -> bool {
-        !self.filtering() || self.passes(cols, row)
+        !self.filtering() || self.passes(&Query::new(&self.search_all), cols, row)
+    }
+
+    /// Righe che l'elenco mostra (filtri compresi), nell'ordine in cui si vedono: i comandi
+    /// "su tutti" valgono per queste e non per le righe nascoste dai filtri.
+    pub fn visible_keys(&self) -> &[i64] {
+        self.cache.as_ref().map(|c| c.keys.as_slice()).unwrap_or(&[])
+    }
+
+    /// Cerca il testo in tutte le colonne, come dalla finestra dei filtri.
+    #[cfg(test)]
+    pub fn filter_by(&mut self, text: &str) {
+        self.search_all = text.into();
     }
 
     /// Ultima riga cliccata.
@@ -398,13 +638,16 @@ impl Grid {
         self.filters.iter().any(|f| f.col == col && f.is_set())
     }
 
-    fn passes<T>(&self, cols: &[Col<T>], row: &T) -> bool {
+    fn passes<T>(&self, q: &Query, cols: &[Col<T>], row: &T) -> bool {
         let all_ok = self.filters.iter().all(|f| cols.iter().find(|c| c.id == f.col).is_none_or(|c| f.matches(&(c.value)(row))));
         if !all_ok {
             return false;
         }
-        let q = self.search_all.trim().to_lowercase();
-        q.is_empty() || q.split_whitespace().all(|w| cols.iter().any(|c| (c.value)(row).text().to_lowercase().contains(w)))
+        if q.is_empty() {
+            return true;
+        }
+        let texts: Vec<String> = cols.iter().map(|c| (c.value)(row).text()).collect();
+        q.matches(&texts.iter().map(String::as_str).collect::<Vec<_>>())
     }
 
     /// Tipo di dato di una colonna, ricavato dai valori.
@@ -428,10 +671,11 @@ impl Grid {
         let today = chrono::Local::now().date_naive();
         let mut remove = None;
         let mut close = false;
-        crate::ui::theme::window(format!("Filtri: {}", title)).id(egui::Id::new(("grid_filters", self.name))).open(&mut open).default_width(660.0).collapsible(false).show(ctx, |ui| {
+        let (name, version) = (self.name, self.version);
+        crate::ui::theme::window(format!("Filtri: {}", title)).id(egui::Id::new(("grid_filters", self.name))).open(&mut open).default_width(660.0).show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.label("Cerca in tutte le colonne");
-                ui.add(egui::TextEdit::singleline(&mut self.search_all).desired_width(320.0).hint_text("una o più parole"));
+                super::widgets::sized(ui, egui::TextEdit::singleline(&mut self.search_all).hint_text("una o più parole"), 320.0);
             });
             ui.add_space(6.0);
             egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
@@ -461,17 +705,15 @@ impl Grid {
                                             }
                                         }
                                     });
-                                    ui.label("dal");
-                                    super::widgets::opt_date_field(ui, "from", &mut f.from);
-                                    ui.label("al");
-                                    super::widgets::opt_date_field(ui, "to", &mut f.to);
+                                    super::widgets::opt_date(ui, "from", "dal", &mut f.from);
+                                    super::widgets::opt_date(ui, "to", "al", &mut f.to);
                                 }
                                 Kind::Number => {
                                     let field = |ui: &mut Ui, label: &str, salt: &str, v: &mut Option<Decimal>| {
                                         ui.label(label);
                                         let id = ui.make_persistent_id(salt);
-                                        let mut s: String = ui.data_mut(|d| d.get_temp(id)).unwrap_or_else(|| v.map(|x| openfatt_core::money::fmt_it_trim(x, 0, 4)).unwrap_or_default());
-                                        if ui.add(egui::TextEdit::singleline(&mut s).desired_width(90.0).horizontal_align(egui::Align::RIGHT)).changed() {
+                                        let mut s: String = ui.data_mut(|d| d.get_temp(id)).unwrap_or_else(|| v.map(|x| openfatt_core::money::fmt_edit(x, 4)).unwrap_or_default());
+                                        if super::widgets::sized(ui, egui::TextEdit::singleline(&mut s).horizontal_align(egui::Align::RIGHT), 90.0).changed() {
                                             *v = openfatt_core::money::parse_dec(&s);
                                         }
                                         ui.data_mut(|d| d.insert_temp(id, s));
@@ -480,8 +722,8 @@ impl Grid {
                                     field(ui, "a", "max", &mut f.max);
                                 }
                                 Kind::Bool => {
-                                    ui.radio_value(&mut f.flag, Some(true), "Sì");
-                                    ui.radio_value(&mut f.flag, Some(false), "No");
+                                    theme::choice(ui, &mut f.flag, Some(true), "Sì");
+                                    theme::choice(ui, &mut f.flag, Some(false), "No");
                                 }
                                 Kind::Text => {
                                     egui::ComboBox::from_id_salt("op").width(100.0).selected_text(f.op.label()).show_ui(ui, |ui| {
@@ -490,24 +732,28 @@ impl Grid {
                                         }
                                     });
                                     if f.op.needs_text() {
-                                        ui.add(egui::TextEdit::singleline(&mut f.text).desired_width(190.0));
+                                        super::widgets::sized(ui, egui::TextEdit::singleline(&mut f.text), 190.0);
                                         // valori presenti, se sono pochi: si sceglie invece di scrivere
                                         if rows.len() <= 50_000 {
-                                            let mut values: BTreeSet<String> = BTreeSet::new();
-                                            for r in rows {
-                                                let t = (c.value)(r).text();
-                                                if !t.trim().is_empty() {
-                                                    values.insert(t);
+                                            let key = (version, rows.len(), f.col.clone());
+                                            let (values, _) = super::memo(ui.ctx(), ("grid_values", name, n), version, key, || {
+                                                let mut values: BTreeSet<String> = BTreeSet::new();
+                                                for r in rows {
+                                                    let t = (c.value)(r).text();
+                                                    if !t.trim().is_empty() {
+                                                        values.insert(t);
+                                                    }
+                                                    if values.len() > 60 {
+                                                        break;
+                                                    }
                                                 }
-                                                if values.len() > 60 {
-                                                    break;
-                                                }
-                                            }
-                                            if values.len() <= 60 {
-                                                ui.menu_button(icon::CARET_DOWN, |ui| {
+                                                values
+                                            });
+                                            if (1..=60).contains(&values.len()) {
+                                                theme::menu(ui, icon::CARET_DOWN, |ui| {
                                                     egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
-                                                        for v in values {
-                                                            if ui.button(&v).clicked() {
+                                                        for v in values.iter() {
+                                                            if ui.button(v).clicked() {
                                                                 f.text = v.clone();
                                                                 f.op = TextOp::Equals;
                                                                 ui.close_menu();
@@ -546,8 +792,9 @@ impl Grid {
                     if theme::primary(ui, icon::CHECK, "Chiudi").clicked() {
                         close = true;
                     }
-                    let n = rows.iter().filter(|r| self.passes(cols, *r)).count();
-                    ui.label(theme::muted(format!("{} di {} righe", n, rows.len())));
+                    // le righe che restano le ha già contate l'elenco: con archivi grandi
+                    // ricontarle a ogni disegno rallenterebbe la scrittura del filtro
+                    ui.label(theme::muted(format!("{} di {} righe", self.shown, rows.len())));
                 });
             });
         });
@@ -593,7 +840,8 @@ impl Grid {
 
     /// Indici delle righe in ordine (gruppo, poi ordinamento scelto), filtri applicati.
     fn sorted<T>(&self, cols: &[Col<T>], rows: &[T]) -> Vec<usize> {
-        let mut idx: Vec<usize> = (0..rows.len()).filter(|i| !self.filtering() || self.passes(cols, &rows[*i])).collect();
+        let (filtering, q) = (self.filtering(), Query::new(&self.search_all));
+        let mut idx: Vec<usize> = (0..rows.len()).filter(|i| !filtering || self.passes(&q, cols, &rows[*i])).collect();
         let sort = self.prefs.sort.as_ref().and_then(|(id, desc)| cols.iter().find(|c| c.id == id).map(|c| (c, *desc)));
         let group = self.prefs.group.as_ref().and_then(|id| cols.iter().find(|c| c.id == id));
         if sort.is_none() && group.is_none() {
@@ -661,7 +909,7 @@ impl Grid {
         if self.filters_open {
             self.filter_window(ui.ctx(), cols, rows, title);
         }
-        egui::menu::menu_custom_button(ui, theme::button_widget(icon::COLUMNS, "Colonne"), |ui| {
+        theme::menu_with(ui, theme::button_widget(icon::COLUMNS, "Colonne"), |ui| {
             ui.set_min_width(260.0);
             ui.label(theme::muted("Mostra, nascondi e sposta le colonne").size(12.0));
             let order = self.ordered(cols);
@@ -702,7 +950,7 @@ impl Grid {
         let groupable: Vec<&Col<T>> = cols.iter().filter(|c| c.group).collect();
         if !groupable.is_empty() {
             let current = self.prefs.group.as_ref().and_then(|id| cols.iter().find(|c| c.id == id)).map(|c| c.title).unwrap_or("nessuno");
-            egui::ComboBox::from_id_salt(("group", self.name)).selected_text(format!("{} Raggruppa: {}", icon::TREE_STRUCTURE, current)).width(210.0).show_ui(ui, |ui| {
+            egui::ComboBox::from_id_salt(("group", self.name)).selected_text(format!("{} Raggruppa: {}", icon::TREE_STRUCTURE, current)).width(150.0).show_ui(ui, |ui| {
                 if ui.selectable_label(self.prefs.group.is_none(), "nessuno").clicked() {
                     self.prefs.group = None;
                     changed = true;
@@ -742,7 +990,7 @@ impl Grid {
                     })
                     .collect();
                 match openfatt_interop::table::export_table(&p, title, title, &xcols, &data) {
-                    Ok(_) => msgs.ok(format!("{} righe esportate in {}", data.len(), p.display())),
+                    Ok(_) => msgs.ok(format!("{} in {}", count(data.len(), "riga esportata", "righe esportate"), p.display())),
                     Err(e) => msgs.err(e),
                 }
             }
@@ -757,6 +1005,12 @@ impl Grid {
     pub fn show<T>(&mut self, ui: &mut Ui, store: &Store, cols: &[Col<T>], rows: &[T], key: impl Fn(&T) -> i64, height: f32, checkboxes: bool, row_h: f32) -> Events {
         self.load(store);
         let mut ev = Events::default();
+        // il fotogramma (invisibile) con cui una finestra misura il contenuto: la tabella
+        // stringerebbe le colonne al testo che trova, invece di usare le loro larghezze
+        if ui.is_sizing_pass() {
+            ui.allocate_space(egui::vec2(ui.available_width(), height));
+            return ev;
+        }
         let vis: Vec<usize> = self.ordered(cols).into_iter().filter(|i| self.visible(&cols[*i])).collect();
         let ckey = format!("{}|{}|{:?}|{:?}|{:?}|{:?}|{:?}|{}", self.version, rows.len(), self.prefs.sort, self.prefs.group, self.collapsed, vis, self.filters, self.search_all);
         let fresh = self.version != 0 && self.cache.as_ref().map(|c| c.key == ckey).unwrap_or(false);
@@ -775,6 +1029,7 @@ impl Grid {
         // spazio senza superarlo (altrimenti la schermata scorrerebbe di qualche punto)
         let fit_id = egui::Id::new(("grid_fit", self.name));
         let extra: f32 = ui.ctx().data(|d| d.get_temp(fit_id)).unwrap_or(0.0);
+        let min_body = if self.min_body > 0.0 { self.min_body } else { MIN_BODY };
         let requested = height;
         let top = ui.cursor().top();
         let mut height = (height - extra).min(ui.available_height());
@@ -782,10 +1037,29 @@ impl Grid {
             self.active_filters(ui, cols, rows.len());
             height -= 26.0;
         }
+        // da solo sul fondo colorato della schermata: riquadro bianco come le altre schede
+        let mut card = (!on_surface(ui)).then(|| theme::card_frame().inner_margin(FRAME).begin(ui));
+        if card.is_some() {
+            height -= (FRAME.top + FRAME.bottom) as f32 + 2.0;
+        }
+        let outer = ui;
+        let outer_clip = outer.clip_rect();
+        let ui = match card.as_mut() {
+            Some(c) => &mut c.content_ui,
+            None => {
+                // il fondo della riga scelta è un po' più largo della riga: dentro una scheda
+                // della schermata non deve uscire dai suoi bordi
+                let r = outer.max_rect();
+                outer.set_clip_rect(outer_clip.intersect(egui::Rect::from_x_y_ranges(r.x_range(), outer_clip.y_range())));
+                &mut *outer
+            }
+        };
         if !self.selected.is_empty() {
             let present: std::collections::HashSet<i64> = keys_in_order.iter().copied().collect();
             self.selected.retain(|k| present.contains(k));
         }
+        let page = ((height / (row_h + ui.spacing().item_spacing.y)) as i64 - 2).max(1);
+        let scroll_to = self.keyboard(ui, lines, |r| key(&rows[r]), page, checkboxes, &mut ev);
         let mut sort_click: Option<&'static str> = None;
         let mut toggle_group: Option<String> = None;
         let mut click: Option<(i64, egui::Modifiers)> = None;
@@ -812,39 +1086,65 @@ impl Grid {
             ui.visuals_mut().selection.stroke.color = egui::Color32::WHITE;
         }
         // con molte colonne (finestra stretta) è la tabella a scorrere in orizzontale, come in
-        // un foglio di calcolo: titolo, filtri e comandi della schermata restano fermi
-        let natural: f32 = if checkboxes { 34.0 } else { 0.0 } + vis.iter().map(|i| cols[*i].width.max(40.0) + 8.0).sum::<f32>();
-        let wide = natural > ui.available_width() + 1.0;
+        // un foglio di calcolo: titolo, filtri e comandi della schermata restano fermi; se manca
+        // poco si stringono prima i testi larghi, che lasciano quasi sempre spazio libero
+        // (la prima colonna è più larga di quanto il suo testo rientra dal bordo)
+        let indented = |n: usize| !checkboxes && n == 0 && vis.first().is_some_and(|i| !cols[*i].right);
+        let wide_of = |n: usize, i: usize| if indented(n) { cols[i].width + INDENT } else { cols[i].width };
+        let natural: f32 = if checkboxes { 34.0 } else { 0.0 } + vis.iter().enumerate().map(|(n, i)| wide_of(n, *i).max(40.0) + 8.0).sum::<f32>();
+        let room = ui.available_width() - ui.spacing().scroll.allocated_width();
+        let elastic: f32 = vis.iter().filter(|i| cols[**i].elastic()).map(|i| cols[*i].width).sum();
+        let missing = (natural - room - 1.0).max(0.0);
+        let steps = if missing > 0.0 && elastic > 0.0 { (missing / (elastic * 0.05)).ceil().min(100.0) as u8 } else { 0 };
+        let wide = missing > 0.0 && (steps == 0 || steps > TIGHTEST);
+        let steps = if wide { 0 } else { steps };
+        let kept_offset = (self.layout != (wide, steps)).then_some(self.offset);
+        self.layout = (wide, steps);
+        let mut offset = self.offset;
+        let table_top = ui.cursor().top();
+        #[cfg(test)]
+        WIDE.with_borrow_mut(|w| w.push((self.name, natural, room, wide)));
         let mut draw = |ui: &mut Ui| {
-        let mut tb = TableBuilder::new(ui)
-            .id_salt(("grid", self.name, self.widths_rev))
+        let tb = TableBuilder::new(ui);
+        // ogni gradino ricorda le sue larghezze; senza gradini il nome resta quello di sempre
+        let tb = if steps == 0 { tb.id_salt(("grid", self.name, self.widths_rev)) } else { tb.id_salt(("grid", self.name, self.widths_rev, steps)) };
+        let mut tb = tb
             .striped(false)
             .resizable(true)
             .sense(egui::Sense::click())
+            .min_scrolled_height(min_body)
             .max_scroll_height((height - totals_h).max(40.0))
             .auto_shrink([false, false])
             .cell_layout(egui::Layout::left_to_right(egui::Align::Center));
+        if let Some(y) = kept_offset {
+            tb = tb.vertical_scroll_offset(y);
+        }
+        if let Some(line) = scroll_to {
+            tb = tb.scroll_to_row(line, None);
+        }
         if checkboxes {
             tb = tb.column(Column::exact(34.0));
         }
         for (n, i) in vis.iter().enumerate() {
             let c = &cols[*i];
-            let _ = n;
-            tb = tb.column(Column::initial(c.width).at_least(40.0).clip(true));
+            let width = if c.elastic() { wide_of(n, *i) - c.width * 0.05 * steps as f32 } else { wide_of(n, *i) };
+            tb = tb.column(Column::initial(width).at_least(40.0).clip(true));
         }
         // colonna vuota finale: le altre restano della loro larghezza
         tb = tb.column(Column::remainder().at_least(0.0));
-        tb.header(24.0, |mut h| {
+        let out = tb.header(24.0, |mut h| {
+            let head = theme::tint();
             if checkboxes {
                 h.col(|ui| {
+                    ui.painter().rect_filled(ui.max_rect().expand2(egui::vec2(4.0, 0.0)), 0.0, head.tint);
+                    ui.add_space(4.0);
                     let mut a = !order.is_empty() && self.selected.len() == order.len();
                     if ui.checkbox(&mut a, "").on_hover_text("Seleziona tutti").changed() {
                         all = Some(a);
                     }
                 });
             }
-            let head = theme::tint();
-            for i in &vis {
+            for (n, i) in vis.iter().enumerate() {
                 let c = &cols[*i];
                 h.col(|ui| {
                     ui.painter().rect_filled(ui.max_rect().expand2(egui::vec2(4.0, 0.0)), 0.0, head.tint);
@@ -856,6 +1156,8 @@ impl Grid {
                     ui.with_layout(layout, |ui| {
                         if c.right {
                             ui.add_space(8.0);
+                        } else if indented(n) {
+                            ui.add_space(INDENT);
                         }
                         if ui.add(egui::Label::new(theme::medium(format!("{}{}", c.title, arrow)).size(12.5).color(head.dark)).sense(egui::Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Ordina").clicked() {
                             sort_click = Some(c.id);
@@ -877,6 +1179,9 @@ impl Grid {
                         }
                         for (n, _) in vis.iter().enumerate() {
                             row.col(|ui| {
+                                if indented(n) {
+                                    ui.add_space(INDENT);
+                                }
                                 if n == label_col {
                                     ui.add(egui::Label::new(theme::bold(format!("{} {}  ({})", if collapsed { icon::CARET_RIGHT } else { icon::CARET_DOWN }, label, count))).truncate());
                                 } else if let Some(s) = sums[n] {
@@ -896,20 +1201,26 @@ impl Grid {
                         let t = &rows[*r];
                         let k = key(t);
                         let sel = self.selected.contains(&k);
-                        row.set_selected(sel && !self.keep_selection || self.keep_selection && self.anchor == Some(k));
+                        let marked = sel && !self.keep_selection || self.keep_selection && self.anchor == Some(k);
+                        row.set_selected(marked);
                         if checkboxes {
                             row.col(|ui| {
+                                ui.add_space(4.0);
                                 let mut s = sel;
                                 if ui.checkbox(&mut s, "").changed() {
                                     check = Some((k, s));
                                 }
                             });
                         }
-                        for i in &vis {
+                        for (n, i) in vis.iter().enumerate() {
                             let c = &cols[*i];
                             row.col(|ui| {
+                                let first_shape = next_shape(ui);
+                                if indented(n) {
+                                    ui.add_space(INDENT);
+                                }
                                 if let Some(f) = &c.render {
-                                    f(ui, t);
+                                    theme::in_cell(|| f(ui, t));
                                 } else {
                                     let v = (c.value)(t).text();
                                     if let Some(r) = c.opens.as_ref().and_then(|o| o(t)) {
@@ -922,6 +1233,9 @@ impl Grid {
                                     } else {
                                         ui.add(egui::Label::new(v).truncate());
                                     }
+                                }
+                                if marked && !self.soft_selection {
+                                    readable_on_selection(ui, first_shape);
                                 }
                             });
                         }
@@ -936,8 +1250,11 @@ impl Grid {
                 }
             });
         });
+        offset = out.state.offset.y;
         };
         if wide {
+            #[cfg(test)]
+            SIDEWAYS.with_borrow_mut(|v| v.push(ui.available_rect_before_wrap()));
             egui::ScrollArea::horizontal().id_salt(("grid_h", self.name)).auto_shrink([false, true]).show(ui, |ui| {
                 ui.set_min_width(natural);
                 draw(ui);
@@ -945,12 +1262,18 @@ impl Grid {
         } else {
             draw(ui);
         }
+        self.offset = offset;
         ui.visuals_mut().selection = saved_selection;
+        if lines.is_empty() {
+            let area = egui::Rect::from_min_max(egui::pos2(ui.min_rect().left(), table_top + 28.0), egui::pos2(ui.min_rect().left() + ui.available_width(), ui.min_rect().bottom()));
+            nothing_here(ui, area, if self.filtering() { "Nessuna riga con questi filtri" } else if self.empty.is_empty() { "Nessuna voce da mostrare" } else { self.empty });
+        }
         // totali sotto l'elenco
         let total_cols: Vec<&Col<T>> = vis.iter().map(|i| &cols[*i]).filter(|c| c.total).collect();
         if !total_cols.is_empty() {
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
+                ui.add_space(INDENT);
                 let sel_rows: Vec<&T> = if self.selected.len() > 1 { rows.iter().filter(|r| self.selected.contains(&key(r))).collect() } else { Vec::new() };
                 for c in &total_cols {
                     let s: Decimal = cached.totals.iter().find(|(i, _)| cols[*i].id == c.id).map(|(_, v)| *v).unwrap_or_default();
@@ -964,9 +1287,17 @@ impl Grid {
                 }
             });
         }
+        let ui = outer;
+        ui.set_clip_rect(outer_clip);
+        if let Some(c) = card {
+            c.end(ui);
+        }
         // quanto si è usato davvero rispetto a quanto chiesto: si corregge al prossimo fotogramma
         let used = ui.min_rect().bottom() - top;
-        let new_extra = (extra + used - requested).clamp(0.0, 300.0);
+        // (la tabella non scende sotto MIN_BODY: correggere oltre non serve, e l'eccesso farebbe
+        // ballare l'elenco per diversi fotogrammi quando la finestra torna grande)
+        let room = (requested - totals_h - 24.0 - min_body).clamp(0.0, 300.0);
+        let new_extra = (extra + used - requested).clamp(0.0, room);
         if (new_extra - extra).abs() > 0.5 {
             ui.ctx().data_mut(|d| d.insert_temp(fit_id, new_extra));
             ui.ctx().request_repaint();
@@ -997,8 +1328,13 @@ impl Grid {
             }
             self.anchor = Some(k);
         }
+        if click.is_some() || check.is_some() || ev.opened.is_some() {
+            let pass = ui.ctx().cumulative_pass_nr();
+            ui.ctx().data_mut(|d| d.insert_temp(active_id(), (self.name, pass)));
+        }
         if let Some((k, m)) = click {
             ev.clicked = Some(k);
+            self.cursor = None;
             if self.keep_selection {
                 self.anchor = Some(k);
             } else if m.shift {
@@ -1033,6 +1369,7 @@ impl Grid {
     }
 
     pub fn select_only(&mut self, k: i64) {
+        self.cursor = None;
         self.selected.clear();
         self.selected.insert(k);
         self.anchor = Some(k);
@@ -1127,9 +1464,121 @@ mod tests {
         g.filters[0].op = TextOp::NotContains;
         assert_eq!(g.sorted(&cols, &rows), vec![0, 2]);
         g.filters.clear();
-        g.search_all = "verdi trento".into();
+        g.search_all = "TRENTO verdi".into();
         assert_eq!(g.sorted(&cols, &rows), vec![2]);
         assert!(g.filtering() && !g.has_filter("city"));
+    }
+
+    /// L'elenco si usa dalla tastiera, ma non mentre si scrive in un campo.
+    #[test]
+    fn tastiera_nell_elenco() {
+        use crate::ui::headless::Headless;
+        let store = Store::open_in_memory().unwrap();
+        let rows: Vec<(i64, String)> = (1..=60).map(|n| (n, format!("Riga {:02}", n))).collect();
+        let mut g = Grid::new("prova tastiera");
+        let mut other = Grid::new("secondo elenco");
+        let mut text = String::new();
+        let mut opened = Vec::new();
+        let mut clicked = Vec::new();
+        let mut x = Headless::new();
+        let key = |k: egui::Key, m: egui::Modifiers| vec![egui::Event::Key { key: k, physical_key: None, pressed: true, repeat: false, modifiers: m }];
+        macro_rules! draw {
+            () => {
+                &mut |ctx: &egui::Context| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.add(egui::TextEdit::singleline(&mut text).hint_text("scrivi qui"));
+                        let cols = vec![Col::text("n", "Nome", 200.0, |r: &(i64, String)| r.1.clone())];
+                        let ev = g.show(ui, &store, &cols, &rows, |r| r.0, 260.0, true, 24.0);
+                        opened.extend(ev.opened);
+                        clicked.extend(ev.clicked);
+                        let cols = vec![Col::text("n", "Altro", 200.0, |r: &(i64, String)| format!("altra {}", r.0))];
+                        other.show(ui, &store, &cols, &rows, |r| r.0, 200.0, false, 24.0);
+                    });
+                }
+            };
+        }
+        let none = egui::Modifiers::NONE;
+        let shift = egui::Modifiers::SHIFT;
+        x.settle(draw!());
+        x.frame(key(egui::Key::ArrowDown, none), draw!());
+        x.frame(key(egui::Key::ArrowDown, none), draw!());
+        assert_eq!((g.single(), clicked.clone(), other.selected.len()), (Some(2), vec![1, 2], 0), "solo il primo elenco");
+        x.frame(key(egui::Key::Enter, none), draw!());
+        assert_eq!(opened, [2]);
+        // Maiusc estende dalla riga di partenza e torna indietro
+        x.frame(key(egui::Key::ArrowDown, shift), draw!());
+        x.frame(key(egui::Key::ArrowDown, shift), draw!());
+        assert_eq!(g.selected.iter().copied().collect::<Vec<_>>(), [2, 3, 4]);
+        x.frame(key(egui::Key::ArrowUp, shift), draw!());
+        assert_eq!(g.selected.iter().copied().collect::<Vec<_>>(), [2, 3]);
+        // Fine: la riga scelta scorre in vista
+        x.frame(key(egui::Key::End, none), draw!());
+        x.settle(draw!());
+        assert_eq!(g.single(), Some(60));
+        assert!(x.shows("Riga 60") && !x.shows("Riga 03"));
+        x.frame(key(egui::Key::PageUp, none), draw!());
+        assert!(g.single().unwrap() < 58 && g.single().unwrap() > 40, "{:?}", g.single());
+        x.frame(key(egui::Key::Home, none), draw!());
+        assert_eq!(g.single(), Some(1));
+        x.frame(key(egui::Key::A, egui::Modifiers::COMMAND), draw!());
+        assert_eq!(g.selected.len(), 60);
+        // mentre si scrive l'elenco non si muove, e l'Invio che chiude il campo non apre la riga
+        g.select_only(5);
+        x.click("scrivi qui", draw!());
+        x.frame(key(egui::Key::ArrowDown, none), draw!());
+        x.frame(key(egui::Key::Enter, none), draw!());
+        assert_eq!((g.single(), opened.len()), (Some(5), 1));
+        x.settle(draw!());
+        x.frame(key(egui::Key::Enter, none), draw!());
+        assert_eq!(opened, [2, 5], "lasciato il campo i tasti tornano all'elenco");
+        // un clic sul secondo elenco gli dà i tasti
+        x.settle(draw!());
+        x.click("altra 1", draw!());
+        x.frame(key(egui::Key::ArrowDown, none), draw!());
+        assert_eq!((other.single(), g.single()), (Some(2), Some(5)));
+    }
+
+    /// Lo spazio dell'elenco cambia (si apre una scheda a destra, si stringe la finestra): le
+    /// righe che si stavano guardando restano in vista.
+    #[test]
+    fn la_riga_scelta_resta_in_vista_se_lo_spazio_cambia() {
+        use crate::ui::headless::Headless;
+        let store = Store::open_in_memory().unwrap();
+        let rows: Vec<(i64, String)> = (1..=200).map(|n| (n, format!("Riga {:03}", n))).collect();
+        let mut g = Grid::new("prova spazio");
+        let mut x = Headless::new();
+        macro_rules! draw {
+            () => {
+                &mut |ctx: &egui::Context| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let cols = vec![
+                            Col::text("n", "Nome", 300.0, |r: &(i64, String)| r.1.clone()),
+                            Col::text("a", "Indirizzo", 300.0, |_: &(i64, String)| "via Roma".into()),
+                            Col::text("c", "Codice", 100.0, |r: &(i64, String)| format!("C{}", r.0)),
+                        ];
+                        g.show(ui, &store, &cols, &rows, |r| r.0, 500.0, false, 24.0);
+                    });
+                }
+            };
+        }
+        x.settle(draw!());
+        x.click("Riga 005", draw!());
+        for _ in 0..60 {
+            let wheel = egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, -100.0), modifiers: Default::default() };
+            x.frame(vec![egui::Event::PointerMoved(egui::pos2(200.0, 200.0)), wheel], draw!());
+            if x.shows("Riga 100") {
+                break;
+            }
+        }
+        x.settle(draw!());
+        assert!(x.shows("Riga 100") && !x.shows("Riga 005"), "l'elenco è sceso");
+        x.click("Riga 100", draw!());
+        for w in [700.0, 600.0, 400.0, 1280.0, 690.0] {
+            x.size.x = w;
+            x.settle(draw!());
+            assert!(x.shows("Riga 100"), "larga {} la riga scelta si perde", w);
+            assert_eq!(g.single(), Some(100));
+        }
     }
 
     #[test]

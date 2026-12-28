@@ -29,11 +29,16 @@ pub struct Tools {
     pub copy: Option<CopyState>,
     pub last_prices: Option<(usize, Vec<LastPrice>)>,
     pub packs: Option<(usize, String)>,
+    /// Riga con la quantità cambiata da un dialogo, e quella di prima: il documento ricalcola
+    /// scaglioni e componenti.
+    pub qty_changed: Option<(usize, Decimal)>,
     pub percent: Option<(String, String)>,
     pub recurring: Option<Recurrence>,
     pub attachments: Option<Attachments>,
     /// Note fissate al documento.
     pub pin_notes: Option<super::pinned::NotesDialog>,
+    /// Cronologia delle modifiche.
+    pub history: Option<super::history::Dialog>,
     /// Nota di credito: scelta della fattura da stornare (e delle righe).
     pub credit: Option<CopyState>,
     /// Fattura di saldo: fatture d'acconto da detrarre.
@@ -106,7 +111,7 @@ impl Tools {
         let Some((i, target, with_vat)) = &mut self.reverse_line else { return false };
         let mut close = false;
         let mut changed = false;
-        crate::ui::theme::window("Calcola il prezzo dal totale").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+        crate::ui::theme::window("Calcola il prezzo dal totale").resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
             let Some(l) = doc.lines.get(*i).cloned() else {
                 close = true;
                 return;
@@ -116,7 +121,7 @@ impl Tools {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.label("Totale della riga desiderato");
-                ui.add(egui::TextEdit::singleline(target).desired_width(110.0).hint_text("es. 100,00")).request_focus();
+                widgets::sized(ui, egui::TextEdit::singleline(target).hint_text("es. 100,00"), 110.0).request_focus();
             });
             ui.checkbox(with_vat, "Il totale comprende l'IVA");
             ui.add_space(6.0);
@@ -129,7 +134,7 @@ impl Tools {
                                 let l = &mut doc.lines[*i];
                                 l.unit_price = p;
                                 if l.product_id.is_some() {
-                                    l.price_note = "Prezzo ricavato dal totale".into();
+                                    l.price_note = openfatt_core::pricing::PRICE_FROM_TOTAL.into();
                                 }
                                 msgs.ok(format!("Prezzo unitario {}", fmt_it_trim(p, 2, 6)));
                                 changed = true;
@@ -154,14 +159,14 @@ impl Tools {
         let Some(target) = &mut self.target_total else { return false };
         let mut close = false;
         let mut changed = false;
-        crate::ui::theme::window("Porta il totale a...").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+        crate::ui::theme::window("Porta il totale a...").resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
             let current = calc::compute(doc).map(|t| t.total).unwrap_or_default();
             ui.label(format!("Totale attuale IVA inclusa: € {}", eur(current)));
             ui.label(RichText::new("Si calcola lo sconto sul documento (o la maggiorazione, se il totale desiderato è più alto). Lo sconto documento attuale viene sostituito.").small().color(GRAY));
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.label("Totale desiderato IVA inclusa");
-                ui.add(egui::TextEdit::singleline(target).desired_width(110.0)).request_focus();
+                widgets::sized(ui, egui::TextEdit::singleline(target), 110.0).request_focus();
             });
             ui.add_space(6.0);
             ui.horizontal(|ui| {
@@ -211,7 +216,7 @@ impl Tools {
         let mut changed = false;
         let mut show_all = false;
         let who = if doc.kind.is_purchase() { "fornitore" } else { "cliente" };
-        crate::ui::theme::window(format!("{}  Includi documenti", icon::FILE_PLUS)).collapsible(false).default_width(620.0).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+        crate::ui::theme::window(format!("{}  Includi documenti", icon::FILE_PLUS)).default_width(620.0).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
             if acconto {
                 ui.label(RichText::new(format!("Preventivi e ordini di {}: si sceglie quello su cui è l'acconto e se ne indica l'importo. La riga sarà \"Acconto su preventivo n. ... del ...\"; nella fattura di saldo, scegliendo il preventivo, l'acconto si detrae da solo.", doc.party.display_name())).color(GRAY));
             } else {
@@ -223,16 +228,16 @@ impl Tools {
             } else if acconto {
                 for (i, x) in st.list.iter().enumerate() {
                     ui.horizontal(|ui| {
-                        ui.radio_value(&mut st.chosen, Some(i), theme::medium(x.title()));
+                        theme::choice(ui, &mut st.chosen, Some(i), theme::medium(x.title()));
                         ui.label(format!("€ {}", eur(x.total)));
                     });
                 }
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     ui.label("Acconto");
-                    ui.add(egui::TextEdit::singleline(&mut st.amount).desired_width(90.0).hint_text("es. 5"));
-                    ui.radio_value(&mut st.percent, false, "€ (imponibile)");
-                    ui.radio_value(&mut st.percent, true, "%");
+                    widgets::sized(ui, egui::TextEdit::singleline(&mut st.amount).hint_text("es. 5"), 90.0);
+                    theme::choice(ui, &mut st.percent, false, "€ (imponibile)");
+                    theme::choice(ui, &mut st.percent, true, "%");
                 });
             } else {
                 ui.horizontal(|ui| {
@@ -247,12 +252,12 @@ impl Tools {
                     egui::Grid::new("include_grid").num_columns(3).striped(true).spacing([14.0, 6.0]).show(ui, |ui| {
                         for (i, x) in st.list.iter().enumerate() {
                             ui.checkbox(&mut st.checked[i], theme::medium(x.title()));
-                            ui.label(format!("€ {}", eur(x.total)));
+                            widgets::right(ui, format!("€ {}", eur(x.total)));
                             let what = match x.down_payment {
                                 Some(r) if !x.note.is_empty() => format!("{}, da detrarre: € {}", x.note, eur(r)),
                                 Some(r) => format!("acconto da detrarre: € {}", eur(r)),
-                                None if x.partial => format!("{} righe ancora da riprendere (evaso in parte)", x.open_lines),
-                                None => format!("{} righe da riprendere", x.open_lines),
+                                None if x.partial => format!("{} ancora da riprendere (evaso in parte)", widgets::count(x.open_lines, "riga", "righe")),
+                                None => format!("{} da riprendere", widgets::count(x.open_lines, "riga", "righe")),
                             };
                             ui.label(RichText::new(what).color(GRAY));
                             ui.end_row();
@@ -314,18 +319,23 @@ impl Tools {
         let Some(cs) = &mut self.copy else { return false };
         let mut close = false;
         let mut changed = false;
-        crate::ui::theme::window("Copia righe da un altro documento").collapsible(false).default_width(720.0).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+        crate::ui::theme::window("Copia righe da un altro documento").default_width(720.0).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.label("Cerca");
-                ui.add(egui::TextEdit::singleline(&mut cs.search).desired_width(260.0).hint_text("cliente, fornitore o numero"));
+                widgets::sized(ui, egui::TextEdit::singleline(&mut cs.search).hint_text("\"fattura 3\", cliente, articolo, importo"), 260.0);
             });
             ui.add_space(4.0);
-            ui.columns(2, |cols| {
+            theme::columns(ui, 2, |cols| {
                 egui::ScrollArea::vertical().id_salt("copy_docs").max_height(360.0).show(&mut cols[0], |ui| {
-                    let f = openfatt_store::DocFilter { search: cs.search.clone(), ..Default::default() };
-                    for d in store.documents(&f).unwrap_or_default().into_iter().filter(|d| d.id != doc.id).take(80) {
+                    // si rilegge solo quando cambia la ricerca o l'archivio, non a ogni disegno
+                    let search = super::settled(ctx, "copia_righe", &cs.search);
+                    let (list, _) = super::memo(ctx, "copia_righe", store.generation(), search.clone(), || {
+                        store.documents(&openfatt_store::DocFilter { search: search.clone(), limit: Some(81), ..Default::default() }).unwrap_or_default()
+                    });
+                    for d in list.iter().filter(|d| d.id != doc.id).take(80) {
                         let sel = cs.doc.as_ref().map(|x| x.id) == Some(d.id);
-                        let label = format!("{} {} · {} · {}", d.kind.label(), d.number_label, d.date.format("%d/%m/%Y"), widgets::truncate(&d.party_name, 28));
+                        let who = if d.party_name.is_empty() { String::new() } else { format!(" · {}", widgets::truncate(&d.party_name, 28)) };
+                        let label = format!("{} {} · {}{}", d.kind.label(), d.number_label, d.date.format("%d/%m/%Y"), who);
                         if ui.selectable_label(sel, label).clicked() {
                             if let Ok(full) = store.document(d.id) {
                                 cs.checked = vec![true; full.lines.len()];
@@ -371,7 +381,7 @@ impl Tools {
             } else if credited.is_some() {
                 ui.label(RichText::new("Le righe spuntate si stornano e la fattura viene citata nella nota di credito (anche nella fattura elettronica).").color(GRAY));
             }
-            ui.horizontal(|ui| {
+            theme::footer(ui, |ui| {
                 let n = cs.checked.iter().filter(|c| **c).count();
                 if let Some(id) = down {
                     if theme::primary(ui, icon::MINUS_CIRCLE, "Detrai l'acconto").clicked() && msgs.check(store.deduct_down_payments(doc, &[id]), "Acconto detratto").is_some() {
@@ -380,14 +390,14 @@ impl Tools {
                     }
                 }
                 if let (Some(id), false) = (credited, close) {
-                    if theme::primary_enabled(ui, n > 0, icon::ARROW_U_UP_LEFT, &format!("Storna {} righe", n)).clicked() {
+                    if theme::primary_enabled(ui, n > 0, icon::ARROW_U_UP_LEFT, &format!("Storna {}", widgets::count(n, "riga", "righe"))).clicked() {
                         let idx: Vec<usize> = cs.checked.iter().enumerate().filter(|(_, c)| **c).map(|(i, _)| i).collect();
                         if msgs.check(store.credit_invoice(doc, id, Some(&idx)), "Righe stornate").is_some() {
                             changed = true;
                             close = true;
                         }
                     }
-                } else if !close && theme::button_enabled(ui, cs.doc.is_some() && n > 0, icon::COPY, &format!("Copia {} righe", n)).clicked() {
+                } else if !close && theme::button_enabled(ui, cs.doc.is_some() && n > 0, icon::COPY, &format!("Copia {}", widgets::count(n, "riga", "righe"))).clicked() {
                     // documento che questo può evadere (preventivo, ordine, DDT, arrivo dello
                     // stesso soggetto): le righe restano collegate, come con "Includi documenti",
                     // così non si scarica due volte e l'origine risulta evasa
@@ -396,7 +406,10 @@ impl Tools {
                         let idx: Vec<usize> = cs.checked.iter().enumerate().filter(|(_, c)| **c).map(|(i, _)| i).collect();
                         match store.include_lines(doc, src.id, &idx) {
                             Ok(k) => {
-                                msgs.ok(format!("{} righe riprese da {}, collegate al documento di origine", k, src.title()));
+                                msgs.ok(match k {
+                                    1 => format!("1 riga ripresa da {}, collegata al documento di origine", src.title()),
+                                    k => format!("{} righe riprese da {}, collegate al documento di origine", k, src.title()),
+                                });
                                 changed = true;
                                 close = true;
                             }
@@ -420,7 +433,7 @@ impl Tools {
                             }
                             doc.lines.push(c);
                         }
-                        msgs.ok(format!("{} righe copiate da {}", n, src.title()));
+                        msgs.ok(format!("{} da {}", widgets::count(n, "riga copiata", "righe copiate"), src.title()));
                         changed = true;
                         close = true;
                     }
@@ -443,17 +456,17 @@ impl Tools {
         let mut changed = false;
         let purchase = doc.kind.is_purchase();
         let who = if purchase { "fornitore" } else { "cliente" };
-        crate::ui::theme::window("Fattura da stornare").collapsible(false).default_width(780.0).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+        crate::ui::theme::window("Fattura da stornare").default_width(780.0).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
             ui.label(RichText::new(match doc.party_id {
                 Some(_) => format!("Fatture emesse di {}", doc.party.display_name()),
                 None => format!("Fatture di tutti: il {} della nota di credito sarà quello della fattura scelta", who),
             }).color(GRAY));
             ui.horizontal(|ui| {
                 ui.label("Cerca");
-                ui.add(egui::TextEdit::singleline(&mut cs.search).desired_width(260.0).hint_text(format!("numero, {} o descrizione", who)));
+                widgets::sized(ui, egui::TextEdit::singleline(&mut cs.search).hint_text(format!("numero, {} o descrizione", who)), 260.0);
             });
             ui.add_space(4.0);
-            ui.columns(2, |cols| {
+            theme::columns(ui, 2, |cols| {
                 egui::ScrollArea::vertical().id_salt("credit_docs").max_height(360.0).show(&mut cols[0], |ui| {
                     let search = super::settled(ctx, "credit_search", &cs.search);
                     let (list, _) = super::memo(ctx, "creditable_docs", store.generation(), (doc.kind, doc.party_id, search.clone()), || store.creditable_documents(doc.kind, doc.party_id, &search).unwrap_or_default());
@@ -513,7 +526,7 @@ impl Tools {
                 let n = cs.checked.iter().filter(|c| **c).count();
                 let all = cs.doc.as_ref().map(|d| cs.checked.len() == d.lines.len() && cs.checked.iter().all(|c| *c)).unwrap_or(false);
                 let mut pick: Option<Option<Vec<usize>>> = None;
-                if theme::primary_enabled(ui, id.is_some() && n > 0, icon::ARROW_U_UP_LEFT, if all { "Storna tutta la fattura".to_string() } else { format!("Storna {} righe", n) }.as_str())
+                if theme::primary_enabled(ui, id.is_some() && n > 0, icon::ARROW_U_UP_LEFT, if all { "Storna tutta la fattura".to_string() } else { format!("Storna {}", widgets::count(n, "riga", "righe")) }.as_str())
                     .on_hover_text("Si aggiunge il riferimento alla fattura (DatiFattureCollegate), la riga \"Storno fattura n. ... del ...\" e le righe spuntate: quantità e prezzi si possono poi correggere")
                     .clicked()
                 {
@@ -554,35 +567,35 @@ impl Tools {
         }
         let mut close = false;
         let mut changed = false;
-        crate::ui::theme::window("Detrai fatture d'acconto").collapsible(false).default_width(640.0).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+        crate::ui::theme::window("Detrai fatture d'acconto").default_width(640.0).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
             if doc.party_id.is_none() {
                 ui.label(RichText::new("Scegliere prima il cliente della fattura di saldo.").color(GRAY));
             } else if ds.list.is_empty() {
-                ui.label(RichText::new(format!("Nessuna fattura d'acconto da detrarre per {}.", doc.party.display_name())).color(GRAY));
+                ui.label(RichText::new(format!("Nessuna fattura d'acconto da detrarre per {}", doc.party.display_name())).color(GRAY));
             } else {
                 ui.label(RichText::new("Per ogni acconto spuntato si aggiunge il riferimento alla fattura d'acconto (anche nella fattura elettronica) e una riga con l'imponibile in negativo per ogni aliquota: il totale da pagare diventa il saldo.").color(GRAY));
                 ui.add_space(6.0);
-                egui::Grid::new("down_grid").striped(true).num_columns(6).spacing([14.0, 4.0]).show(ui, |ui| {
-                    ui.label("");
-                    ui.label(theme::medium("Fattura d'acconto"));
-                    ui.label(theme::medium("Imponibile"));
-                    ui.label(theme::medium("Totale"));
-                    ui.label(theme::medium("Già detratto"));
-                    ui.label(theme::medium("Da detrarre"));
-                    ui.end_row();
+                egui::Grid::new("down_grid").striped(true).num_columns(7).spacing([14.0, 4.0]).show(ui, |ui| {
+                    widgets::heads(ui, &["", "Fattura d'acconto", ">Imponibile", ">Totale", ">Già detratto", ">Da detrarre"]);
                     for (i, d) in ds.list.iter().enumerate() {
                         ui.checkbox(&mut ds.checked[i], "");
                         ui.label(format!("n. {} del {}", d.number_label, d.date.format("%d/%m/%Y")));
-                        ui.label(format!("€ {}", eur(d.taxable)));
-                        ui.label(format!("€ {}", eur(d.total)));
-                        ui.label(if d.deducted.is_zero() { "-".to_string() } else { format!("€ {}", eur(d.deducted)) });
-                        ui.label(theme::medium(format!("€ {}", eur(d.residual))));
+                        widgets::right(ui, format!("€ {}", eur(d.taxable)));
+                        widgets::right(ui, format!("€ {}", eur(d.total)));
+                        widgets::right(ui, if d.deducted.is_zero() { "-".to_string() } else { format!("€ {}", eur(d.deducted)) });
+                        widgets::right(ui, theme::medium(format!("€ {}", eur(d.residual))));
                         ui.end_row();
                     }
                 });
             }
             ui.add_space(8.0);
             ui.horizontal(|ui| {
+                if ds.list.is_empty() {
+                    if theme::button(ui, icon::X, "Chiudi").clicked() {
+                        close = true;
+                    }
+                    return;
+                }
                 let ids: Vec<i64> = ds.list.iter().zip(ds.checked.iter()).filter(|(_, c)| **c).map(|(d, _)| d.id).collect();
                 let total: Decimal = ds.list.iter().zip(ds.checked.iter()).filter(|(_, c)| **c).map(|(d, _)| d.residual).sum();
                 let label = if ids.len() == 1 { format!("Detrai l'acconto (€ {})", eur(total)) } else { format!("Detrai {} acconti (€ {})", ids.len(), eur(total)) };
@@ -608,21 +621,20 @@ impl Tools {
         let i = *i;
         let mut close = false;
         let mut changed = false;
-        crate::ui::theme::window("Ultimi prezzi praticati").collapsible(false).default_width(560.0).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+        crate::ui::theme::window("Ultimi prezzi praticati").default_width(560.0).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
             if list.is_empty() {
                 ui.label(RichText::new("Nessun documento emesso con questo articolo per il soggetto.").color(GRAY));
             }
-            egui::Grid::new("lp").striped(true).num_columns(6).spacing([12.0, 4.0]).show(ui, |ui| {
-                for h in ["Documento", "Q.tà", "Prezzo", "Sconti", "Netto", ""] {
-                    ui.label(RichText::new(h).strong());
+            egui::Grid::new("lp").striped(true).num_columns(7).spacing([16.0, 4.0]).show(ui, |ui| {
+                if !list.is_empty() {
+                    widgets::heads(ui, &["Documento", ">Quantità", ">Prezzo", "Sconti", ">Netto", ""]);
                 }
-                ui.end_row();
                 for lp in list {
                     ui.label(&lp.title);
-                    ui.label(fmt_it_trim(lp.qty, 0, 3));
-                    ui.label(format!("{}{}", fmt_it_trim(lp.unit_price, 2, 6), if lp.prices_include_vat { " ivato" } else { "" }));
+                    widgets::right(ui, fmt_it_trim(lp.qty, 0, 3));
+                    widgets::right(ui, format!("{}{}", fmt_it_trim(lp.unit_price, 2, 6), if lp.prices_include_vat { " ivato" } else { "" }));
                     ui.label(if lp.discounts.is_empty() { "-".to_string() } else { lp.discounts.clone() });
-                    ui.label(fmt_it_trim(lp.net, 2, 4));
+                    widgets::right(ui, theme::medium(fmt_it_trim(lp.net, 2, 4)));
                     if ui.button("Usa").clicked() {
                         if let Some(l) = doc.lines.get_mut(i) {
                             let m = Decimal::ONE + l.vat.rate / Decimal::ONE_HUNDRED;
@@ -632,7 +644,7 @@ impl Tools {
                                 _ => lp.unit_price,
                             };
                             l.discounts = lp.discounts.clone();
-                            l.price_note = format!("Ultimo prezzo ({})", lp.date.format("%d/%m/%Y"));
+                            l.price_note = openfatt_core::pricing::last_price_note(lp.date);
                             changed = true;
                         }
                         close = true;
@@ -658,14 +670,14 @@ impl Tools {
         let mut changed = false;
         let product = doc.lines.get(i).and_then(|l| l.product_id).and_then(|id| store.product(id).ok().flatten());
         let size = product.as_ref().map(|p| p.pack_size).unwrap_or_default();
-        crate::ui::theme::window("Quantità a confezioni").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+        crate::ui::theme::window("Quantità a confezioni").resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
             match &product {
                 Some(p) if !size.is_zero() => {
                     let unit = if p.pack_unit.is_empty() { "confezioni".to_string() } else { p.pack_unit.clone() };
                     ui.label(format!("{}: {} {} per {}", p.description, fmt_it_trim(size, 0, 3), p.unit, unit));
                     ui.horizontal(|ui| {
                         ui.label(format!("Numero di {}", unit));
-                        ui.add(egui::TextEdit::singleline(text).desired_width(80.0)).request_focus();
+                        widgets::sized(ui, egui::TextEdit::singleline(text), 80.0).request_focus();
                         if let Some(n) = parse_dec(text) {
                             ui.label(RichText::new(format!("= {} {}", fmt_it_trim(n * size, 0, 3), p.unit)).color(GRAY));
                         }
@@ -674,6 +686,7 @@ impl Tools {
                         if theme::primary_enabled(ui, parse_dec(text).is_some(), icon::CHECK, "Applica").clicked() {
                             if let (Some(n), Some(l)) = (parse_dec(text), doc.lines.get_mut(i)) {
                                 l.packs = Some(n);
+                                self.qty_changed = Some((i, l.qty));
                                 l.qty = n * size;
                                 changed = true;
                             }
@@ -686,7 +699,7 @@ impl Tools {
                 }
                 _ => {
                     ui.label("L'articolo non ha i pezzi per confezione: indicarli nella scheda articolo.");
-                    if ui.button("Chiudi").clicked() {
+                    if theme::button(ui, icon::X, "Chiudi").clicked() {
                         close = true;
                     }
                 }
@@ -702,14 +715,14 @@ impl Tools {
         let Some((desc, pct)) = &mut self.percent else { return false };
         let mut close = false;
         let mut changed = false;
-        crate::ui::theme::window("Riga calcolata").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+        crate::ui::theme::window("Riga calcolata").resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
             ui.label(RichText::new("L'importo è una percentuale della somma delle righe precedenti e si aggiorna da solo (spese di trasporto, imballo, contributi...).").small().color(GRAY));
             egui::Grid::new("pct").num_columns(2).show(ui, |ui| {
                 ui.label("Descrizione");
-                ui.add(egui::TextEdit::singleline(desc).desired_width(260.0));
+                widgets::sized(ui, egui::TextEdit::singleline(desc), 260.0);
                 ui.end_row();
                 ui.label("Percentuale");
-                ui.add(egui::TextEdit::singleline(pct).desired_width(70.0).hint_text("es. 3"));
+                widgets::sized(ui, egui::TextEdit::singleline(pct).hint_text("es. 3"), 70.0);
                 ui.end_row();
             });
             ui.horizontal(|ui| {
@@ -735,12 +748,13 @@ impl Tools {
     fn recurring_dialog(&mut self, ctx: &egui::Context, store: &Store, msgs: &mut Msgs, doc: &Document) {
         let Some(r) = &mut self.recurring else { return };
         let mut close = false;
-        crate::ui::theme::window("Documento ricorrente").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+        let mut ask = None;
+        crate::ui::theme::window("Documento ricorrente").resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
             ui.label(RichText::new("Questo documento resta in bozza come modello: alle date previste se ne crea una copia. Nelle descrizioni si possono usare {mese}, {anno} e {periodo}.").small().color(GRAY));
             ui.add_space(4.0);
             egui::Grid::new("rec").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
                 ui.label("Descrizione");
-                ui.add(egui::TextEdit::singleline(&mut r.description).desired_width(260.0));
+                widgets::sized(ui, egui::TextEdit::singleline(&mut r.description), 260.0);
                 ui.end_row();
                 ui.label("Ogni");
                 egui::ComboBox::from_id_salt("rec_every").selected_text(every_label(r.every_months)).show_ui(ui, |ui| {
@@ -771,9 +785,7 @@ impl Tools {
                     }
                 }
                 if r.id != 0 && theme::button(ui, icon::TRASH, "Elimina la ricorrenza").clicked() {
-                    if msgs.check(store.delete_recurrence(r.id), "Ricorrenza eliminata").is_some() {
-                        close = true;
-                    }
+                    ask = Some((r.id, "Eliminare la ricorrenza? Il documento modello e quelli già generati restano.".to_string()));
                 }
                 if theme::button(ui, icon::X, "Chiudi").clicked() {
                     close = true;
@@ -783,6 +795,9 @@ impl Tools {
                 ui.label(RichText::new("Salvare il documento in bozza prima di renderlo ricorrente.").color(super::widgets::ORANGE));
             }
         });
+        if let Some(id) = widgets::ask_first(ctx, "Elimina ricorrenza", ask) {
+            close |= msgs.check(store.delete_recurrence(id), "Ricorrenza eliminata").is_some();
+        }
         if close {
             self.recurring = None;
         }
@@ -815,7 +830,8 @@ impl Attachments {
     /// Restituisce false quando la finestra va chiusa.
     pub fn show(&mut self, ctx: &egui::Context, store: &Store, msgs: &mut Msgs) -> bool {
         let mut open = true;
-        crate::ui::theme::window(format!("Allegati - {}", self.title)).collapsible(false).default_width(520.0).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+        let mut ask = None;
+        crate::ui::theme::window(format!("Allegati - {}", self.title)).default_width(520.0).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
             let list = store.attachments(&self.entity, self.id).unwrap_or_default();
             if list.is_empty() {
                 ui.label(RichText::new("Nessun allegato. Si possono allegare PDF, immagini e documenti acquisiti con lo scanner.").color(GRAY));
@@ -831,8 +847,8 @@ impl Attachments {
                             }
                         }
                     }
-                    if ui.small_button(icon::TRASH).on_hover_text("Elimina l'allegato").clicked() {
-                        msgs.check(store.delete_attachment(a.id), "Allegato eliminato");
+                    if theme::row_button(ui, icon::TRASH, "Elimina l'allegato").clicked() {
+                        ask = Some((a.id, format!("Eliminare l'allegato «{}»? Non si potrà recuperare.", a.name)));
                     }
                     ui.end_row();
                 }
@@ -862,6 +878,9 @@ impl Attachments {
                 }
             });
         });
+        if let Some(id) = widgets::ask_first(ctx, "Elimina allegato", ask) {
+            msgs.check(store.delete_attachment(id), "Allegato eliminato");
+        }
         open
     }
 }

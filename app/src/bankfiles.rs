@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use chrono::{Datelike, NaiveDate, Weekday};
+use chrono::{Datelike, NaiveDate};
 use openfatt_bank::riba::{self, RibaItem};
 use openfatt_bank::sepa::{self, SddItem, SddScheme, SctItem, SeqType};
 use openfatt_core::model::Party;
@@ -46,12 +46,9 @@ pub fn company(store: &Store) -> Result<openfatt_bank::Company, String> {
     })
 }
 
-/// Primo giorno lavorativo (lunedì-venerdì) a partire da `d`.
-pub fn business_day(mut d: NaiveDate) -> NaiveDate {
-    while matches!(d.weekday(), Weekday::Sat | Weekday::Sun) {
-        d = d.succ_opt().unwrap();
-    }
-    d
+/// Primo giorno lavorativo a partire da `d` (sabati, domeniche e feste nazionali esclusi).
+pub fn business_day(d: NaiveDate) -> NaiveDate {
+    openfatt_core::calendar::working_day(d)
 }
 
 struct Group<'a> {
@@ -117,7 +114,10 @@ pub fn prepare(store: &Store, kind: BankKind, dues: &[DueRow], execution: NaiveD
     let msg_id = format!("GA{}{}{:04}{}", tag, year, number, now.format("%m%d%H%M%S"));
     let mut warnings = Vec::new();
     if drafts > 0 {
-        warnings.push(format!("{} scadenze vengono da documenti ancora in bozza: ricordarsi di emetterli e trasmetterli", drafts));
+        warnings.push(match drafts {
+            1 => "1 scadenza viene da un documento ancora in bozza: ricordarsi di emetterlo e trasmetterlo".to_string(),
+            n => format!("{} scadenze vengono da documenti ancora in bozza: ricordarsi di emetterli e trasmetterli", n),
+        });
     }
     let mut items = Vec::new();
     let mut first_sdd = Vec::new();
@@ -251,6 +251,7 @@ pub fn preview_pdf(store: &Store, kind: BankKind, dues: &[DueRow]) -> Vec<u8> {
         note: String::new(),
         open_items: dues.len() as i64,
         unpaid_items: 0,
+        old_items: Vec::new(),
     };
     let items: Vec<BatchItem> = dues.iter().map(|d| BatchItem { id: 0, due: d.clone(), amount: d.residual(), reference: String::new(), unpaid: false }).collect();
     batch_pdf(store, &b, &items)
@@ -283,6 +284,9 @@ pub fn batch_pdf(store: &Store, b: &BankBatch, items: &[BatchItem]) -> Vec<u8> {
             total: fmt_eur(i.amount),
             ..Default::default()
         });
+    }
+    for i in &b.old_items {
+        lines.push(PrintLine { code: i.date.format("%d/%m/%Y").to_string(), description: format!("{} - {} - ANNULLATA", i.party_name, i.doc_label), total: fmt_eur(i.amount), ..Default::default() });
     }
     let mut info = vec![("Voci".to_string(), b.count.to_string()), ("File".to_string(), b.file_name.clone())];
     match b.kind {
