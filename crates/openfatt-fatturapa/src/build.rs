@@ -3,11 +3,13 @@
 use chrono::NaiveDate;
 use openfatt_core::calc::Totals;
 use openfatt_core::codes;
+use openfatt_core::fiscal;
 use openfatt_core::model::{Company, DocLine, Document, LineKind, Party};
 use rust_decimal::Decimal;
 
 use crate::model::*;
 use crate::text::{basic_latin, chunks, latin, opt_basic, opt_latin, truncate};
+use crate::validate::{Issue, Severity};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BuildError(pub String);
@@ -241,6 +243,31 @@ fn destinatario(p: &Party, foreign: bool) -> (String, Option<String>) {
         let pec = p.pec.trim();
         ("0000000".into(), if pec.contains('@') { Some(pec.to_string()) } else { None })
     }
+}
+
+/// Avviso per un codice destinatario scritto nella scheda del cliente ma della lunghezza sbagliata:
+/// la fattura parte senza, e va saputo prima di inviarla.
+pub(crate) fn unused_code(doc: &Document) -> Option<Issue> {
+    let p = &doc.party;
+    let code = p.sdi_code.trim().to_ascii_uppercase();
+    let to_customer = doc.fe_type_effective().is_some_and(|td| matches!(roles_for(&td, doc), Roles::Normal));
+    let italian = matches!(p.country.trim().to_ascii_uppercase().as_str(), "" | "IT");
+    // di soli zeri vuol dire che il cliente non ne ha indicato uno; per la PA lo dice già il 00427
+    if !to_customer || !italian || p.is_pa || code.len() == 7 || code.bytes().all(|b| b == b'0') {
+        return None;
+    }
+    let message = if fiscal::codice_ufficio_pa(&code) {
+        format!("il codice del cliente ({}) è di 6 caratteri, come quelli degli uffici pubblici, ma questa è una fattura per privati e il codice non è stato usato: a un ente dell'Indice PA lo SdI la rifiuta (codice 00399). Nella scheda del cliente spuntare Pubblica Amministrazione se è un ente, altrimenti mettere il codice giusto di 7 caratteri", code)
+    } else {
+        let sent = if p.pec.contains('@') { "va alla sua PEC" } else { "parte con il codice 0000000" };
+        format!("il codice destinatario del cliente ({}) non è di 7 caratteri e non è stato usato: la fattura {}. Per usare quello giusto correggerlo nella scheda del cliente", code, sent)
+    };
+    Some(Issue {
+        severity: Severity::Warning,
+        code: "GA-DEST".into(),
+        path: "DatiTrasmissione/CodiceDestinatario".into(),
+        message: format!("{}; poi riportare il documento in bozza, emetterlo di nuovo e rigenerare la fattura elettronica", message),
+    })
 }
 
 /// Pesi del trasporto con la loro unità: lo schema arriva a 9999,99, oltre si passa alle

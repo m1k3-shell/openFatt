@@ -131,7 +131,7 @@ impl Check {
             Check::NotSent => "Lo SdI le accetta anche in ritardo, e prima si rimedia meno costa: inviarle subito e chiedere al commercialista del ravvedimento.",
             Check::Deliveries => "La fattura differita si emette entro il 15 del mese dopo la consegna: questi DDT sono merce uscita e non ancora incassata.",
             Check::Totals => "Il documento o il modo di calcolarlo sono cambiati dopo: vale la fattura inviata, e se il documento è diverso va corretto o stornato.",
-            Check::Split => "L'IVA delle fatture alla Pubblica Amministrazione la versa l'ente: se è un caso escluso non c'è niente da fare, altrimenti serve una nota di credito e una fattura nuova.",
+            Check::Split => "L'IVA delle fatture alla Pubblica Amministrazione la versa l'ente. Se è un caso escluso non c'è niente da fare. Altrimenti una fattura non inviata, o scartata dallo SdI, si riporta in bozza e si mette la scissione in Proprietà fattura elettr.; per le altre servono una nota di credito e una fattura nuova.",
             Check::Dues => "Il da incassare e il da pagare partono da qui: aprire il documento e sistemare scadenze e pagamenti.",
             Check::Purchases => "Registrato due volte, un acquisto si paga due volte e la sua IVA si detrae due volte: se è un doppione, eliminarne uno.",
             Check::Incoming => "L'acquisto è stato eliminato, o non è mai entrato: da Fatture ricevute si può riportarle fra quelle da registrare.",
@@ -265,7 +265,13 @@ pub fn wrong_data(p: &Party) -> Vec<&'static str> {
         v.push("CAP di 5 cifre");
     }
     if !p.sdi_code.is_empty() && !fiscal::codice_destinatario_valido(&p.sdi_code, p.is_pa) {
-        v.push(if p.is_pa { "Codice ufficio PA di 6 caratteri" } else { "Codice destinatario di 7 caratteri" });
+        v.push(if p.is_pa {
+            "Codice ufficio PA di 6 caratteri"
+        } else if it && fiscal::codice_ufficio_pa(&p.sdi_code) {
+            "Codice destinatario di 6 caratteri: se è un ente pubblico spuntare Pubblica Amministrazione, altrimenti ne serve uno di 7"
+        } else {
+            "Codice destinatario di 7 caratteri"
+        });
     }
     if !p.iban.is_empty() && !fiscal::iban_valido(&p.iban) {
         v.push("IBAN non valido");
@@ -705,6 +711,11 @@ impl Store {
             // la stessa azienda può avere una scheda da cliente e una da fornitore
             let (customers, suppliers) = (g.iter().filter(|p| p.role.is_customer()).count(), g.iter().filter(|p| p.role.is_supplier()).count());
             if customers < 2 && suppliers < 2 {
+                continue;
+            }
+            // e un ente pubblico una per ogni ufficio
+            let offices: BTreeSet<&str> = g.iter().filter(|p| p.is_pa && fiscal::codice_ufficio_pa(&p.sdi_code)).map(|p| p.sdi_code.as_str()).collect();
+            if offices.len() == g.len() {
                 continue;
             }
             let names: Vec<String> = g.iter().map(|p| format!("{} ({})", p.display_name(), p.code)).collect();

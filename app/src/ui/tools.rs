@@ -48,7 +48,7 @@ impl State {
 
     pub fn demo(what: &str) -> State {
         let products = "codice;descrizione;prezzo;iva\nA1;Vite;1,50;22\nA2;;xx;\nB1;;2,00;\n";
-        let parties = "codice;ragione sociale;partita iva;nazione;citta\nC1;Rossi;1;Atlantide;Trento\nC2;Verdi srl;12345678903;;Verona\n";
+        let parties = "codice;ragione sociale;partita iva;nazione;citta;codice destinatario\nC1;Rossi;1;Atlantide;Trento;\nC2;Verdi srl;12345678903;;Verona;\nC3;Istituto comprensivo statale di Borgo Valsugana;;;Borgo Valsugana;UFABCD\nC4;Bianchi snc;;;Rovereto;123456\n";
         let mut st = State::default();
         match what {
             "articoli" => {
@@ -550,6 +550,10 @@ fn preview_windows(ctx: &egui::Context, cx: &mut Ctx, st: &mut State) {
     if let Some((items, warnings)) = &st.preview_parties {
         theme::window("Anteprima importazione anagrafiche").default_width(640.0).show(ctx, |ui| {
             ui.label(format!("{} nel file. Chi c'è già (stessa partita IVA o codice fiscale) resta com'è.", count(items.len(), "soggetto", "soggetti")));
+            let offices = items.iter().filter(|p| p.is_pa).count();
+            if offices > 0 {
+                ui.label(format!("{} dal codice ufficio di 6 caratteri: PA nell'elenco.", count(offices, "ente pubblico riconosciuto", "enti pubblici riconosciuti")));
+            }
             for w in warnings {
                 ui.label(RichText::new(w).color(theme::WARNING));
             }
@@ -559,7 +563,7 @@ fn preview_windows(ctx: &egui::Context, cx: &mut Ctx, st: &mut State) {
                     super::widgets::heads(ui, &["Codice", "Denominazione", "Partita IVA", "Comune"]);
                     for p in items.iter().take(SHOWN) {
                         ui.label(truncate(&p.code, 16));
-                        ui.label(truncate(&p.display_name(), 44));
+                        ui.label(if p.is_pa { format!("{} (PA)", truncate(&p.display_name(), 39)) } else { truncate(&p.display_name(), 44) });
                         ui.label(truncate(&p.vat_number, 18));
                         ui.label(truncate(&p.city, 26));
                         ui.end_row();

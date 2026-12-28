@@ -265,6 +265,22 @@ fn ricevute_banco_e_anagrafiche() {
     assert_eq!(twin.vat_number, "12345678903");
     b.only(Check::Twins, "IT 12345678903: Cliente S.p.A. (C00003), Cliente Spa (C00001)", Target::Party(twin.id));
 
+    // ente importato come azienda, e poi una scheda per ogni suo ufficio
+    let b = bench();
+    let office = |code: &str, is_pa: bool| b.s.save_party(&Party { name: format!("Comune, ufficio {}", code), tax_code: "00337870406".into(), sdi_code: code.into(), is_pa, ..Default::default() }).unwrap();
+    let first = office("UFABCD", false);
+    b.only(Check::Parties, "Comune, ufficio UFABCD: Codice destinatario di 6 caratteri: se è un ente pubblico spuntare Pubblica Amministrazione, altrimenti ne serve uno di 7", Target::Party(first.id));
+    b.s.save_party(&Party { is_pa: true, ..first }).unwrap();
+    office("UFEFGH", true);
+    assert_eq!(b.check(), []);
+    // lo stesso ufficio due volte invece è un doppione
+    let twin = office("UFEFGH", true);
+    b.only(Check::Twins, "00337870406: Comune, ufficio UFABCD (C00002), Comune, ufficio UFEFGH (C00003), Comune, ufficio UFEFGH (C00004)", Target::Party(twin.id));
+    // un codice estero o di sei cifre non fa pensare a un ente
+    for (country, code) in [("DE", "UFABCD"), ("IT", "123456")] {
+        assert_eq!(wrong_data(&Party { country: country.into(), sdi_code: code.into(), ..Default::default() }), ["Codice destinatario di 7 caratteri"]);
+    }
+
     // dati dell'azienda
     let b = bench();
     b.s.set_company(&Company { iban: "IT60X0542811101000000123457".into(), city: String::new(), ..b.s.company().unwrap() }).unwrap();

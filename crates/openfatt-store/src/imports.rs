@@ -3,6 +3,7 @@
 
 use rust_decimal::Decimal;
 
+use openfatt_core::fiscal;
 use openfatt_core::model::{DocKind, DocLine, DocStatus, Document, LineKind, Party, PartyRole, Product, RelatedDoc, VatCode, VatRef};
 use openfatt_core::money::{fmt_eur, fmt_it_trim};
 use openfatt_interop::csv::ProductRow;
@@ -90,7 +91,9 @@ impl Store {
             return Err(StoreError::Invalid(format!("L'ordine NSO {} è già stato importato", id)));
         }
         let tx = self.begin()?;
-        let party = match self.find_party_by_tax_id(&o.buyer.vat_number, &o.buyer.tax_code)? {
+        // codice univoco dell'ufficio di fatturazione, se presente nell'ordine
+        let office = if o.accounting.endpoint.len() == 6 { o.accounting.endpoint.to_uppercase() } else { String::new() };
+        let party = match self.find_office(&o.buyer.vat_number, &o.buyer.tax_code, &office)? {
             Some(p) => p,
             None => self.save_party(&Party {
                 role: PartyRole::Customer,
@@ -103,8 +106,7 @@ impl Store {
                 province: o.buyer.province.clone(),
                 country: if o.buyer.country.is_empty() { "IT".into() } else { o.buyer.country.clone() },
                 is_pa: true,
-                // codice univoco dell'ufficio di fatturazione, se presente nell'ordine
-                sdi_code: if o.accounting.endpoint.len() == 6 { o.accounting.endpoint.to_uppercase() } else { String::new() },
+                sdi_code: office,
                 ..Default::default()
             })?,
         };
@@ -245,6 +247,10 @@ impl Store {
         let tx = self.begin()?;
         let mut checks: Vec<String> = Vec::new();
         let party = self.shop_customer(&o.customer, name, &o.number, res, &mut checks)?;
+        // il codice lo scrive chi compra: può essere un ente come un errore
+        if !party.is_pa && party.country == "IT" && fiscal::codice_ufficio_pa(&party.sdi_code) {
+            checks.push(format!("il codice destinatario del cliente ({}) è di 6 caratteri, come quelli degli uffici pubblici: se è un ente, spuntare Pubblica Amministrazione nella sua scheda", party.sdi_code));
+        }
         let mut d = Document::new(DocKind::CustomerOrder);
         d.date = o.date.unwrap_or_else(|| chrono::Local::now().date_naive());
         d.party_id = Some(party.id);
@@ -475,8 +481,10 @@ impl Store {
         let mut res = FileImport::default();
         let tx = self.begin()?;
         for p in items {
-            let found = if p.vat_number.is_empty() && p.tax_code.is_empty() { None } else { self.find_party_by_tax_id(&p.vat_number, &p.tax_code)? };
+            let office = if p.is_pa { p.sdi_code.as_str() } else { "" };
+            let found = if p.vat_number.is_empty() && p.tax_code.is_empty() { None } else { self.find_office(&p.vat_number, &p.tax_code, office)? };
             if let Some(mut f) = found {
+                res.notes.extend(office_note(p, &f, items));
                 let missing = (p.role.is_customer() && !f.role.is_customer()) || (p.role.is_supplier() && !f.role.is_supplier());
                 if missing {
                     f.role = PartyRole::Both;
@@ -489,14 +497,16 @@ impl Store {
             }
             let mut p = p.clone();
             if !p.code.trim().is_empty() {
-                let owner: Option<String> = self.conn().query_row("SELECT name FROM parties WHERE code = ?1 COLLATE NOCASE LIMIT 1", [p.code.trim()], |r| r.get(0)).ok();
-                if let Some(owner) = owner {
+                let owner: Option<i64> = self.conn().query_row("SELECT id FROM parties WHERE code = ?1 COLLATE NOCASE LIMIT 1", [p.code.trim()], |r| r.get(0)).ok();
+                if let Some(owner) = owner.map(|id| self.party(id)).transpose()?.flatten() {
+                    let name = owner.display_name();
                     // stesso codice e stesso nome: è lui, senza partita IVA nel file
-                    if owner.trim().eq_ignore_ascii_case(p.display_name().trim()) {
+                    if name.trim().eq_ignore_ascii_case(p.display_name().trim()) {
+                        res.notes.extend(office_note(&p, &owner, items));
                         res.unchanged += 1;
                         continue;
                     }
-                    res.notes.push(format!("{}: il codice {} è già di {}, ne ha preso uno nuovo", p.display_name(), p.code, owner));
+                    res.notes.push(format!("{}: il codice {} è già di {}, ne ha preso uno nuovo", p.display_name(), p.code, name));
                     p.code.clear();
                 }
             }
@@ -616,6 +626,31 @@ impl Store {
     }
 }
 
+/// Che cosa resta da fare a mano per un ente pubblico del file che in archivio c'è già, e che
+/// perciò non si tocca: un altro ufficio dello stesso ente, o una scheda da completare.
+fn office_note(file: &Party, known: &Party, items: &[Party]) -> Option<String> {
+    if !file.is_pa || known.is_pa && known.sdi_code == file.sdi_code {
+        return None;
+    }
+    let (who, name, office) = (file.display_name(), known.display_name(), &file.sdi_code);
+    let has_office = fiscal::codice_ufficio_pa(&known.sdi_code);
+    // a una scheda senza codice va l'ufficio della riga con il suo nome, o della prima di quell'ente
+    let own = if has_office {
+        &known.sdi_code
+    } else {
+        let same = |a: &str, b: &str| !a.is_empty() && a == b;
+        let rows = || items.iter().filter(|x| x.is_pa && (same(&x.vat_number, &known.vat_number) || same(&x.tax_code, &known.tax_code)));
+        let named = rows().find(|x| x.display_name().trim().eq_ignore_ascii_case(name.trim()));
+        named.or_else(|| rows().next()).map_or(office, |x| &x.sdi_code)
+    };
+    Some(if own != office {
+        let has = if has_office { "con" } else { "a cui va" };
+        format!("{}: non importato. Lo stesso ente è già in archivio come {}, {} l'ufficio {}: per fatturare all'ufficio {} creare a mano la sua scheda", who, name, has, own, office)
+    } else {
+        format!("{}: c'era già e i suoi dati non cambiano, ma è un ente pubblico. Nella sua scheda vanno la spunta Pubblica Amministrazione e il codice ufficio {}", who, office)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -686,6 +721,16 @@ mod tests {
         let d = s.issue_document(d.id).unwrap();
         let inv = s.transform(&[d.id], DocKind::Invoice).unwrap();
         assert!(inv.related.iter().any(|r| r.number == "110" && r.commessa == "#B9BGAQ#"), "{:?}", inv.related);
+    }
+
+    /// Un ente con una scheda per ogni ufficio: l'ordine va a quella dell'ufficio da fatturare.
+    #[test]
+    fn ordine_nso_all_ufficio_giusto() {
+        let s = Store::open_in_memory().unwrap();
+        let o = openfatt_interop::nso::parse_order(openfatt_interop::nso::SAMPLE_ORDER).unwrap();
+        let card = |office: &str| s.save_party(&Party { name: format!("Asl {}", office), vat_number: o.buyer.vat_number.clone(), tax_code: o.buyer.tax_code.clone(), is_pa: true, sdi_code: office.into(), ..Default::default() }).unwrap();
+        let (_, right) = (card("UFXXXX"), card("UFE1A2"));
+        assert_eq!(s.import_nso_order(&o).unwrap().party_id, Some(right.id));
     }
 
     #[test]
@@ -821,5 +866,84 @@ mod tests {
         // lo stesso file un'altra volta: chi ha partita IVA o lo stesso codice non si raddoppia
         let r = s.import_parties(&items[..1]).unwrap();
         assert_eq!((r.created, r.unchanged), (0, 1));
+    }
+
+    /// Le schede che ci sono non si toccano, ma quello che manca per fatturare a un ente si dice.
+    #[test]
+    fn enti_da_csv() {
+        let s = Store::open_in_memory().unwrap();
+        let read = |rows: &str| openfatt_interop::csv::parties_from_csv(&format!("denominazione;codice fiscale;codice destinatario\n{}", rows), PartyRole::Customer).items;
+        // un ente nuovo entra già segnato; un secondo ufficio ha lo stesso codice fiscale
+        let r = s.import_parties(&read("Comune, tecnico;00514490010;UFABCD\nComune, scuole;00514490010;UFEFGH\nAlfa;12345678903;ABC1234\n")).unwrap();
+        assert_eq!((r.created, r.unchanged, r.notes.len()), (2, 1, 1), "{:?}", r);
+        assert!(r.notes[0].starts_with("Comune, scuole: non importato.") && r.notes[0].contains("Comune, tecnico") && r.notes[0].contains("ufficio UFEFGH creare"), "{:?}", r.notes);
+        let ente = s.find_party_by_tax_id("", "00514490010").unwrap().unwrap();
+        assert_eq!((ente.sdi_code.as_str(), ente.is_pa), ("UFABCD", true));
+        // importato con una versione che non lo riconosceva, o scritto a mano senza codice
+        for sdi_code in ["UFABCD", ""] {
+            let was = s.party(ente.id).unwrap().unwrap();
+            let old = s.save_party(&Party { is_pa: false, sdi_code: sdi_code.into(), ..was }).unwrap();
+            let r = s.import_parties(&read("Comune, tecnico;00514490010;UFABCD\n")).unwrap();
+            assert_eq!((r.created, r.updated, r.unchanged, r.notes.len()), (0, 0, 1, 1), "{:?}", r);
+            assert!(r.notes[0].contains("i suoi dati non cambiano") && r.notes[0].contains("spunta Pubblica Amministrazione"), "{:?}", r.notes);
+            assert_eq!(s.party(ente.id).unwrap().unwrap(), old);
+        }
+        // la scheda è rimasta senza codice (la colonna aveva un altro nome) e nel file ci sono due
+        // uffici: il suo è quello con lo stesso nome, o il primo; per l'altro ci vuole una scheda
+        let two = ["Comune, tecnico;00514490010;UFABCD", "Comune, scuole;00514490010;UFEFGH"];
+        for (card, rows) in [("Comune, tecnico", two), ("Comune, tecnico", [two[1], two[0]]), ("Municipio", two)] {
+            s.save_party(&Party { name: card.into(), ..s.party(ente.id).unwrap().unwrap() }).unwrap();
+            let file = format!("Denominazione;Codice fiscale;Codice univoco ufficio\n{}\n", rows.join("\n"));
+            let r = s.import_parties(&openfatt_interop::csv::parties_from_csv(&file, PartyRole::Customer).items).unwrap();
+            assert_eq!((r.created, r.unchanged, r.notes.len()), (0, 2, 2), "{:?}", r);
+            let note = |who: &str| r.notes.iter().find(|n| n.starts_with(who)).cloned().unwrap_or_default();
+            assert!(note("Comune, tecnico: c'era già").ends_with("e il codice ufficio UFABCD"), "{:?}", r.notes);
+            let other = format!("in archivio come {}, a cui va l'ufficio UFABCD: per fatturare all'ufficio UFEFGH creare a mano", card);
+            assert!(note("Comune, scuole: non importato.").contains(&other), "{:?}", r.notes);
+        }
+        // tutto a posto: niente da dire, nemmeno per un'azienda che c'è già
+        let was = s.party(ente.id).unwrap().unwrap();
+        s.save_party(&Party { is_pa: true, sdi_code: "UFABCD".into(), ..was }).unwrap();
+        let r = s.import_parties(&read("Comune, tecnico;00514490010;UFABCD\nAlfa;12345678903;ABC1234\n")).unwrap();
+        assert_eq!((r.unchanged, r.notes.len()), (2, 0), "{:?}", r);
+        // creata a mano la scheda dell'altro ufficio, il programma la riconosce
+        let schools = s.save_party(&Party { name: "Comune, scuole".into(), tax_code: "00514490010".into(), is_pa: true, sdi_code: "UFEFGH".into(), ..Default::default() }).unwrap();
+        let r = s.import_parties(&read("Comune, tecnico;00514490010;UFABCD\nComune, scuole;00514490010;UFEFGH\n")).unwrap();
+        assert_eq!((r.created, r.unchanged, r.notes.len()), (0, 2, 0), "{:?}", r);
+        for (office, id) in [("UFEFGH", schools.id), ("UFABCD", ente.id), ("UFXXXX", ente.id), ("", ente.id)] {
+            assert_eq!(s.find_office("", "00514490010", office).unwrap().map(|p| p.id), Some(id), "{}", office);
+        }
+        assert!(s.find_office("", "", "UFEFGH").unwrap().is_none());
+        // senza codice fiscale nel file si riconosce dal codice cliente
+        let file = openfatt_interop::csv::parties_from_csv("codice;denominazione;codice destinatario\nE7;Asl di Prova;UFLMNO\n", PartyRole::Customer).items;
+        let asl = s.save_party(&Party { is_pa: false, ..file[0].clone() }).unwrap();
+        let r = s.import_parties(&file).unwrap();
+        assert!((r.created, r.unchanged) == (0, 1) && r.notes.len() == 1 && r.notes[0].contains("codice ufficio UFLMNO"), "{:?}", r);
+        s.save_party(&Party { is_pa: true, ..asl }).unwrap();
+        assert_eq!(s.import_parties(&file).unwrap().notes.len(), 0);
+    }
+
+    /// Il codice lo ha scritto chi ha comprato: si segnala, e a decidere è chi vende.
+    #[test]
+    fn ordine_online_con_un_codice_da_ufficio_pubblico() {
+        let s = Store::open_in_memory().unwrap();
+        let order = |id: &str, sdi: &str| ShopOrder {
+            id: id.into(),
+            number: id.into(),
+            currency: "EUR".into(),
+            total: dec!(10),
+            lines: vec![ShopLine { name: "x".into(), qty: Decimal::ONE, unit_gross: dec!(10), vat_rate: Some(dec!(22)), ..Default::default() }],
+            customer: ShopCustomer { company: format!("Scuola {}", id), email: format!("{}@prova.example", id), sdi_code: sdi.into(), ..Default::default() },
+            ..Default::default()
+        };
+        let r = s.import_shop_orders("n", "Negozio", &[order("1", "UFABCD"), order("2", "ABC1234"), order("3", "")]).unwrap();
+        assert_eq!((r.created.len(), r.notes.len()), (3, 1), "{:?}", r);
+        assert!(r.notes[0].starts_with("Ordine 1: il codice destinatario del cliente (UFABCD) è di 6 caratteri, come quelli degli uffici pubblici"), "{:?}", r.notes);
+        let d = s.document(r.created[0]).unwrap();
+        assert!(!d.party.is_pa && d.internal_notes.contains("spuntare Pubblica Amministrazione"), "{}", d.internal_notes);
+        // spuntata la casella, l'ordine successivo non lo ripete
+        s.save_party(&Party { is_pa: true, ..s.party(d.party_id.unwrap()).unwrap().unwrap() }).unwrap();
+        let again = ShopOrder { id: "4".into(), number: "4".into(), ..order("1", "UFABCD") };
+        assert_eq!(s.import_shop_orders("n", "Negozio", &[again]).unwrap().notes.len(), 0);
     }
 }

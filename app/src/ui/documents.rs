@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 use chrono::Datelike;
 use eframe::egui::{self, RichText, Vec2};
-use openfatt_core::model::{DocKind, DocStatus};
+use openfatt_core::model::{DocKind, DocStatus, Document};
 use openfatt_store::{DocFilter, DocSummary};
 use rust_decimal::Decimal;
 
@@ -106,8 +106,9 @@ enum Action {
 }
 
 /// Fa la stessa operazione su più documenti e la riassume in un messaggio solo, con il motivo
-/// per ogni documento su cui non è riuscita.
-fn for_each<T>(cx: &mut Ctx, ids: &[i64], one: &str, many: &str, f: impl Fn(&openfatt_store::Store, i64) -> openfatt_store::Result<T>) {
+/// per ogni documento su cui non è riuscita. `note` completa il messaggio di quelli riusciti,
+/// sapendo quanti sono.
+fn for_each<T>(cx: &mut Ctx, ids: &[i64], one: &str, many: &str, note: impl Fn(usize) -> String, f: impl Fn(&openfatt_store::Store, i64) -> openfatt_store::Result<T>) {
     let mut failed = Vec::new();
     for id in ids {
         let title = cx.store.document(*id).map(|d| d.title()).unwrap_or_default();
@@ -117,8 +118,8 @@ fn for_each<T>(cx: &mut Ctx, ids: &[i64], one: &str, many: &str, f: impl Fn(&ope
     }
     match ids.len() - failed.len() {
         0 => {}
-        1 => cx.msgs.ok(one),
-        n => cx.msgs.ok(format!("{} {}", n, many)),
+        1 => cx.msgs.ok(format!("{}{}", one, note(1))),
+        n => cx.msgs.ok(format!("{} {}{}", n, many, note(n))),
     }
     match failed.len() {
         0 => {}
@@ -130,9 +131,26 @@ fn for_each<T>(cx: &mut Ctx, ids: &[i64], one: &str, many: &str, f: impl Fn(&ope
     }
 }
 
+/// Emettendo la bozza si è aggiunta la scissione dei pagamenti: il cliente è stato segnato come
+/// ente pubblico dopo averla scritta, e l'importo da pagare è cambiato.
+pub fn split_added(draft: &Document, issued: &Document) -> bool {
+    issued.vat_liability == "S" && draft.vat_liability != "S"
+}
+
 /// Emette le bozze nell'ordine dato.
 fn issue_all(cx: &mut Ctx, ids: &[i64]) {
-    for_each(cx, ids, "Documento emesso", "documenti emessi", |s, id| s.issue_document(id));
+    let split = std::cell::Cell::new(0);
+    let note = |done: usize| match (split.get(), done) {
+        (0, _) => String::new(),
+        (_, 1) => ", con la scissione dei pagamenti (cliente PA)".into(),
+        (n, _) => format!(", {} con la scissione dei pagamenti (cliente PA)", n),
+    };
+    for_each(cx, ids, "Documento emesso", "documenti emessi", note, |s, id| {
+        let draft = s.document(id)?;
+        let doc = s.issue_document(id)?;
+        split.set(split.get() + usize::from(split_added(&draft, &doc)));
+        Ok(doc)
+    });
 }
 
 /// I documenti scelti, da nominare nelle domande: il titolo se è uno, altrimenti quanti sono.
@@ -205,8 +223,8 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, group: DocGroup) {
         match widgets::confirm(ui.ctx(), title, &text) {
             Some(true) => {
                 match action {
-                    Action::Delete(ids) => for_each(cx, &ids, "Documento eliminato: è nel cestino", "documenti eliminati: sono nel cestino", |s, id| s.delete_document(id)),
-                    Action::Cancel(ids) => for_each(cx, &ids, "Documento annullato", "documenti annullati", |s, id| s.cancel_document(id)),
+                    Action::Delete(ids) => for_each(cx, &ids, "Documento eliminato: è nel cestino", "documenti eliminati: sono nel cestino", |_| String::new(), |s, id| s.delete_document(id)),
+                    Action::Cancel(ids) => for_each(cx, &ids, "Documento annullato", "documenti annullati", |_| String::new(), |s, id| s.cancel_document(id)),
                     Action::Issue(ids) => issue_all(cx, &ids),
                 }
                 st.selected.clear();
@@ -810,4 +828,65 @@ fn new_label(k: DocKind) -> String {
     let l = k.label();
     let l = if l == "DDT" { l.to_string() } else { l.to_lowercase() };
     format!("{} {}", if k.feminine() { "Nuova" } else { "Nuovo" }, l)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::editor::Editor;
+    use super::super::headless::Headless;
+    use super::super::Msgs;
+    use super::*;
+    use openfatt_core::dec;
+    use openfatt_core::model::{DocLine, Party, VatRef};
+
+    /// Cliente segnato come ente pubblico dopo la bozza: emettendola l'importo da pagare cambia, e
+    /// lo si dice sia dall'elenco sia dal documento aperto.
+    #[test]
+    fn scissione_aggiunta_emettendo() {
+        let s = openfatt_store::Store::open_in_memory().unwrap();
+        let vat = VatRef::from_code(&s.vat_codes().unwrap().into_iter().find(|v| v.code == "22").unwrap());
+        let party = |name: &str| s.save_party(&Party { name: name.into(), ..Default::default() }).unwrap();
+        let (town, shop) = (party("Comune di Prova"), party("Bar Sport"));
+        let draft = |p: &Party| {
+            let lines = vec![DocLine { description: "Merce".into(), qty: dec!(1), unit_price: dec!(100), vat: vat.clone(), ..Default::default() }];
+            s.save_document(&Document { party_id: Some(p.id), lines, ..Document::new(DocKind::Invoice) }).unwrap().id
+        };
+        let ids = [draft(&town), draft(&shop), draft(&town), draft(&town), draft(&shop)];
+        s.save_party(&Party { is_pa: true, ..town }).unwrap();
+
+        let (mut ui, mut msgs, mut nav, mut st) = (Headless::new(), Msgs::default(), Vec::new(), State::default());
+        let mut list = |st: &mut State, chosen: &[i64]| {
+            let mut draw = |x: &egui::Context| {
+                egui::CentralPanel::default().show(x, |ui| show(ui, &mut Ctx { store: &s, msgs: &mut msgs, nav: &mut nav }, st, DocGroup::Invoices));
+            };
+            ui.settle(&mut draw);
+            // l'elenco si apre senza nulla di selezionato
+            st.selected = chosen.iter().copied().collect();
+            let mut draw = |x: &egui::Context| {
+                egui::CentralPanel::default().show(x, |ui| show(ui, &mut Ctx { store: &s, msgs: &mut msgs, nav: &mut nav }, st, DocGroup::Invoices));
+            };
+            ui.click("Emetti", &mut draw);
+            msgs.list.last().map(|m| m.text.clone()).unwrap_or_default()
+        };
+        assert_eq!(list(&mut st, &ids[..1]), "Documento emesso, con la scissione dei pagamenti (cliente PA)");
+        assert_eq!(list(&mut st, &ids[1..3]), "2 documenti emessi, 1 con la scissione dei pagamenti (cliente PA)");
+
+        let open = |id: i64| {
+            let (mut ui, mut msgs, mut nav) = (Headless::new(), Msgs::default(), Vec::new());
+            let mut e = Editor::new(&s, s.document(id).unwrap());
+            let mut draw = |x: &egui::Context| {
+                egui::CentralPanel::default().show(x, |ui| e.show(ui, &mut Ctx { store: &s, msgs: &mut msgs, nav: &mut nav }));
+            };
+            ui.settle(&mut draw);
+            ui.click("Emetti", &mut draw);
+            let net = openfatt_core::calc::compute(&e.doc).unwrap().net_to_pay;
+            (msgs.list.last().map(|m| m.text.clone()).unwrap_or_default(), net)
+        };
+        let (text, net) = open(ids[3]);
+        assert!(text.starts_with("Fattura emessa con numero 4") && text.ends_with(", con la scissione dei pagamenti (cliente PA)"), "{}", text);
+        assert_eq!(net, dec!(100));
+        let (text, net) = open(ids[4]);
+        assert!(text.starts_with("Fattura emessa con numero 5") && !text.contains("scissione"), "{}", text);
+        assert_eq!(net, dec!(122));
+    }
 }

@@ -188,6 +188,51 @@ fn professional_withholding_pa_split() {
     assert!(!warned(&generate(&company, &doc, &t, &BuildOptions { progressivo: "00003".into(), ..Default::default() }).unwrap()) && !doc.split_excluded());
 }
 
+/// Un codice della lunghezza sbagliata non si può usare: prima la fattura partiva senza, in
+/// silenzio, e a un ente pubblico lo SdI la rifiuta.
+#[test]
+fn codice_destinatario_scritto_male() {
+    let company = sample_company();
+    let mut doc = Document::new(DocKind::Invoice);
+    doc.date = NaiveDate::from_ymd_opt(2026, 6, 15).unwrap();
+    doc.lines.push(DocLine { description: "Merce".into(), qty: dec!(1), unit_price: dec!(100), vat: v22(), ..Default::default() });
+    doc.party = sample_customer();
+    let t = finalize(&mut doc);
+    let warning = |doc: &Document| {
+        let g = generate(&company, doc, &t, &BuildOptions { progressivo: "1".into(), ..Default::default() }).unwrap();
+        let sent = g.fattura.header.dati_trasmissione.clone();
+        let mut found: Vec<Issue> = g.issues.into_iter().filter(|i| i.code == "GA-DEST").collect();
+        assert!(found.len() < 2 && found.iter().all(|i| i.severity == Severity::Warning));
+        (sent.codice_destinatario, found.pop().map(|i| i.message).unwrap_or_default())
+    };
+    let with = |code: &str| Document { party: Party { sdi_code: code.into(), ..sample_customer() }, ..doc.clone() };
+    // un ufficio pubblico senza la casella: per lo SdI è uno scarto
+    let (code, text) = warning(&with("ufabcd"));
+    assert_eq!(code, "0000000");
+    assert!(text.contains("(UFABCD) è di 6 caratteri, come quelli degli uffici pubblici") && text.contains("00399") && text.contains("riportare il documento in bozza"), "{}", text);
+    // codici troppo corti o di sole cifre: si dice dove va la fattura
+    for code in ["ABC12", "123456"] {
+        let (used, text) = warning(&with(code));
+        assert!(used == "0000000" && text.contains(code) && text.contains("parte con il codice 0000000"), "{}", text);
+    }
+    let mut pec = with("ABC12");
+    pec.party.pec = "cliente@pec.example.it".into();
+    assert!(warning(&pec).1.contains("va alla sua PEC"));
+    // niente da dire: codice giusto, assente, di soli zeri, o di un cliente estero
+    for code in ["ABC1234", "", "0000000", "000000", "0"] {
+        assert_eq!(warning(&with(code)).1, "", "{}", code);
+    }
+    let mut foreign = with("UFABCD");
+    (foreign.party.country, foreign.party.vat_country) = ("DE".into(), "DE".into());
+    assert_eq!(warning(&foreign), ("XXXXXXX".to_string(), String::new()));
+    // con la casella il codice si usa; un'autofattura va a chi la emette, qualunque sia il fornitore
+    let mut pa = with("UFABCD");
+    pa.party.is_pa = true;
+    assert_eq!(warning(&pa), ("UFABCD".to_string(), String::new()));
+    let own = Document { kind: DocKind::SelfInvoice, fe_type: "TD16".into(), ..with("UFABCD") };
+    assert_eq!(warning(&own), ("0000000".to_string(), String::new()));
+}
+
 #[test]
 fn san_marino_e_ruoli_per_tipo_documento() {
     let company = sample_company();

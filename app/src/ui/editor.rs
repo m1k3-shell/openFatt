@@ -923,7 +923,8 @@ impl Editor {
         }
         match cx.store.issue_document(self.doc.id) {
             Ok(d) => {
-                cx.msgs.ok(format!("{} {} con numero {}", d.kind.label(), if d.kind.feminine() { "emessa" } else { "emesso" }, d.number_label()));
+                let split = if super::documents::split_added(&self.doc, &d) { ", con la scissione dei pagamenti (cliente PA)" } else { "" };
+                cx.msgs.ok(format!("{} {} con numero {}{}", d.kind.label(), if d.kind.feminine() { "emessa" } else { "emesso" }, d.number_label(), split));
                 self.manual_number = d.number.map(|n| n.to_string()).unwrap_or_default();
                 self.doc = d;
             }

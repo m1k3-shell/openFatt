@@ -450,6 +450,87 @@ fn fattura_alla_pa_con_scissione_da_qualunque_strada() {
     assert_eq!((inv.vat_liability.as_str(), inv.lines.iter().filter(|l| l.kind == LineKind::Item).all(|l| l.vat.natura.as_deref() == Some("N2.2"))), ("I", true));
 }
 
+/// Un ente importato come se fosse un'azienda si corregge nella sua scheda: quello che era già in
+/// bozza, o che ci torna dopo uno scarto, esce come le altre fatture alla PA.
+#[test]
+fn ente_segnato_come_pa_dopo_la_bozza() {
+    let b = bench(false);
+    let ente = b.s.save_party(&Party { name: "Comune di Prova".into(), tax_code: "00514490010".into(), sdi_code: "UFABCD".into(), address: "Piazza Z 1".into(), zip: "38122".into(), city: "Trento".into(), province: "TN".into(), ..Default::default() }).unwrap();
+    let riba = b.s.payment_methods().unwrap().into_iter().find(|p| p.name.starts_with("RiBa")).unwrap().id;
+    // le bozze prendono il numero quando si salvano: le date vanno avanti insieme
+    let draft = |day: u32, kind: DocKind, lines: Vec<DocLine>| b.s.save_document(&Document { date: d(2026, 10, day), party_id: Some(ente.id), payment_id: Some(riba), lines, ..Document::new(kind) }).unwrap();
+    let goods = || vec![line(dec!(500), &b.v)];
+    let state = |doc: &Document| (doc.vat_liability.clone(), calc::compute(doc).unwrap().net_to_pay, doc.due_dates.iter().map(|x| x.amount).sum::<Decimal>());
+    let was = |liability: &str, net: Decimal| (liability.to_string(), net, net);
+    let issue = |id: i64| b.s.issue_document(id).unwrap();
+
+    // prima della correzione: come a un'azienda
+    let sent = issue(draft(5, DocKind::Invoice, goods()).id);
+    assert_eq!(state(&sent), was("I", dec!(610)));
+    let kept = issue(draft(6, DocKind::Invoice, goods()).id);
+    let waiting = draft(7, DocKind::Invoice, goods());
+    let model = draft(8, DocKind::Invoice, goods());
+    b.s.save_recurrence(&Recurrence { template_id: model.id, description: "Canone".into(), every_months: 1, next_date: d(2026, 11, 1), issue: true, ..Default::default() }).unwrap();
+    let mut fee = draft(9, DocKind::Fee, vec![DocLine { withholding: true, ..line(dec!(1000), &b.v) }]);
+    fee.withholdings.push(Withholding::default());
+    let fee = b.s.save_document(&fee).unwrap();
+    let reopened = draft(10, DocKind::Invoice, goods());
+    let credit = b.s.transform_on(&[kept.id], DocKind::CreditNote, d(2026, 10, 20)).unwrap();
+    let order = draft(12, DocKind::CustomerOrder, goods());
+    let ddt = [12, 13].map(|day| issue(draft(day, DocKind::DeliveryNote, goods()).id).id);
+
+    b.s.save_party(&Party { is_pa: true, ..b.s.party(ente.id).unwrap().unwrap() }).unwrap();
+
+    // la bozza già pronta e la fattura riportata in bozza: scissione, e scadenze senza l'IVA
+    let done = issue(waiting.id);
+    assert_eq!(state(&done), was("S", dec!(500)));
+    assert!(done.lines[0].vat.split && done.party.is_pa);
+    b.s.revert_to_draft(sent.id).unwrap();
+    let again = issue(sent.id);
+    assert_eq!((state(&again), again.number), (was("S", dec!(500)), sent.number));
+    // riaperta e salvata dopo la spunta, senza toccare il cliente
+    b.s.save_document(&Document { internal_notes: "Sentito l'ufficio".into(), ..b.s.document(reopened.id).unwrap() }).unwrap();
+    assert_eq!(state(&issue(reopened.id)), was("S", dec!(500)));
+    // un compenso con ritenuta è escluso, e tolta a mano a un ente già segnato resta tolta
+    assert_eq!(state(&issue(fee.id)).0, "I");
+    // la nota di credito ripete la fattura che storna
+    let credit = issue(credit.id);
+    assert_eq!((credit.vat_liability.as_str(), calc::compute(&credit).unwrap().total.abs()), ("I", dec!(610)));
+    let by_hand = draft(25, DocKind::Invoice, goods());
+    assert_eq!((by_hand.party.is_pa, by_hand.vat_liability.as_str()), (true, "I"));
+    assert_eq!(state(&issue(by_hand.id)), was("I", dec!(610)));
+    // anche rifacendola: la scissione si rimette a mano, nelle proprietà della fattura
+    b.s.revert_to_draft(by_hand.id).unwrap();
+    assert_eq!(state(&issue(by_hand.id)), was("I", dec!(610)));
+    let by_hand = b.s.revert_to_draft(by_hand.id).unwrap();
+    b.s.save_document(&Document { vat_liability: "S".into(), ..by_hand.clone() }).unwrap();
+    assert_eq!(state(&issue(by_hand.id)), was("S", dec!(500)));
+    // i DDT consegnati prima e fatturati in blocco (subito o dopo), l'acconto su un ordine di
+    // prima, e i documenti ricorrenti emessi da soli
+    let run = b.s.deferred_invoices(&ddt[..1], d(2026, 10, 31), true).unwrap();
+    assert_eq!((run.created.len(), state(&b.s.document(run.created[0].id).unwrap())), (1, was("S", dec!(500))));
+    let run = b.s.deferred_invoices(&ddt[1..], d(2026, 10, 31), false).unwrap();
+    assert_eq!((run.created.len(), state(&issue(run.created[0].id))), (1, was("S", dec!(500))));
+    let made = b.s.generate_recurring(d(2026, 11, 2)).unwrap();
+    assert_eq!((made.len(), state(&b.s.document(made[0]).unwrap())), (1, was("S", dec!(500))));
+    assert_eq!(state(&issue(b.s.down_payment_from(order.id, dec!(100), false).unwrap().id)), was("S", dec!(100)));
+    // il duplicato della fattura di prima
+    assert_eq!(state(&issue(b.s.duplicate_document(kept.id, None).unwrap().id)), was("S", dec!(500)));
+}
+
+/// Chi applica l'IVA per cassa: con la scissione dei pagamenti la sua dicitura non c'entra.
+#[test]
+fn iva_per_cassa_e_scissione_dei_pagamenti() {
+    let b = bench(false);
+    b.s.set_company(&Company { regime_fiscale: "RF17".into(), ..b.s.company().unwrap() }).unwrap();
+    let ente = b.s.save_party(&Party { name: "Comune di Prova".into(), vat_number: "00514490010".into(), sdi_code: "UFABCD".into(), address: "Piazza Z 1".into(), zip: "38122".into(), city: "Trento".into(), province: "TN".into(), ..Default::default() }).unwrap();
+    let draft = b.s.save_document(&Document { date: d(2026, 10, 5), party_id: Some(ente.id), lines: vec![line(dec!(500), &b.v)], ..Document::new(DocKind::Invoice) }).unwrap();
+    assert_eq!((draft.vat_liability.as_str(), draft.causale.contains("32-bis")), ("D", true));
+    b.s.save_party(&Party { is_pa: true, ..ente }).unwrap();
+    let done = b.s.issue_document(draft.id).unwrap();
+    assert_eq!((done.vat_liability.as_str(), done.causale.as_str()), ("S", ""));
+}
+
 #[test]
 fn ordini_del_negozio_di_un_forfettario() {
     use openfatt_interop::shop::{ShopCustomer, ShopLine, ShopOrder};

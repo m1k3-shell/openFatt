@@ -83,6 +83,24 @@ impl Store {
         }
     }
 
+    /// La scheda di un ente pubblico, che ne può avere una per ogni ufficio: quella con questo
+    /// codice ufficio, se c'è, altrimenti la prima con la stessa partita IVA o codice fiscale.
+    pub(crate) fn find_office(&self, vat: &str, cf: &str, office: &str) -> Result<Option<Party>> {
+        let id: Option<i64> = self
+            .conn()
+            .query_row(
+                "SELECT id FROM parties WHERE ((?1 <> '' AND vat_number = ?1) OR (?2 <> '' AND tax_code = ?2))
+                 AND ?3 <> '' AND json_extract(data, '$.sdi_code') = ?3 ORDER BY id LIMIT 1",
+                params![vat.trim(), cf.trim(), office],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match id {
+            Some(id) => self.party(id),
+            None => self.find_party_by_tax_id(vat, cf),
+        }
+    }
+
     fn next_party_code(&self, role: PartyRole) -> Result<String> {
         let prefix = if role == PartyRole::Supplier { "F" } else { "C" };
         // un codice già scritto a mano (o importato) si salta

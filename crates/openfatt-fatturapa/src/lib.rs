@@ -46,6 +46,7 @@ pub fn generate(company: &Company, doc: &Document, totals: &Totals, opts: &Build
     let fattura = build(company, doc, totals, opts)?;
     let xml = to_xml(&fattura);
     let mut issues = validate(&fattura);
+    issues.extend(build::unused_code(doc));
     // controllo di coerenza: l'XML prodotto deve essere rileggibile e identico al modello
     match parse(&xml) {
         Ok(back) => {

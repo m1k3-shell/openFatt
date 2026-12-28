@@ -825,6 +825,13 @@ impl Store {
         if doc.lines.is_empty() {
             return Err(StoreError::Invalid("Il documento non ha righe".into()));
         }
+        // cliente segnato come Pubblica Amministrazione dopo questa bozza (o dopo lo scarto della
+        // fattura): ci vuole la scissione dei pagamenti. Le note di credito ripetono la fattura
+        // che stornano, e quello che è già stato pagato non cambia importo
+        let now_pa = doc.party.is_pa && !before.party.is_pa;
+        if now_pa && !doc.kind.is_credit() && !doc.legacy_fe && doc.from_receipt_id.is_none() && !self.dues_frozen(id)? {
+            crate::propose_split(self.regime(), &mut doc, &self.vat_codes()?);
+        }
         // bozze salvate prima di entrare nel regime forfettario, emesse dall'elenco
         if self.regime() == crate::Regime::Flat && !doc.legacy_fe {
             crate::fiscal::flat_lines(&mut doc, &self.vat_codes()?);

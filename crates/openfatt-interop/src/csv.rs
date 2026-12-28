@@ -179,7 +179,7 @@ pub fn parties_from_csv(text: &str, role: PartyRole) -> CsvResult<Party> {
     let c_pec = col(&["pec", "indirizzo pec"]);
     let c_tel = col(&["telefono", "tel", "phone"]);
     let c_mobile = col(&["cellulare", "cell", "mobile"]);
-    let c_sdi = col(&["codice destinatario", "codice sdi", "sdi", "codice univoco"]);
+    let c_sdi = col(&["codice destinatario", "codice sdi", "sdi", "codice univoco"]).or_else(|| col(&["cod destinatario", "codice univoco ufficio", "codice ufficio"]));
     let c_iban = col(&["iban"]);
     let c_notes = col(&["note", "annotazioni", "notes"]);
     if c_name.is_none() && c_last.is_none() {
@@ -188,7 +188,6 @@ pub fn parties_from_csv(text: &str, role: PartyRole) -> CsvResult<Party> {
     }
     let get = |r: &Vec<String>, c: Option<usize>| c.and_then(|i| r.get(i)).map(|s| s.trim().to_string()).unwrap_or_default();
     for (line, r) in data {
-        let sdi_code = get(r, c_sdi).to_uppercase();
         let mut p = Party {
             role,
             code: get(r, c_code),
@@ -205,9 +204,7 @@ pub fn parties_from_csv(text: &str, role: PartyRole) -> CsvResult<Party> {
             pec: get(r, c_pec),
             phone: get(r, c_tel),
             mobile: get(r, c_mobile),
-            // codice ufficio di 6 caratteri: Pubblica Amministrazione (i privati ne hanno 7)
-            is_pa: sdi_code.len() == 6,
-            sdi_code,
+            sdi_code: get(r, c_sdi).to_uppercase(),
             iban: get(r, c_iban),
             notes: get(r, c_notes),
             ..Default::default()
@@ -236,6 +233,14 @@ pub fn parties_from_csv(text: &str, role: PartyRole) -> CsvResult<Party> {
         }
         if p.country == "IT" && !p.vat_number.is_empty() && !openfatt_core::fiscal::partita_iva_valida(&p.vat_number) {
             warnings.push(format!("Riga {}: partita IVA '{}' non valida", line, p.vat_number));
+        }
+        // codice ufficio di 6 caratteri: Pubblica Amministrazione (i privati ne hanno 7). Il codice
+        // fiscale di un ente è di 11 cifre: con quello di una persona al codice manca qualcosa
+        if p.country == "IT" && openfatt_core::fiscal::codice_destinatario_valido(&p.sdi_code, true) {
+            p.is_pa = p.tax_code.len() != 16 && openfatt_core::fiscal::codice_ufficio_pa(&p.sdi_code);
+            if !p.is_pa {
+                warnings.push(format!("Riga {}: il codice destinatario '{}' ha 6 caratteri invece di 7. Se è un ente pubblico, spuntare Pubblica Amministrazione nella sua scheda", line, p.sdi_code));
+            }
         }
         items.push(p);
     }
@@ -373,6 +378,21 @@ mod tests {
         assert!(r.warnings.is_empty());
     }
 
+    /// Il codice da solo non basta: conta il paese, e sei cifre possono essere un codice di 7 che
+    /// ha perso lo zero iniziale.
+    #[test]
+    fn enti_pubblici_dal_codice_ufficio() {
+        let t = "Denominazione;Partita IVA;Codice fiscale;Nazione;Codice univoco ufficio\nScuola;;80012345678;;38217a\nEnte senza ufficio;;;Italia;999999\nBar Sport;;;;123456\nMüller GmbH;DE123456789;;;UFABCD\nDupont;;;Francia;UFABCD\nMario Rossi;;rssmra80a01l378y;;KRRH6B\n";
+        let r = parties_from_csv(t, PartyRole::Customer);
+        let got: Vec<_> = r.items.iter().map(|p| (p.sdi_code.as_str(), p.country.as_str(), p.is_pa)).collect();
+        assert_eq!(got, [("38217A", "IT", true), ("999999", "IT", true), ("123456", "IT", false), ("UFABCD", "DE", false), ("UFABCD", "FR", false), ("KRRH6B", "IT", false)]);
+        assert_eq!(r.warnings.len(), 2, "{:?}", r.warnings);
+        assert!(r.warnings[0].starts_with("Riga 4: il codice destinatario '123456' ha 6 caratteri") && r.warnings[1].starts_with("Riga 7: il codice destinatario 'KRRH6B' ha 6 caratteri"), "{:?}", r.warnings);
+        // con tutte e due le colonne vale quella di sempre
+        let r = parties_from_csv("Denominazione;Codice ufficio;Codice destinatario\nAlfa;;ABC1234\n", PartyRole::Customer);
+        assert_eq!((r.items[0].sdi_code.as_str(), r.items[0].is_pa), ("ABC1234", false));
+    }
+
     #[test]
     fn csv_products() {
         let t = "codice,descrizione,prezzo,iva\nA1,Vite,\"1,50\",22\n\nA2,Dado,xx,22\nA3,,7.5,\n";
@@ -434,6 +454,7 @@ mod tests {
         let many: String = std::iter::once("cod;descr\n".to_string()).chain((0..20_000).map(|i| format!("{};\"{}/2 tubo\n", i, i))).collect();
         let t = std::time::Instant::now();
         assert_eq!(parse_csv(&many).len(), 20_001);
-        assert!(t.elapsed().as_secs() < 5, "{:?}", t.elapsed());
+        // mezzo secondo, fino a 5 o 6 insieme a tutte le altre prove; senza il limite di righe 50
+        assert!(t.elapsed().as_secs() < 20, "{:?}", t.elapsed());
     }
 }

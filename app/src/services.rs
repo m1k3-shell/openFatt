@@ -784,6 +784,62 @@ mod tests {
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../crates/openfatt-sign/tests/data/test-firma.pfx").display().to_string()
     }
 
+    /// Un ente pubblico in un file CSV si riconosce dal codice dell'ufficio, e la sua fattura è per
+    /// la PA. Quello importato da una versione che non lo riconosceva riceve uno scarto dallo SdI:
+    /// corretta la scheda, la stessa fattura si rifà giusta.
+    #[test]
+    fn ente_pubblico_dal_csv_alla_fattura() {
+        let s = Store::open_in_memory().unwrap();
+        crate::demo::populate(&s).unwrap();
+        let read = openfatt_interop::csv::parties_from_csv("Denominazione;Codice fiscale;Indirizzo;CAP;Comune;Provincia;Codice destinatario\nComune di Prova;00355870221;Piazza 1;38122;Trento;TN;ufabcd\n", PartyRole::Customer);
+        assert_eq!((read.items.len(), read.warnings.len()), (1, 0));
+        assert_eq!(s.import_parties(&read.items).unwrap().created, 1);
+        let town = || s.find_party_by_tax_id("", "00355870221").unwrap().unwrap();
+        let v22 = VatRef::from_code(&s.vat_codes().unwrap().into_iter().find(|v| v.code == "22").unwrap());
+        // come scegliendo il cliente in una fattura nuova
+        let invoice = || {
+            let mut e = crate::ui::editor::Editor::new(&s, Document::new(DocKind::Invoice));
+            e.doc.lines = vec![DocLine { description: "Arredi".into(), qty: dec!(1), unit_price: dec!(500), vat: v22.clone(), ..Default::default() }];
+            e.start_for(&s, &mut crate::ui::Msgs::default(), town());
+            e.doc.payment_id = s.payment_methods().unwrap().first().map(|p| p.id);
+            s.issue_document(s.save_document(&e.doc).unwrap().id).unwrap()
+        };
+        let sent = |id: i64| {
+            let (e, issues) = create_einvoice(&s, id).unwrap();
+            let xml = String::from_utf8_lossy(&e.xml).to_string();
+            let tags = ["FormatoTrasmissione", "CodiceDestinatario", "EsigibilitaIVA", "ImportoPagamento"];
+            let read = tags.map(|t| xml.split(&format!("<{}>", t)).nth(1).and_then(|x| x.split('<').next()).unwrap_or("-").to_string());
+            (e, read, issues.into_iter().find(|i| i.code == "GA-DEST").map(|i| i.message).unwrap_or_default())
+        };
+        let right = ["FPA12", "UFABCD", "S", "500.00"].map(String::from);
+        let (_, xml, warning) = sent(invoice().id);
+        assert_eq!((xml, warning.as_str()), (right.clone(), ""));
+
+        // importato quando il programma non lo riconosceva: ora lo dice, prima dell'invio
+        s.save_party(&Party { is_pa: false, ..town() }).unwrap();
+        let old = invoice();
+        let (e, xml, warning) = sent(old.id);
+        assert_eq!(xml, ["FPR12", "0000000", "I", "610.00"].map(String::from));
+        assert!(warning.contains("(UFABCD) è di 6 caratteri, come quelli degli uffici pubblici") && warning.contains("00399"), "{}", warning);
+        // inviata lo stesso: scartata
+        s.mark_einvoice_sent(e.id, "test").unwrap();
+        let ns = format!(
+            r#"<?xml version="1.0"?><types:NotificaScarto xmlns:types="http://www.fatturapa.gov.it/sdi/messaggi/v1.0" versione="1.0"><IdentificativoSdI>9</IdentificativoSdI><NomeFile>{}</NomeFile><DataOraRicezione>{}T10:00:00.000+01:00</DataOraRicezione><ListaErrori><Errore><Codice>00399</Codice><Descrizione>CodiceFiscale del CessionarioCommittente presente nell'anagrafica IPA</Descrizione></Errore></ListaErrori></types:NotificaScarto>"#,
+            e.file_name,
+            chrono::Local::now().format("%Y-%m-%d")
+        );
+        let mut sum = InboundSummary::default();
+        import_file(&s, &e.file_name.replace(".xml", "_NS_001.xml"), ns.as_bytes(), &mut sum);
+        assert_eq!((sum.notifications, s.einvoice(e.id).unwrap().status), (1, openfatt_store::EInvoiceStatus::Rejected), "{:?}", sum.errors);
+        // si corregge la scheda e si rifà la stessa fattura
+        s.save_party(&Party { is_pa: true, ..town() }).unwrap();
+        s.revert_to_draft(old.id).unwrap();
+        let again = s.issue_document(old.id).unwrap();
+        assert_eq!((again.number, again.date), (old.number, old.date));
+        let (_, xml, warning) = sent(old.id);
+        assert_eq!((xml, warning.as_str()), (right, ""));
+    }
+
     /// Fattura alla PA: avviso di firma, firma con .pfx, payload .p7m, notifica abbinata.
     #[test]
     fn pa_invoice_signature_flow() {

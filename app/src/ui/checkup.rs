@@ -384,6 +384,17 @@ pub fn spoil(s: &Store) {
     }
 }
 
+/// Una fattura a un ente pubblico senza la scissione dei pagamenti.
+#[cfg(test)]
+pub fn invoice_without_split(s: &Store) {
+    use openfatt_core::dec;
+    use openfatt_core::model::{DocKind, DocLine, Document, VatRef};
+    let town = s.parties(&Default::default()).unwrap().into_iter().find(|p| p.is_pa).unwrap();
+    let vat = VatRef::from_code(&s.vat_codes().unwrap().into_iter().find(|v| v.code == "22").unwrap());
+    let lines = vec![DocLine { description: "Arredi".into(), qty: dec!(1), unit_price: dec!(500), vat, ..Default::default() }];
+    s.issue_document(s.save_document(&Document { party_id: Some(town.id), lines, ..Document::new(DocKind::Invoice) }).unwrap().id).unwrap();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -24,6 +24,7 @@ openFatt è gratuito e open source. Se ti è utile, puoi sostenerne lo sviluppo 
 - **Controllo VIES** accanto alla partita IVA: chiede al servizio della Commissione europea se l'azienda è iscritta, per le vendite senza IVA nell'Unione. L'esito resta nella scheda con data e numero di consultazione.
 - Articoli e servizi: listini multipli, scaglioni, condizioni per cliente; varianti (taglia/colore) con codici a barre; lotti e scadenze; numeri di serie; foto e allegati; pezzi per confezione; contributo ambientale (RAEE, pile...); **gruppi di articoli** (kit) e **prodotti con distinta base**.
 - Importazione di listini **Metel** (materiale elettrico), di articoli dalla **fattura elettronica del fornitore**, CSV ed Easyfatt-XML; prezzi e costi si aggiornano anche da un CSV con solo codice e prezzo.
+- **Clienti e fornitori da CSV**, con anteprima: gli enti pubblici si riconoscono dal codice ufficio di 6 caratteri, i codici dubbi si segnalano con il numero di riga.
 - **Variazione dei prezzi** in percentuale, sul prezzo di vendita o sul costo, per gli articoli in elenco o solo per quelli selezionati: arrotondamento, anteprima e copia di sicurezza prima di cominciare.
 - Elenchi con colonne a scelta, ordinamento, raggruppamenti con subtotali, totali, selezione multipla, modifica di più schede insieme, esportazione in Excel.
 
@@ -132,7 +133,7 @@ openFatt è gratuito e open source. Se ti è utile, puoi sostenerne lo sviluppo 
   - le finestre di dialogo non superano mai lo schermo e i loro pulsanti restano in vista;
   - il totale del documento è sempre visibile.
 
-  Un test disegna tutte le schermate, schede e finestre (273 situazioni, aperte con clic veri) a 14 dimensioni e controlla che nulla si sovrapponga, si tagli o resti fuori; un altro apre tutti i menu; un terzo, da lanciare a parte, prova 57 larghezze.
+  Un test disegna tutte le schermate, schede e finestre (276 situazioni, aperte con clic veri) a 14 dimensioni e controlla che nulla si sovrapponga, si tagli o resti fuori; un altro apre tutti i menu; un terzo, da lanciare a parte, prova 57 larghezze.
 - **Pulsanti d'azione ben visibili**: le azioni di ogni sezione (Includi documenti, Detrai acconti, Etichette, Allegati, Altro, Utilità, le azioni sulle righe selezionate degli elenchi...) sono pulsanti con fondo chiaro e bordo nel colore della sezione, non più solo testo; i menu a tendina hanno la freccia. *Esporta in Excel* in ogni elenco.
 - **Scheda laterale di clienti e fornitori**, modificabile direttamente, con *Documenti* e *Pagamenti* collegati e *Nuovo Doc.*
 - **Prezzo di acquisto, prezzo netto e margine** riga per riga in preventivi e documenti, con il margine totale in fondo; non compaiono in stampa e le colonne si scelgono da *Colonne...*. **Listino a tendina** nel documento e prezzi netti o ivati.
@@ -144,7 +145,7 @@ openFatt è gratuito e open source. Se ti è utile, puoi sostenerne lo sviluppo 
 - **Incassi e acconti**: un incasso (o pagamento) con data, modalità (contanti, assegno, bonifico, carta, RiBa...), conto e riferimento (numero dell'assegno, CRO...) si ripartisce su una o più fatture dello stesso cliente partendo dalla più vecchia; per ogni fattura si corregge la quota o si scrive quanto resterà da saldare, anche con abbuono. Elenco degli incassi registrati con annullamento della singola registrazione, storico dei pagamenti di ogni scadenza, residuo spostabile a una nuova data; un movimento di prima nota per fattura (vale anche per l'IVA per cassa). Lo stato del pagamento si aggiorna anche dalla fattura aperta (scheda *Pagamento*: *Segna come incassata*, *Registra acconto*, storico), raggiungibile dalla scheda del cliente.
 - **Note di credito nello scadenzario**: valgono in negativo (riducono il residuo del cliente, la scrivania e i solleciti) e si **compensano** con le fatture aperte dello stesso cliente o fornitore, senza movimenti di denaro (in prima nota due movimenti sul conto *Compensazioni* che si annullano); in alternativa si registra il rimborso.
 - **Menu Pagamenti**: registra incasso o acconto, incassi registrati, tutti, entrate, uscite, da saldare al..., solleciti, RIBA da emettere, bonifici da pagare; *Esporta file per home banking* e *Stampa distinta* sulla voce corrente o su tutte le voci visibili.
-- **Aliquote con scissione dei pagamenti** (22sp, 10sp, 5sp, 4sp) proposte da sole per la Pubblica Amministrazione.
+- **Aliquote con scissione dei pagamenti** (22sp, 10sp, 5sp, 4sp) proposte da sole per la Pubblica Amministrazione, anche emettendo una bozza scritta prima di segnare il cliente come ente.
 - **Autofatture e integrazioni** (TD16-TD29) dal menu Fatture elettr. o direttamente dalla fattura di acquisto, con tipo proposto, estremi della fattura originale e IVA da integrare.
 
 **Copie di sicurezza automatiche** (*Archivi > Copie di sicurezza*)
@@ -259,7 +260,7 @@ Al primo avvio si crea un archivio vuoto oppure un **archivio dimostrativo** con
 
 ## Verifiche
 
-- **614 test automatici** (`cargo test --workspace`), tra cui gli esempi numerici dell'Elenco controlli SdI, la rilettura degli esempi ufficiali FatturaPA e delle notifiche SdI, il percorso completo sull'archivio dimostrativo, il ciclo SdI simulato con le notifiche ufficiali di esempio (scarto, mancata consegna, rifiuto della PA), la riconciliazione da estratti conto sintetici (camt.053, CSV, Excel, HTML), l'importazione degli ZIP del portale, il lavoro ripreso dopo una chiusura improvvisa e tutte le schermate disegnate a 14 dimensioni di finestra.
+- **624 test automatici** (`cargo test --workspace`), tra cui gli esempi numerici dell'Elenco controlli SdI, la rilettura degli esempi ufficiali FatturaPA e delle notifiche SdI, il percorso completo sull'archivio dimostrativo, il ciclo SdI simulato con le notifiche ufficiali di esempio (scarto, mancata consegna, rifiuto della PA), la riconciliazione da estratti conto sintetici (camt.053, CSV, Excel, HTML), l'importazione degli ZIP del portale, il lavoro ripreso dopo una chiusura improvvisa e tutte le schermate disegnate a 14 dimensioni di finestra.
 - **Collaudo completo** (`cargo test -p openfatt collaudo -- --nocapture`): percorre tutte le funzioni (righe speciali, valuta, dichiarazione d'intento, NSO, produzione, distinte bancarie, LIPE, agenti, statistiche, ricorrenti, carte, negozio online, utenti e blocchi, fine anno, conservazione, interscambio, copie di sicurezza) e salva i file prodotti in `target/collaudo` con un rapporto.
 - **Confronto fra versioni** (`tools/confronta-versioni.ps1`): 24 archivi scritti dalla versione pubblicata si riaprono con quella nuova, e si elenca ogni conto che cambia: documenti, fatture XML, liquidazioni, scadenze, giacenze, provvigioni. Da fare prima di ogni pubblicazione.
 - I file prodotti sono **validi contro gli schemi ufficiali**: fatture elettroniche (`tools/valida-xsd.ps1`, schema VFPR12 1.2.3), bonifici e SDD CBI (`tools/valida-cbi.ps1`), Comunicazione LIPE (`tools/valida-lipe.ps1`).

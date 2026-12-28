@@ -128,6 +128,13 @@ pub fn codice_destinatario_valido(code: &str, pa: bool) -> bool {
     code.len() == len && code.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
 }
 
+/// Il codice è quello di un ufficio della Pubblica Amministrazione. Sei cifre sole non bastano a
+/// dirlo: può essere un codice di 7 a cui un foglio di calcolo ha tolto lo zero iniziale. Fa
+/// eccezione 999999, che si usa per gli enti il cui ufficio non è nell'Indice PA.
+pub fn codice_ufficio_pa(code: &str) -> bool {
+    codice_destinatario_valido(code, true) && (code == "999999" || code.bytes().any(|b| b.is_ascii_uppercase()))
+}
+
 pub fn cap_valido(cap: &str) -> bool {
     cap.len() == 5 && cap.bytes().all(|b| b.is_ascii_digit())
 }
@@ -176,5 +183,8 @@ mod tests {
         assert!(codice_destinatario_valido("0000000", false));
         assert!(codice_destinatario_valido("UFY9MH", true));
         assert!(!codice_destinatario_valido("UFY9MH", false));
+        for (code, office) in [("UFY9MH", true), ("38217A", true), ("999999", true), ("123456", false), ("000000", false), ("ABC1234", false), ("0000000", false), ("ufy9mh", false), ("UF 9MH", false), ("", false)] {
+            assert_eq!(codice_ufficio_pa(code), office, "{}", code);
+        }
     }
 }

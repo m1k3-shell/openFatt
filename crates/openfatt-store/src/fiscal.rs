@@ -88,6 +88,7 @@ pub fn propose_split(regime: Regime, doc: &mut Document, vats: &[VatCode]) {
             }
         } else if matches!(doc.vat_liability.as_str(), "" | "I" | "D") {
             doc.vat_liability = "S".into();
+            remove_line(&mut doc.causale, CASH_VAT_NOTE);
         }
     }
     let want = doc.party.is_pa && doc.kind.is_fiscal() && doc.vat_liability == "S";

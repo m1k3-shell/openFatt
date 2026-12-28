@@ -2526,11 +2526,17 @@ mod tests_dimensioni {
             let sale = ui::counter::State::demo(s).draft();
             a.keeper = recovery::Keeper::with_offer(s, recovery::Work { document: s.document(id).ok(), sale, at: chrono::Local::now().naive_local(), ..Default::default() });
         }));
-        for (name, problems, finished) in [("in corso", false, false), ("archivio com'è", false, true), ("con problemi", true, true)] {
+        let spoil: [(&str, Option<fn(&Store)>, bool); 4] = [
+            ("in corso", None, false),
+            ("archivio com'è", None, true),
+            ("con problemi", Some(ui::checkup::spoil), true),
+            ("ente senza scissione", Some(ui::checkup::invoice_without_split), true),
+        ];
+        for (name, spoil, finished) in spoil {
             add(&format!("Controllo dell'archivio: {}", name), Box::new(move |a| {
                 let s = a.store.as_ref().unwrap();
-                if problems {
-                    ui::checkup::spoil(s);
+                if let Some(spoil) = spoil {
+                    spoil(s);
                 }
                 a.biz.checkup = ui::checkup::State::demo(s, finished);
                 a.screen = Screen::Extra(Extra::Checkup);
@@ -2826,6 +2832,13 @@ mod tests_dimensioni {
             a.screen = Screen::Parties(PartyRole::Customer);
         }));
         add("Cliente: scheda completa", &["Rossi Arredamenti", "Scheda completa"], go(Screen::Parties(PartyRole::Customer)));
+        for (name, clicks) in [("Cliente: ente senza la spunta", &["Rossi Arredamenti"][..]), ("Cliente: scheda completa di un ente senza la spunta", &["Rossi Arredamenti", "Scheda completa"][..])] {
+            add(name, clicks, Box::new(|a| {
+                let s = a.store.as_ref().unwrap();
+                s.update_parties(&[rossi(s)], |p| p.sdi_code = "UFABCD".into()).unwrap();
+                a.screen = Screen::Parties(PartyRole::Customer);
+            }));
+        }
         add("Cliente nuovo", &["Nuovo"], go(Screen::Parties(PartyRole::Customer)));
         add("Clienti: modifica di più schede", &["Rossi Arredamenti", "+Mario Bianchi", "=\u{E1FE}Altro", "Modifica i "], go(Screen::Parties(PartyRole::Customer)));
         add("Articolo: scheda completa", &["Colla vinilica", "Scheda..."], go(Screen::Products));
