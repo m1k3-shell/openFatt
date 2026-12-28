@@ -8,9 +8,7 @@ use eframe::egui::{self, Color32, FontFamily, FontId, RichText, Sense, Stroke, U
 use openfatt_core::model::{DocKind, DocStatus, PartyRole};
 use openfatt_store::{Direction, EInvoiceStatus, Store};
 
-use super::theme::{self, icon, Section, INK, MUTED, NEGATIVE, RAISED};
-#[allow(unused_imports)]
-use super::theme::INK_SOFT;
+use super::theme::{self, icon, Section, INK, MUTED, NEGATIVE};
 use super::business::Extra;
 use super::ledger::PayView;
 use super::{DocGroup, Nav, Screen};
@@ -64,12 +62,6 @@ impl Badges {
             .find(|x| x.status == openfatt_store::InventoryStatus::Open)
             .map(|x| format!("{}: in corso dal {}", x.warehouse, x.date.format("%d/%m/%Y")));
     }
-}
-
-#[derive(Default)]
-pub struct Search {
-    pub text: String,
-    pub focus_request: bool,
 }
 
 /// Voce di un menu a tendina.
@@ -171,7 +163,10 @@ fn tool_button_open(ui: &mut Ui, sec: Section, ic: &str, text: &str, current: bo
 /// Pulsante della barra che apre un menu a tendina. Il menu scende con una dissolvenza,
 /// centrato sotto il pulsante; con un menu aperto basta passare sugli altri pulsanti per
 /// aprire i loro. Si chiude con una voce, con un clic fuori o con Esc.
+#[track_caller]
 fn tool_menu(ui: &mut Ui, sec: Section, ic: &str, text: &str, current: bool, badge: usize, add: impl FnOnce(&mut Ui)) {
+    #[cfg(test)]
+    let at = std::panic::Location::caller();
     let ctx = ui.ctx().clone();
     let open_id = egui::Id::new("dock_menu_open");
     let key = egui::Id::new(("tool_menu", text));
@@ -194,9 +189,15 @@ fn tool_menu(ui: &mut Ui, sec: Section, ic: &str, text: &str, current: bool, bad
         let shown = egui::Area::new(key.with("area")).order(egui::Order::Foreground).fixed_pos(pos).interactable(is_open).show(&ctx, |ui| {
             ui.multiply_opacity(e);
             egui::Frame::popup(ui.style()).corner_radius(12).inner_margin(egui::Margin { left: 6, right: 6, top: 10, bottom: 6 }).show(ui, |ui| {
+                #[cfg(test)]
+                theme::note_opened(at);
                 ui.set_width(w - 12.0);
-                ui.spacing_mut().item_spacing.y = 0.0;
-                theme::with_section(sec, || add(ui));
+                // in una finestra bassa le voci scorrono invece di finire fuori
+                let tallest = (screen.bottom() - resp.rect.bottom() - 34.0).max(80.0);
+                egui::ScrollArea::vertical().max_height(tallest).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    theme::with_section(sec, || add(ui));
+                });
             });
         });
         // filo colorato in alto: il menu prende il colore della sua sezione
@@ -250,6 +251,7 @@ pub fn section_of(s: Screen, editing: Option<DocKind>) -> Section {
             Extra::Agents | Extra::Stats => Section::Analysis,
             Extra::Recurring => Section::Sales,
             Extra::Conservation => Section::EInvoice,
+            Extra::Trash | Extra::Checkup => Section::Archives,
             _ => Section::Tools,
         },
     }
@@ -257,7 +259,7 @@ pub fn section_of(s: Screen, editing: Option<DocKind>) -> Section {
 
 /// Unica barra in alto: le sezioni del programma come pulsanti con icona, sempre visibili.
 #[allow(clippy::too_many_arguments)]
-pub fn tool_bar(ui: &mut Ui, store: &Store, recent: &[PathBuf], search: &mut Search, pec_busy: bool, screen: Screen, editor: Option<(String, bool, DocKind)>, b: &Badges, dock: &[&'static str], nav: &mut Vec<Nav>) {
+pub fn tool_bar(ui: &mut Ui, store: &Store, recent: &[PathBuf], search: &mut super::palette::Search, pec_busy: bool, screen: Screen, editor: Option<(String, bool, DocKind)>, b: &Badges, dock: &[&'static str], nav: &mut Vec<Nav>) {
     // il documento aperto non accende nessun pulsante della barra
     let cur = if screen == Screen::Editor { None } else { Some(section_of(screen, None)) };
     let is = |s: Section| cur == Some(s);
@@ -318,7 +320,7 @@ pub fn tool_bar(ui: &mut Ui, store: &Store, recent: &[PathBuf], search: &mut Sea
     let right = ui
         .scope_builder(egui::UiBuilder::new().max_rect(full).layout(egui::Layout::right_to_left(egui::Align::Center)), |ui| {
             let h = ui.available_height();
-            ui.allocate_ui_with_layout(Vec2::new(search_w + 6.0, h), egui::Layout::left_to_right(egui::Align::Center), |ui| global_search(ui, store, search, search_w, nav));
+            ui.allocate_ui_with_layout(Vec2::new(search_w + 6.0, h), egui::Layout::left_to_right(egui::Align::Center), |ui| super::palette::show(ui, store, search, search_w, nav));
         })
         .response
         .rect;
@@ -402,6 +404,9 @@ pub fn tool_bar(ui: &mut Ui, store: &Store, recent: &[PathBuf], search: &mut Sea
                     if menu_item(ui, icon::ENVELOPE_SIMPLE, if pec_busy { "Ricezione in corso..." } else { "Ricevi dalla PEC" }, "F5") {
                         nav.push(Nav::PecFetch);
                     }
+                    if menu_item(ui, icon::FOLDER_OPEN, "Importa fatture (file o ZIP)...", "") {
+                        nav.push(Nav::ImportInvoices(Vec::new()));
+                    }
                     if menu_item(ui, icon::ARCHIVE, "Conservazione e ordini NSO", "") {
                         nav.push(Nav::Go(Screen::Extra(Extra::Conservation)));
                     }
@@ -469,6 +474,9 @@ pub fn tool_bar(ui: &mut Ui, store: &Store, recent: &[PathBuf], search: &mut Sea
                     if menu_item(ui, icon::CHART_LINE_UP, "Statistiche e flussi", "") {
                         nav.push(Nav::Go(Screen::Extra(Extra::Stats)));
                     }
+                    if menu_item(ui, icon::TREND_UP, "Previsione di liquidità", "") {
+                        nav.push(Nav::StatsTab(3));
+                    }
                     if menu_item(ui, icon::HANDSHAKE, "Agenti e provvigioni", "") {
                         nav.push(Nav::Go(Screen::Extra(Extra::Agents)));
                     }
@@ -511,8 +519,8 @@ pub fn tool_bar(ui: &mut Ui, store: &Store, recent: &[PathBuf], search: &mut Sea
                 "archivi" => {
                 tool_menu(ui, Section::Archives, icon::FOLDER_OPEN, "Archivi", is(Section::Archives), 0, |ui| {
                     if menu_item(ui, icon::FOLDER_OPEN, "Apri un altro archivio...", "") {
-                        if let Some(p) = rfd::FileDialog::new().add_filter("Archivio openFatt", &["gadb"]).pick_file() {
-                            nav.push(Nav::OpenArchive(p));
+                        if let Some(p) = rfd::FileDialog::new().add_filter("Archivio openFatt", &["gadb", "enc"]).pick_file() {
+                            nav.push(super::backup::opening(p));
                         }
                     }
                     let others: Vec<&PathBuf> = recent.iter().filter(|r| r.as_path() != store.path() && r.exists()).take(4).collect();
@@ -528,6 +536,12 @@ pub fn tool_bar(ui: &mut Ui, store: &Store, recent: &[PathBuf], search: &mut Sea
                     }
                     if menu_item(ui, icon::DATABASE, "Importazioni ed esportazioni", "") {
                         nav.push(Nav::Go(Screen::Tools));
+                    }
+                    if menu_item(ui, icon::STETHOSCOPE, "Controllo dell'archivio", "") {
+                        nav.push(Nav::Go(Screen::Extra(Extra::Checkup)));
+                    }
+                    if menu_item(ui, icon::TRASH, "Cestino", "") {
+                        nav.push(Nav::Go(Screen::Extra(Extra::Trash)));
                     }
                     if menu_item(ui, icon::SIGN_OUT, "Chiudi archivio", "") {
                         nav.push(Nav::CloseArchive);
@@ -575,124 +589,6 @@ pub fn tool_bar(ui: &mut Ui, store: &Store, recent: &[PathBuf], search: &mut Sea
             ctx.data_mut(|d| d.insert_temp(dock_id.with("w_full"), ui.min_rect().width()));
         }
     });
-}
-
-fn global_search(ui: &mut Ui, store: &Store, st: &mut Search, width: f32, nav: &mut Vec<Nav>) {
-    let id = egui::Id::new("global_search");
-    let frame = egui::Frame::new().fill(theme::SURFACE).stroke(Stroke::new(1.0_f32, theme::CONTROL)).corner_radius(6).inner_margin(egui::Margin::symmetric(10, 0));
-    let resp = frame
-        .show(ui, |ui| {
-            ui.set_width(width - 20.0);
-            ui.set_height(26.0);
-            ui.horizontal_centered(|ui| {
-                ui.label(RichText::new(icon::MAGNIFYING_GLASS).size(16.0).color(MUTED));
-                // stretta: niente "Ctrl K" e suggerimento corto (si coprirebbero)
-                let roomy = width >= 200.0;
-                let te = egui::TextEdit::singleline(&mut st.text).id(id).frame(false).hint_text(if roomy { "Cerca ovunque" } else { "Cerca" }).desired_width(if roomy { width - 86.0 } else { width - 46.0 });
-                let r = ui.add(te).on_hover_text("Cerca clienti, articoli e documenti (Ctrl K)");
-                if roomy {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(RichText::new("Ctrl K").size(12.0).color(MUTED));
-                    });
-                }
-                r
-            })
-            .inner
-        })
-        .inner;
-    if st.focus_request {
-        resp.request_focus();
-        st.focus_request = false;
-    }
-    if resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-        st.text.clear();
-        resp.surrender_focus();
-    }
-    let live = st.text.trim().to_string();
-    if live.len() < 2 {
-        return;
-    }
-    // si cerca quando chi scrive si ferma, e solo i primi risultati di ogni gruppo
-    let q = super::settled(ui.ctx(), "global_search", &live);
-    if q.len() < 2 {
-        return;
-    }
-    let (found, _) = super::memo(ui.ctx(), "global_search", store.generation(), q.clone(), || {
-        let parties: Vec<_> = store.parties(&openfatt_store::PartyFilter { role: None, search: q.clone(), include_inactive: false }).unwrap_or_default().into_iter().take(5).collect();
-        let products = store.products_page(&q, false, 5).unwrap_or_default();
-        let docs = store.documents(&openfatt_store::DocFilter { search: q.clone(), limit: Some(6), ..Default::default() }).unwrap_or_default();
-        (parties, products, docs)
-    });
-    let (parties, products, docs) = (&found.0, &found.1, &found.2);
-    let pos = resp.rect.left_bottom() + Vec2::new(-30.0, 10.0);
-    let mut chosen = false;
-    egui::Area::new(id.with("pop")).order(egui::Order::Foreground).fixed_pos(pos).show(ui.ctx(), |ui| {
-        egui::Frame::popup(ui.style()).show(ui, |ui| {
-            // larghi abbastanza per i nomi anche quando la casella è stretta, mai oltre lo schermo
-            ui.set_width((width + 40.0).max(320.0).min(ui.ctx().screen_rect().width() - 24.0));
-            ui.spacing_mut().item_spacing.y = 0.0;
-            let mut any = false;
-            let head = |ui: &mut Ui, t: &str| {
-                ui.add_space(6.0);
-                ui.label(RichText::new(format!("  {}", t)).size(12.0).color(MUTED));
-                ui.add_space(2.0);
-            };
-            if !parties.is_empty() {
-                head(ui, "Clienti e fornitori");
-                for p in parties.iter().take(5) {
-                    any = true;
-                    let ic = if p.role == PartyRole::Supplier { icon::TRUCK } else { icon::USERS };
-                    let desc = format!("{} {}", p.city, if p.vat_number.is_empty() { &p.tax_code } else { &p.vat_number });
-                    if result_row(ui, ic, &p.display_name(), &desc, width + 28.0) {
-                        nav.push(Nav::FindParty(p.role, p.id, p.display_name()));
-                        chosen = true;
-                    }
-                }
-            }
-            if !products.is_empty() {
-                head(ui, "Articoli");
-                for p in products.iter().take(5) {
-                    any = true;
-                    if result_row(ui, icon::PACKAGE, &p.description, &format!("{}  ·  € {}", p.code, super::widgets::eur(p.price)), width + 28.0) {
-                        nav.push(Nav::FindProduct(p.id, p.code.clone()));
-                        chosen = true;
-                    }
-                }
-            }
-            if !docs.is_empty() {
-                head(ui, "Documenti");
-                for d in docs.iter().take(6) {
-                    any = true;
-                    let t = format!("{} {}", d.kind.label(), d.number_label);
-                    let desc = format!("{}  ·  {}  ·  € {}", d.date.format("%d/%m/%Y"), d.party_name, super::widgets::eur(d.total));
-                    if result_row(ui, icon::FILE_TEXT, &t, &desc, width + 28.0) {
-                        nav.push(Nav::OpenDocument(d.id));
-                        chosen = true;
-                    }
-                }
-            }
-            if !any {
-                ui.add_space(8.0);
-                ui.label(RichText::new(format!("  Nessun risultato per \"{}\"", q)).color(MUTED));
-                ui.add_space(8.0);
-            }
-        });
-    });
-    if chosen {
-        st.text.clear();
-    }
-}
-
-fn result_row(ui: &mut Ui, ic: &str, title: &str, desc: &str, w: f32) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 44.0), Sense::click());
-    let p = ui.painter();
-    if resp.hovered() {
-        p.rect_filled(rect, 6, RAISED);
-    }
-    p.text(egui::pos2(rect.left() + 10.0, rect.center().y), egui::Align2::LEFT_CENTER, ic, FontId::new(18.0, FontFamily::Proportional), INK_SOFT);
-    p.text(egui::pos2(rect.left() + 38.0, rect.top() + 6.0), egui::Align2::LEFT_TOP, title, FontId::new(14.0, theme::medium_family()), INK);
-    p.text(egui::pos2(rect.left() + 38.0, rect.top() + 25.0), egui::Align2::LEFT_TOP, desc, FontId::new(12.0, FontFamily::Proportional), MUTED);
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
 }
 
 /// Barra di stato in fondo alla finestra.

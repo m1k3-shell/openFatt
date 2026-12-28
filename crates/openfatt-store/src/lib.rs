@@ -11,17 +11,22 @@ mod agenda;
 mod annual;
 mod agents;
 mod archive;
+mod bulk;
+mod checkup;
 mod import_easyfatt;
 mod imports;
 mod stats;
 mod users;
 mod yearend;
+mod deadlines;
 mod documents;
 mod einvoices;
 mod extras;
+mod find;
 mod schedule;
 mod fresh;
 mod flow;
+mod history;
 mod sdi;
 mod accounting;
 mod reorder;
@@ -31,6 +36,7 @@ mod inventory;
 mod invoicing;
 mod bank;
 mod ledger;
+mod leftover;
 mod mail;
 mod migrations;
 mod parties;
@@ -38,6 +44,8 @@ mod pinned;
 mod pricing;
 mod products;
 mod retail;
+mod statement;
+mod forecast;
 mod tracking;
 mod vat;
 mod warehouses;
@@ -50,39 +58,45 @@ use rusqlite::{params, Connection, OptionalExtension};
 use rust_decimal::Decimal;
 use serde::{de::DeserializeOwned, Serialize};
 
+pub use deadlines::{DeadlineSettings, TaxDeadline, TaxDuty};
 pub use documents::{DocSummary, DocFilter, DdtSource, OrderProgress};
 pub use invoicing::{can_deduct_down_payments, creditable_kinds, deducted_down_payment, not_for_sale, reference_number, DdtBilling, DdtBillingInfo, DeferredRun, DownPayment, PendingDdt};
 pub use extras::{add_months, copy_line, intent_amount, period_text, Attachment, IntentUsage, LastPrice, ProductImport, Recurrence};
 pub use annual::{region_of, AnnualVat, Quadro, Rigo, REGIONS};
 pub use agenda::{AgendaItem, AgendaKind, Card, CardKind, CardMove, LoyaltySettings};
+pub use bulk::{BulkImport, BulkOptions, BulkReport};
+pub use checkup::{company_problems, wrong_data, Check, Checkup, Finding, Outcome, Target};
 pub use archive::{conservation_manual, verify_conservation_package, AccountantPackage, ConservationPackage, ConservationRecord, ConservationSettings, PackageCheck};
 pub use import_easyfatt::EasyfattImport;
 pub use openfatt_fbread::Dump as EasyfattDump;
-pub use imports::{MetelImport, ShopImport};
+pub use imports::{FileImport, MetelImport, ShopImport};
 pub use stats::{abc_classes, month_label, FlowRow, StatBy, StatRow};
 pub use users::{hash_password, kind_area, verify_password, Access, Area, Grant, Session, User, SESSION_TIMEOUT_SECS};
 pub use yearend::{YearCheck, YearClosure};
 pub use agents::{Agent, CommissionRow, Settlement};
-pub use einvoices::{EInvoice, EInvoiceEvent, EInvoiceStatus, Direction};
-pub use bank::{BankBatch, BankKind, BankSettings, BatchItem, BatchStatus};
-pub use ledger::{default_account, distribute, method_text, AccountBalance, Allocation, DueRow, NewPayment, PaymentLine, PaymentRow, COMMON_METHODS, COMPENSATION, COMPENSATION_ACCOUNT};
+pub use einvoices::{EInvoice, EInvoiceEvent, EInvoiceInfo, EInvoiceStatus, Direction, InvoiceSide, PecReceipt};
+pub use bank::{BankBatch, BankKind, BankSettings, BatchItem, BatchStatus, OldBatchItem};
+pub use ledger::{default_account, distribute, method_text, AccountBalance, Allocation, DueRow, Foreign, NewPayment, PaymentLine, PaymentRow, COMMON_METHODS, COMPENSATION, COMPENSATION_ACCOUNT};
 pub use mail::{MailKind, MailLogEntry, MailStatus, ReminderCandidate};
 pub use inventory::{ga_core_count::CountRow, CountImport, InventoryApplied, InventoryLine, InventorySession, InventoryStatus, InventoryTotals};
 pub use parties::PartyFilter;
 pub use pinned::{PinnedNote, PIN_ENTITIES};
 pub use products::{ScanHit, StockInfo, StockRow, StockState};
-pub use retail::RetailDay;
+pub use retail::{retail_csv, CardUse, RetailDay};
+pub use forecast::{merged, FlowSource, Forecast, ForecastCurve, ForecastItem, ForecastSettings, PlannedFlow, DOUBTFUL_DAYS};
+pub use statement::{habits_of, OpenItem, PaymentHabits, Statement, StatementRow};
 pub use tracking::{LotRow, TraceRow, LOT_UNKNOWN};
 pub use warehouses::DEFAULT_WAREHOUSE;
-pub use vat::{MarginReport, MarginRow, VatSettings};
+pub use vat::{FlatVat, MarginReport, MarginRow, VatSettings};
 pub use schedule::{last_closed_period, Every, ReportKind, ScheduledReport};
 pub use fresh::{FreshOptions, FreshReport};
 pub use flow::{source_kinds, Includable, IncludeReport};
+pub use history::{document_changes, DocVersion, Restored, TrashItem, TRASH_DAYS};
 pub use sdi::{SdiAction, SdiTask};
-pub use accounting::{sixteenth_after, stamp_schedule, stamp_tax_code, withholding_tax_code, StampQuarter, STAMP_DEFERRAL_LIMIT, AccountKind, CategoryTotal, ChartOfAccounts, F24Item, F24Payment, F24Proposal, LedgerAccount, ReconLine, ReconMatch, OPENING, TRANSFER};
+pub use accounting::{sixteenth_after, stamp_schedule, stamp_tax_code, WITHHOLDING_TAX_CODE, StampQuarter, STAMP_DEFERRAL_LIMIT, AccountKind, CategoryTotal, ChartOfAccounts, F24Item, F24Payment, F24Proposal, LedgerAccount, ReconLine, ReconMatch, OPENING, TRANSFER};
 pub use reorder::{reorder_qty, ReorderLine};
 pub use credit::{credit_text, CreditStatus, DueState, OpenDue, OpenPositions};
-pub use fiscal::{apply_regime, flat_vat, percipient_totals, EnasarcoSettings, EnasarcoUsage, EnasarcoYear, PercipientTotal, Regime, WithholdingRow, CASH_VAT_NOTE, FLAT_NO_WITHHOLDING_NOTE};
+pub use fiscal::{apply_regime, flat_vat, vat_in_flat_regime, percipient_totals, propose_split, split_payment_due, split_vat, EnasarcoSettings, EnasarcoUsage, EnasarcoYear, PercipientTotal, Regime, WithholdingRow, CASH_VAT_NOTE, FLAT_NO_WITHHOLDING_NOTE};
 
 pub use openfatt_core::model;
 
@@ -95,20 +109,39 @@ pub enum StoreError {
     /// Operazione non ammessa o dati non validi.
     Invalid(String),
     NotFound(String),
+    /// Notifica dello SdI di un file diverso da quello che abbiamo, anche se il nome è lo stesso:
+    /// non si applica, e riprovare non serve.
+    OtherFile(String),
 }
 
 impl std::fmt::Display for StoreError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            StoreError::Db(e) => write!(f, "Errore archivio: {}", e),
+            StoreError::Db(e) => write!(f, "Errore archivio: {}", db_text(e)),
             StoreError::Json(e) => write!(f, "Errore dati: {}", e),
             StoreError::Conflict(s) => write!(f, "Conflitto: {}", s),
-            StoreError::Invalid(s) => write!(f, "{}", s),
+            StoreError::Invalid(s) | StoreError::OtherFile(s) => write!(f, "{}", s),
             StoreError::NotFound(s) => write!(f, "Non trovato: {}", s),
         }
     }
 }
 impl std::error::Error for StoreError {}
+
+/// Gli errori del file che può incontrare chi usa il programma, in italiano e con il rimedio.
+fn db_text(e: &rusqlite::Error) -> String {
+    use rusqlite::ErrorCode::*;
+    let why = match e.sqlite_error_code() {
+        Some(DatabaseBusy | DatabaseLocked) => "è occupato da un'altra postazione o da un altro programma. Riprovare fra qualche secondo",
+        Some(DatabaseCorrupt) => "il file è danneggiato. Non eliminarlo, e ripristinare l'ultima copia di sicurezza",
+        Some(NotADatabase) => "il file non è un archivio di openFatt, oppure è danneggiato",
+        Some(DiskFull) => "il disco è pieno. Liberare spazio e riprovare",
+        Some(ReadOnly) => "il file si può solo leggere. Controllare i permessi della cartella",
+        Some(CannotOpen) => "il file non si riesce ad aprire. Controllare che la cartella esista e sia raggiungibile",
+        Some(SystemIoFailure) => "il disco non risponde. Se l'archivio è in rete o su un disco esterno, controllare il collegamento",
+        _ => return e.to_string(),
+    };
+    format!("{} ({})", why, e)
+}
 
 impl From<rusqlite::Error> for StoreError {
     fn from(e: rusqlite::Error) -> Self {
@@ -123,6 +156,35 @@ impl From<serde_json::Error> for StoreError {
 
 pub type Result<T> = std::result::Result<T, StoreError>;
 
+/// Prefisso delle impostazioni che non si sono potute leggere, tenute da parte.
+const UNREADABLE: &str = "illeggibile:";
+
+/// Archivi aperti da quando il programma è partito.
+static OPENED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// "€ 1.234,50", per i messaggi e il registro delle operazioni.
+pub(crate) fn euro(d: Decimal) -> String {
+    format!("€ {}", openfatt_core::money::fmt_it(d, 2))
+}
+
+/// "31/12/2026".
+pub(crate) fn day(d: NaiveDate) -> String {
+    d.format("%d/%m/%Y").to_string()
+}
+
+/// Una riga del registro delle operazioni: chi ha fatto cosa e quando.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AuditEntry {
+    pub id: i64,
+    /// "AAAA-MM-GG HH:MM:SS".
+    pub at: String,
+    pub entity: String,
+    pub entity_id: i64,
+    pub action: String,
+    pub details: String,
+    pub user: String,
+}
+
 pub struct Store {
     conn: Connection,
     path: PathBuf,
@@ -135,6 +197,8 @@ pub struct Store {
     /// Righe dei registri IVA già calcolate, per documento: si rifanno solo per i documenti
     /// cambiati (la chiave contiene versione e revisione del documento).
     pub(crate) vat_rows: std::cell::RefCell<std::collections::HashMap<(i64, bool), (u64, Option<openfatt_core::vat::RegisterRow>)>>,
+    /// Ultime liquidazioni IVA calcolate, con la `generation` e l'anno a cui si riferiscono.
+    pub(crate) liquidations: std::cell::RefCell<Option<(u64, i32, vat::Liquidations)>>,
     /// Dati dei documenti già ridotti per le statistiche, con la stessa regola.
     pub(crate) stat_docs: std::cell::RefCell<std::collections::HashMap<i64, (u64, std::sync::Arc<stats::StatDoc>)>>,
     /// Tentativi di accesso sbagliati di fila e fine dell'attesa obbligatoria.
@@ -143,8 +207,15 @@ pub struct Store {
     pub(crate) logged: std::cell::RefCell<Option<User>>,
     /// Operazioni autorizzate in corso: quelle annidate non si ricontrollano.
     pub(crate) granted: std::cell::Cell<u32>,
+    /// Record che sta tornando dal cestino: riprende il suo numero interno (vedi `history`).
+    pub(crate) restoring: std::cell::Cell<Option<(&'static str, i64)>>,
     /// Trigger e viste estranei tolti all'apertura (vedi `migrations::repair_schema`).
     schema_repairs: Vec<String>,
+    /// Modifiche in sospeso di un altro archivio messe da parte all'apertura (vedi `leftover`).
+    set_aside: Option<PathBuf>,
+    /// Numero d'ordine di questa apertura: due archivi (o due aperture dello stesso) non hanno
+    /// mai la stessa `generation`, quindi gli elenchi in memoria dell'uno non valgono per l'altro.
+    serial: u64,
 }
 
 /// Un archivio su una cartella di rete (\\server\cartella o unità di rete) non può usare
@@ -176,16 +247,22 @@ fn windows_drive_is_remote(letter: char) -> bool {
     unsafe { GetDriveTypeW(root.as_ptr()) == DRIVE_REMOTE }
 }
 
-/// Transazione annidabile basata su SAVEPOINT: se non confermata viene annullata.
+/// Transazione annidabile: se non confermata viene annullata. Quella esterna prende subito il
+/// diritto di scrivere, così due postazioni non calcolano lo stesso numero o lo stesso saldo da
+/// dati che l'altra sta cambiando; quelle interne sono punti di salvataggio.
 pub(crate) struct Tx<'a> {
     conn: &'a Connection,
-    name: String,
+    /// Nome del punto di salvataggio; vuoto per la transazione esterna.
+    name: Option<String>,
     done: bool,
 }
 
 impl<'a> Tx<'a> {
     pub(crate) fn commit(mut self) -> Result<()> {
-        self.conn.execute_batch(&format!("RELEASE {}", self.name))?;
+        match &self.name {
+            Some(n) => self.conn.execute_batch(&format!("RELEASE {}", n))?,
+            None => self.conn.execute_batch("COMMIT")?,
+        }
         self.done = true;
         Ok(())
     }
@@ -194,7 +271,10 @@ impl<'a> Tx<'a> {
 impl<'a> Drop for Tx<'a> {
     fn drop(&mut self) {
         if !self.done {
-            let _ = self.conn.execute_batch(&format!("ROLLBACK TO {0}; RELEASE {0}", self.name));
+            let _ = match &self.name {
+                Some(n) => self.conn.execute_batch(&format!("ROLLBACK TO {0}; RELEASE {0}", n)),
+                None => self.conn.execute_batch("ROLLBACK"),
+            };
         }
     }
 }
@@ -227,8 +307,20 @@ impl Store {
     /// Apre (o crea) l'archivio e applica le migrazioni.
     pub fn open(path: impl AsRef<Path>) -> Result<Store> {
         let path = path.as_ref().to_path_buf();
+        let foreign = leftover::set_aside_foreign(&path)?;
         let conn = Connection::open(&path)?;
-        Self::init(conn, path)
+        let mut s = Self::init(conn, path)?;
+        if let Some(p) = &foreign {
+            s.audit("archive", 0, "set_aside", &p.to_string_lossy())?;
+        }
+        s.set_aside = foreign;
+        Ok(s)
+    }
+
+    /// File in cui si sono messe da parte, aprendo, le modifiche in sospeso di un altro archivio
+    /// (da segnalare all'utente).
+    pub fn set_aside(&self) -> Option<&Path> {
+        self.set_aside.as_deref()
     }
 
     /// Trigger e viste estranei o modificati tolti all'apertura (da segnalare all'utente).
@@ -244,6 +336,8 @@ impl Store {
 
     fn init(conn: Connection, path: PathBuf) -> Result<Store> {
         let network = is_network_path(&path) || std::env::var_os("OPENFATT_NETWORK").is_some();
+        // se l'apertura non riesce il file resta com'era: chiudendo non ci si riporta niente
+        let _ = conn.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true);
         conn.pragma_update(None, "foreign_keys", "ON")?;
         if network {
             // in rete: registro classico, scritture sincronizzate, attese più lunghe
@@ -257,12 +351,13 @@ impl Store {
         }
         conn.pragma_update(None, "cache_size", -32000)?;
         conn.pragma_update(None, "temp_store", "MEMORY")?;
+        find::register(&conn)?;
         if !network {
             // lettura del file mappata in memoria: con archivi grandi gli elenchi sono più veloci
             // (non su cartelle di rete, dove non è affidabile)
             let _ = conn.query_row("PRAGMA mmap_size = 268435456", [], |_| Ok(()));
         }
-        let mut s = Store { conn, path, savepoints: std::cell::Cell::new(0), user: Default::default(), session: Default::default(), network, vat_rows: Default::default(), stat_docs: Default::default(), login_failures: Default::default(), logged: Default::default(), granted: Default::default(), schema_repairs: Vec::new() };
+        let mut s = Store { conn, path, savepoints: std::cell::Cell::new(0), user: Default::default(), session: Default::default(), network, vat_rows: Default::default(), liquidations: Default::default(), stat_docs: Default::default(), login_failures: Default::default(), logged: Default::default(), granted: Default::default(), restoring: Default::default(), schema_repairs: Vec::new(), set_aside: None, serial: OPENED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) };
         // un archivio può arrivare da fuori: SQLite in modalità difensiva (niente modifiche
         // dirette allo schema) e senza fiducia nelle funzioni chiamate da trigger e viste
         let _ = s.conn.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true);
@@ -274,6 +369,8 @@ impl Store {
         }
         s.seed_defaults()?;
         s.seed_warehouses()?;
+        s.purge_trash()?;
+        let _ = s.conn.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false);
         Ok(s)
     }
 
@@ -290,7 +387,7 @@ impl Store {
     /// le schermate lo usano per sapere quando rileggere gli elenchi.
     pub fn generation(&self) -> u64 {
         let other: i64 = self.conn.query_row("PRAGMA data_version", [], |r| r.get(0)).unwrap_or(0);
-        (self.conn.total_changes() as u64).wrapping_mul(1_000_003).wrapping_add(other as u64)
+        (self.serial << 48) ^ self.conn.total_changes().wrapping_mul(1_000_003).wrapping_add(other as u64)
     }
 
     /// Dimensione del file dell'archivio in byte.
@@ -311,11 +408,15 @@ impl Store {
     }
 
     pub(crate) fn begin(&self) -> Result<Tx<'_>> {
+        if self.conn.is_autocommit() {
+            self.conn.execute_batch("BEGIN IMMEDIATE")?;
+            return Ok(Tx { conn: &self.conn, name: None, done: false });
+        }
         let n = self.savepoints.get() + 1;
         self.savepoints.set(n);
         let name = format!("sp_{}", n);
         self.conn.execute_batch(&format!("SAVEPOINT {}", name))?;
-        Ok(Tx { conn: &self.conn, name, done: false })
+        Ok(Tx { conn: &self.conn, name: Some(name), done: false })
     }
 
     // ------------------------------------------------------------------
@@ -325,9 +426,25 @@ impl Store {
     pub fn get_setting<T: DeserializeOwned + Default>(&self, key: &str) -> Result<T> {
         let v: Option<String> = self.conn.query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| r.get(0)).optional()?;
         match v {
-            Some(s) => Ok(serde_json::from_str(&s).unwrap_or_default()),
+            Some(s) => match serde_json::from_str(&s) {
+                Ok(v) => Ok(v),
+                Err(_) => {
+                    // illeggibile (file rovinato, o scritto da un'altra versione): si riparte da
+                    // quella iniziale, ma il testo resta da parte e il prossimo salvataggio non
+                    // lo cancella
+                    self.conn.execute("INSERT OR IGNORE INTO settings(key, value) VALUES (?1, ?2)", params![format!("{}{}", UNREADABLE, key), s])?;
+                    Ok(T::default())
+                }
+            },
             None => Ok(T::default()),
         }
+    }
+
+    /// Impostazioni trovate illeggibili e messe da parte.
+    pub fn unreadable_settings(&self) -> Result<Vec<String>> {
+        let mut st = self.conn.prepare("SELECT substr(key, ?2) FROM settings WHERE key LIKE ?1 || '%' ORDER BY key")?;
+        let rows = st.query_map(params![UNREADABLE, UNREADABLE.chars().count() as i64 + 1], |r| r.get(0))?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
     pub fn set_setting<T: Serialize>(&self, key: &str, value: &T) -> Result<()> {
@@ -375,7 +492,7 @@ impl Store {
     }
 
     pub fn set_company(&self, c: &model::Company) -> Result<()> {
-        self.set_setting("company", c)
+        self.set_setting("company", &model::Company { vat_number: openfatt_core::fiscal::tidy_vat(&c.vat_number), ..c.clone() })
     }
 
     /// Logo dell'azienda (immagine JPEG o PNG) salvato nell'archivio.
@@ -427,6 +544,23 @@ impl Store {
         Ok(())
     }
 
+    /// Un testo letto da una sola riga dell'archivio (per il registro delle operazioni); vuoto se
+    /// non c'è.
+    pub(crate) fn text_of(&self, sql: &str, id: i64) -> String {
+        self.conn.query_row(sql, [id], |r| r.get::<_, Option<String>>(0)).ok().flatten().unwrap_or_default()
+    }
+
+    /// Il cliente, l'articolo o il documento a cui è legata una voce del registro.
+    pub(crate) fn owner_name(&self, entity: &str, id: i64) -> String {
+        match entity {
+            "party" => self.party(id).ok().flatten().map(|p| p.display_name()),
+            "product" => self.product(id).ok().flatten().map(|p| p.code),
+            "document" => self.document(id).ok().map(|d| d.title()),
+            _ => None,
+        }
+        .unwrap_or_default()
+    }
+
     pub(crate) fn audit(&self, entity: &str, id: i64, action: &str, details: &str) -> Result<()> {
         self.conn.execute(
             "INSERT INTO audit(ts, entity, entity_id, action, details, user) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -436,9 +570,9 @@ impl Store {
     }
 
     /// Ultime operazioni registrate (più recenti prima).
-    pub fn audit_log(&self, limit: usize) -> Result<Vec<(String, String, i64, String, String)>> {
-        let mut st = self.conn.prepare("SELECT ts, entity, entity_id, action, CASE WHEN user <> '' THEN details || ' [' || user || ']' ELSE details END FROM audit ORDER BY id DESC LIMIT ?1")?;
-        let rows = st.query_map([limit as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?;
+    pub fn audit_log(&self, limit: usize) -> Result<Vec<AuditEntry>> {
+        let mut st = self.conn.prepare("SELECT id, ts, entity, entity_id, action, details, user FROM audit ORDER BY id DESC LIMIT ?1")?;
+        let rows = st.query_map([limit as i64], |r| Ok(AuditEntry { id: r.get(0)?, at: r.get(1)?, entity: r.get(2)?, entity_id: r.get(3)?, action: r.get(4)?, details: r.get(5)?, user: r.get(6)? }))?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
@@ -584,6 +718,14 @@ impl Store {
 
     pub fn delete_vat_code(&self, id: i64) -> Result<()> {
         let _g = self.need(crate::Area::Settings)?;
+        let (products, parties): (i64, i64) = self.conn.query_row(
+            "SELECT (SELECT COUNT(*) FROM products WHERE json_extract(data, '$.vat_id') = ?1), (SELECT COUNT(*) FROM parties WHERE json_extract(data, '$.default_vat_id') = ?1)",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        if products + parties > 0 {
+            return Err(StoreError::Invalid(format!("L'aliquota è usata da {} e {}: si può solo disattivare", openfatt_core::count(products as usize, "articolo", "articoli"), openfatt_core::count(parties as usize, "cliente o fornitore", "clienti o fornitori"))));
+        }
         self.conn.execute("DELETE FROM vat_codes WHERE id = ?1", [id])?;
         Ok(())
     }
@@ -616,8 +758,11 @@ impl Store {
         }
         let data = serde_json::to_string(p)?;
         if p.id == 0 {
-            self.conn.execute("INSERT INTO payment_methods(name, data) VALUES (?1, ?2)", params![p.name.trim(), data])?;
-            Ok(self.conn.last_insert_rowid())
+            let tx = self.begin()?;
+            let id = self.new_row_id("payment_methods")?;
+            self.conn.execute("INSERT INTO payment_methods(id, name, data) VALUES (?1, ?2, ?3)", params![id, p.name.trim(), data])?;
+            tx.commit()?;
+            Ok(id)
         } else {
             self.conn.execute("UPDATE payment_methods SET name = ?1, data = ?2 WHERE id = ?3", params![p.name.trim(), data, p.id])?;
             Ok(p.id)
@@ -626,8 +771,17 @@ impl Store {
 
     pub fn delete_payment_method(&self, id: i64) -> Result<()> {
         let _g = self.need(crate::Area::Settings)?;
+        // senza la condizione di pagamento un documento risalvato perderebbe le sue scadenze
+        let (docs, parties): (i64, i64) = self.conn.query_row(
+            "SELECT (SELECT COUNT(*) FROM documents WHERE json_extract(data, '$.payment_id') = ?1), (SELECT COUNT(*) FROM parties WHERE json_extract(data, '$.default_payment_id') = ?1)",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        if docs + parties > 0 {
+            return Err(StoreError::Invalid(format!("Il pagamento è usato in {} e da {}: si può solo disattivare", openfatt_core::count(docs as usize, "documento", "documenti"), openfatt_core::count(parties as usize, "cliente o fornitore", "clienti o fornitori"))));
+        }
         self.conn.execute("DELETE FROM payment_methods WHERE id = ?1", [id])?;
-        Ok(())
+        self.retire_row_id("payment_methods", id)
     }
 }
 
@@ -668,3 +822,15 @@ pub fn snapshot_archive(source: &Path, dest: &Path) -> Result<std::collections::
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_archivio;
+#[cfg(test)]
+mod tests_blocco;
+#[cfg(test)]
+mod tests_controllo;
+#[cfg(test)]
+mod tests_fisco;
+#[cfg(test)]
+mod tests_ricerca;
+#[cfg(test)]
+mod tests_ricevute;

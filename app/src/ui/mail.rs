@@ -5,10 +5,11 @@ use std::sync::mpsc::Sender;
 use eframe::egui::{self, RichText};
 use openfatt_core::mailtext::{self, MailTemplate, MailTemplates};
 use openfatt_pec::mail::{self, MailAttachment, MailConfig, MailMode};
-use openfatt_pec::TlsMode;
-use openfatt_store::{MailStatus, Store};
+use openfatt_pec::{PecError, TlsMode};
+use openfatt_store::{MailKind, MailStatus, Store};
 use rust_decimal::Decimal;
 
+use super::edited::Edited;
 use super::theme::{self, icon, Tone};
 use super::widgets;
 use super::{Ctx, Msgs, Nav};
@@ -24,15 +25,68 @@ pub struct Composer {
     /// Messaggi affidati al thread di invio e non ancora conclusi.
     pub in_flight: usize,
     pub sent: usize,
-    pub failed: usize,
+    /// Messaggi non partiti, con il motivo: alla fine tornano in coda.
+    returned: Vec<(Compose, String)>,
+    /// Cambia con l'archivio o con l'utente: un messaggio affidato prima e non partito non torna
+    /// nella finestra di chi usa adesso il programma, ma glielo si dice.
+    round: u32,
+    lost: Vec<String>,
+    /// Password rifiutate dal server (casella, password): se quella salvata è la stessa, si
+    /// chiede di nuovo.
+    refused: Vec<(String, String)>,
+    /// Password da memorizzare quando il server l'avrà accettata (casella, è la PEC).
+    to_save: Option<(mail::SmtpAccount, bool)>,
+}
+
+#[cfg(test)]
+impl Composer {
+    /// Due messaggi pronti per l'invio da una casella ordinaria; con `refused` il server ha già
+    /// rifiutato la password.
+    pub fn demo(store: &Store, refused: bool) -> Composer {
+        store.set_setting("mail", &MailConfig { address: "vendite@azienda.example".into(), smtp_host: "smtp.azienda.example".into(), ..Default::default() }).unwrap();
+        let inv = store.documents(&openfatt_store::DocFilter { kinds: vec![openfatt_core::model::DocKind::Invoice], ..Default::default() }).unwrap();
+        let mut c = Composer::default();
+        c.open(inv.iter().take(2).map(|d| mailer::for_document(store, &store.document(d.id).unwrap()).unwrap()).collect());
+        for (i, m) in c.queue.iter_mut().enumerate() {
+            m.to = format!("cliente{}@example.com", i + 1);
+        }
+        if refused {
+            c.queue[0].note = "Non inviata: il server non accetta la password della casella.".into();
+            c.refused.push(("vendite@azienda.example".into(), "vecchia".into()));
+        }
+        c
+    }
 }
 
 impl Composer {
-    pub fn open(&mut self, list: Vec<Compose>) {
+    /// Messaggi da rivedere. Quelli che aspettavano già restano, dopo i nuovi; di uno preparato
+    /// di nuovo resta solo il nuovo.
+    pub fn open(&mut self, mut list: Vec<Compose>) {
+        let again = |a: &Compose, b: &Compose| {
+            (a.kind, a.party_id, a.document_id, a.level) == (b.kind, b.party_id, b.document_id, b.level) && (a.kind != MailKind::Communication || a.subject == b.subject)
+        };
+        self.queue.retain(|old| !list.iter().any(|new| again(old, new)));
+        list.append(&mut self.queue);
         self.queue = list;
         self.password.clear();
         self.remember = true;
     }
+    /// Toglie i messaggi non ancora inviati (cambio di archivio o di utente).
+    pub fn clear(&mut self) {
+        self.round += 1;
+        self.sent = 0;
+        self.queue.clear();
+        self.returned.clear();
+        self.password.clear();
+        self.refused.clear();
+        self.to_save = None;
+    }
+
+    /// Password salvata per una casella, se il server non l'ha già rifiutata.
+    fn known_password(&self, acc: &mail::SmtpAccount, stored: Option<String>) -> Option<String> {
+        stored.filter(|p| !p.is_empty() && !self.refused.iter().any(|(a, bad)| *a == acc.address && bad == p))
+    }
+
     pub fn busy_text(&self) -> Option<String> {
         (self.in_flight > 0).then(|| format!("Invio email in corso ({} in coda)...", self.in_flight))
     }
@@ -40,19 +94,42 @@ impl Composer {
     /// Esito di un messaggio dal thread di invio.
     pub fn on_result(&mut self, store: &Store, msgs: &mut Msgs, r: MailJobResult) {
         match r {
-            MailJobResult::Done { mut log, result } => {
+            MailJobResult::Done { compose, round, address, password, result } => {
                 self.in_flight = self.in_flight.saturating_sub(1);
+                let current = round == self.round;
+                let mut log = compose.log_entry();
                 match result {
                     Ok(note) => {
                         log.status = MailStatus::Sent;
                         log.detail = note;
-                        self.sent += 1;
+                        self.refused.retain(|(a, _)| *a != address);
+                        if current {
+                            self.sent += 1;
+                            self.save_password(store, msgs, &address, &password);
+                        }
                     }
                     Err(e) => {
                         log.status = MailStatus::Failed;
-                        log.detail = e.clone();
-                        self.failed += 1;
-                        msgs.err(format!("Email a {} non inviata: {}", log.recipients, e));
+                        log.detail = e.to_string();
+                        let why = match &e {
+                            PecError::Auth(_) => {
+                                if !self.refused.contains(&(address.clone(), password.clone())) {
+                                    self.refused.push((address, password));
+                                }
+                                if current {
+                                    self.to_save = None;
+                                    self.password.clear();
+                                }
+                                "Non inviata: il server non accetta la password della casella.".to_string()
+                            }
+                            PecError::Uncertain(x) => format!("Il collegamento è caduto durante l'invio ({}): controllare fra la posta inviata, o con il destinatario, prima di mandarla di nuovo.", x),
+                            e => format!("Non inviata: {}", e),
+                        };
+                        if current {
+                            self.returned.push((*compose, why));
+                        } else {
+                            self.lost.push(format!("{} ({}): {}", compose.party_name, compose.subject, why));
+                        }
                     }
                 }
                 if let Err(e) = store.log_mail(&log) {
@@ -61,20 +138,40 @@ impl Composer {
             }
             MailJobResult::Finished => {
                 if self.in_flight == 0 {
-                    match (self.sent, self.failed) {
-                        (0, _) => {}
-                        (1, 0) => msgs.ok("Email inviata"),
-                        (n, 0) => msgs.ok(format!("{} email inviate", n)),
-                        (n, f) => msgs.warn(format!("{} email inviate, {} non inviate (vedi registro)", n, f)),
+                    let back = std::mem::take(&mut self.returned);
+                    let sent = std::mem::take(&mut self.sent);
+                    let done = if sent == 1 { "Email inviata".to_string() } else { format!("{} email inviate", sent) };
+                    match back.as_slice() {
+                        [] if sent == 0 => {}
+                        [] => msgs.ok(done),
+                        [(c, why)] => msgs.err(format!("{}Email per {} tornata nella finestra di invio. {}", if sent > 0 { format!("{}. ", done) } else { String::new() }, c.party_name, why)),
+                        many => msgs.err(format!("{}{} email tornate nella finestra di invio, ognuna con il motivo.", if sent > 0 { format!("{}. ", done) } else { String::new() }, many.len())),
                     }
-                    self.sent = 0;
-                    self.failed = 0;
+                    // dopo il messaggio che si sta scrivendo, che resta sotto il cursore
+                    let at = usize::from(!self.queue.is_empty());
+                    for (i, (mut c, why)) in back.into_iter().enumerate() {
+                        c.note = why;
+                        self.queue.insert(at + i, c);
+                    }
+                    let lost = std::mem::take(&mut self.lost);
+                    if !lost.is_empty() {
+                        msgs.info_dialog("Email non inviate", format!("Erano state affidate al programma prima dell'ultimo accesso, e vanno preparate di nuovo.\n\n{}", lost.join("\n\n")));
+                    }
                 }
             }
             MailJobResult::Tested(r) => match r {
                 Ok(s) => msgs.ok(s),
                 Err(e) => msgs.err(e),
             },
+        }
+    }
+
+    /// Il server ha accettato la password scritta nella finestra: se richiesto, si memorizza.
+    fn save_password(&mut self, store: &Store, msgs: &mut Msgs, address: &str, password: &str) {
+        let Some((acc, pec)) = self.to_save.take_if(|(a, _)| a.address == address) else { return };
+        let r = if pec { crate::config::save_pec_password(&services::pec_config(store), password) } else { mailer::save_smtp_password(&acc, password) };
+        if let Err(e) = r {
+            msgs.warn(format!("Password non memorizzata: {}", e));
         }
     }
 
@@ -94,7 +191,6 @@ impl Composer {
         let mut back = Vec::new();
         let mut opened = 0;
         let mut error: Option<String> = None;
-        let mut remembered = false;
         for c in batch {
             if error.is_some() {
                 back.push(c);
@@ -125,15 +221,11 @@ impl Composer {
                     continue;
                 }
             };
-            let pw = match stored.filter(|p| !p.is_empty()) {
+            let pw = match self.known_password(&acc, stored) {
                 Some(p) => p,
                 None if !self.password.is_empty() => {
-                    if self.remember && !remembered {
-                        remembered = true;
-                        let r = if pec_account { crate::config::save_pec_password(&services::pec_config(store), &self.password) } else { mailer::save_smtp_password(&acc, &self.password) };
-                        if let Err(e) = r {
-                            msgs.warn(format!("Password non memorizzata: {}", e));
-                        }
+                    if self.remember {
+                        self.to_save = Some((acc.clone(), pec_account));
                     }
                     self.password.clone()
                 }
@@ -144,7 +236,7 @@ impl Composer {
                 }
             };
             let mail = c.outgoing().expect("controllato sopra");
-            jobs.push(Job { acc, password: pw, reply_to: cfg.reply_to.clone(), bcc_self: cfg.bcc_self, mail, log: c.log_entry() });
+            jobs.push(Job { acc, password: pw, reply_to: cfg.reply_to.clone(), bcc_self: cfg.bcc_self, mail, compose: c, round: self.round });
         }
         if !jobs.is_empty() {
             self.in_flight += jobs.len();
@@ -171,14 +263,16 @@ impl Composer {
         let mut skip = false;
         let mut close = false;
         let pec_ready = services::pec_config(store).validate().is_ok();
+        let first = &self.queue[0];
+        let pec_account = first.via_pec || cfg.mode == MailMode::Pec;
+        let uses_server = cfg.mode != MailMode::MailClient || first.via_pec;
+        let account = mailer::account_for(store, pec_account);
+        let needs_pw = uses_server && account.as_ref().is_ok_and(|(acc, pw)| self.known_password(acc, pw.clone()).is_none());
+        let bad_password = needs_pw && account.as_ref().is_ok_and(|(acc, _)| self.refused.iter().any(|(a, _)| *a == acc.address));
+        let account_err = account.err();
         let c = &mut self.queue[0];
-        let pec_account = c.via_pec || cfg.mode == MailMode::Pec;
-        let uses_server = cfg.mode != MailMode::MailClient || c.via_pec;
-        let needs_pw = uses_server && matches!(mailer::account_for(store, pec_account), Ok((_, ref pw)) if pw.as_ref().is_none_or(|p| p.is_empty()));
-        let account_err = mailer::account_for(store, pec_account).err();
         crate::ui::theme::window(format!("{}  Nuova email", icon::ENVELOPE_SIMPLE))
             .id(egui::Id::new("composer"))
-            .collapsible(false)
             .resizable(true)
             .default_width(720.0)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
@@ -206,13 +300,13 @@ impl Composer {
                 egui::Grid::new("compose").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
                     ui.label(theme::muted("A"));
                     let bad = mail::parse_addresses(&c.to).is_err() || c.to.trim().is_empty();
-                    ui.add(egui::TextEdit::singleline(&mut c.to).desired_width(w - 90.0).text_color(if bad { theme::NEGATIVE } else { theme::INK }).hint_text("indirizzo@cliente.it; altro@cliente.it"));
+                    widgets::sized(ui, egui::TextEdit::singleline(&mut c.to).text_color(if bad { theme::NEGATIVE } else { theme::INK }).hint_text("indirizzo@cliente.it; altro@cliente.it"), w - 90.0);
                     ui.end_row();
                     ui.label(theme::muted("Cc"));
-                    ui.add(egui::TextEdit::singleline(&mut c.cc).desired_width(w - 90.0));
+                    widgets::sized(ui, egui::TextEdit::singleline(&mut c.cc), w - 90.0);
                     ui.end_row();
                     ui.label(theme::muted("Oggetto"));
-                    ui.add(egui::TextEdit::singleline(&mut c.subject).desired_width(w - 90.0));
+                    widgets::sized(ui, egui::TextEdit::singleline(&mut c.subject), w - 90.0);
                     ui.end_row();
                     ui.label(theme::muted("Invia da"));
                     ui.horizontal(|ui| {
@@ -236,6 +330,7 @@ impl Composer {
                 // allegati
                 let mut remove = None;
                 ui.horizontal_wrapped(|ui| {
+                    ui.set_min_height(34.0);
                     ui.label(theme::muted("Allegati"));
                     for (i, a) in c.attachments.iter().enumerate() {
                         egui::Frame::new().fill(theme::RAISED).stroke(egui::Stroke::new(1.0_f32, theme::BORDER)).corner_radius(6.0).inner_margin(egui::Margin::symmetric(8, 4)).show(ui, |ui| {
@@ -247,7 +342,7 @@ impl Composer {
                                         msgs.err(e);
                                     }
                                 }
-                                ui.label(theme::muted(size_label(a.data.len())).size(12.0));
+                                ui.label(theme::muted(widgets::file_size(a.data.len() as u64)).size(12.0));
                                 if ui.small_button(icon::X).on_hover_text("Togli l'allegato").clicked() {
                                     remove = Some(i);
                                 }
@@ -286,16 +381,19 @@ impl Composer {
                 }
                 if needs_pw {
                     ui.add_space(6.0);
-                    ui.horizontal(|ui| {
+                    if bad_password {
+                        ui.add(egui::Label::new(RichText::new(format!("{}  La password usata finora non è stata accettata dal server: inserirla di nuovo. Con la verifica in due passaggi (Gmail, Outlook) serve una \"password per le app\".", icon::WARNING_CIRCLE)).color(theme::NEGATIVE)).wrap());
+                    }
+                    ui.horizontal_wrapped(|ui| {
                         ui.label(theme::muted("Password della casella"));
-                        ui.add(egui::TextEdit::singleline(&mut self.password).password(true).desired_width(200.0));
+                        widgets::sized(ui, egui::TextEdit::singleline(&mut self.password).password(true), 200.0);
                         ui.checkbox(&mut self.remember, "ricorda nel Gestore credenziali di Windows");
                     });
                 }
                 ui.add_space(8.0);
                 theme::rule(ui);
                 ui.add_space(8.0);
-                ui.horizontal(|ui| {
+                theme::footer(ui, |ui| {
                     if theme::button(ui, icon::X, if total > 1 { "Annulla tutti" } else { "Annulla" }).clicked() {
                         close = true;
                     }
@@ -325,44 +423,82 @@ impl Composer {
     }
 }
 
-fn size_label(n: usize) -> String {
-    if n < 1024 * 1024 {
-        format!("{} kB", (n / 1024).max(1))
-    } else {
-        format!("{:.1} MB", n as f64 / 1024.0 / 1024.0)
-    }
-}
-
 // ----------------------------------------------------------------------
 // Impostazioni
 // ----------------------------------------------------------------------
 
 #[derive(Default)]
 pub struct SettingsState {
-    cfg: Option<MailConfig>,
-    tpl: Option<MailTemplates>,
+    cfg: Edited<MailConfig>,
+    tpl: Edited<MailTemplates>,
     password: String,
     which: usize,
 }
 
-const TEMPLATE_NAMES: [&str; 5] = ["Invio di un documento", "Promemoria di pagamento", "Secondo sollecito", "Ultimo avviso", "Comunicazione"];
+impl SettingsState {
+    pub fn dirty(&self) -> bool {
+        self.cfg.dirty() || self.tpl.dirty() || !self.password.is_empty()
+    }
+
+    pub fn save(&mut self, cx: &mut Ctx) -> bool {
+        ((!self.cfg.dirty() && self.password.is_empty()) || self.save_config(cx)) && (!self.tpl.dirty() || self.save_texts(cx))
+    }
+
+    fn save_config(&mut self, cx: &mut Ctx) -> bool {
+        let Some((_, c)) = self.cfg.both() else { return true };
+        let mut c = c.clone();
+        for s in [&mut c.from_name, &mut c.address, &mut c.reply_to, &mut c.username, &mut c.smtp_host] {
+            *s = s.trim().to_string();
+        }
+        if cx.msgs.check(cx.store.set_setting("mail", &c), "Impostazioni email salvate").is_none() {
+            return false;
+        }
+        if !self.password.is_empty() && c.mode == MailMode::Smtp {
+            match c.account(&services::pec_config(cx.store)).map_err(|e| e.to_string()).and_then(|acc| mailer::save_smtp_password(&acc, &self.password)) {
+                Ok(_) => cx.msgs.ok("Password memorizzata nel Gestore credenziali di Windows"),
+                Err(e) => cx.msgs.err(format!("Password non memorizzata: {}", e)),
+            }
+        }
+        self.password.clear();
+        self.cfg.close();
+        true
+    }
+
+    fn save_texts(&mut self, cx: &mut Ctx) -> bool {
+        let Some((_, t)) = self.tpl.both() else { return true };
+        let ok = cx.msgs.check(cx.store.set_setting("mail_templates", t), "Testi dei messaggi salvati").is_some();
+        if ok {
+            self.tpl.close();
+        }
+        ok
+    }
+}
+
+const TEMPLATE_NAMES: [&str; 6] = ["Invio di un documento", "Promemoria di pagamento", "Secondo sollecito", "Ultimo avviso", "Comunicazione", "Estratto conto"];
 
 fn template_mut(t: &mut MailTemplates, i: usize) -> &mut MailTemplate {
     match i {
         0 => &mut t.document,
         1..=3 => &mut t.reminders[i - 1],
+        5 => &mut t.statement,
         _ => &mut t.communication,
     }
 }
 
 pub fn settings_tab(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut SettingsState) {
-    let c = st.cfg.get_or_insert_with(|| mailer::mail_config(cx.store));
+    theme::card(ui, "Casella di posta", |_| {}, |ui| mailbox(ui, cx, st));
+    ui.add_space(8.0);
+    theme::card(ui, "Testi dei messaggi", |_| {}, |ui| texts(ui, cx, st));
+}
+
+fn mailbox(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut SettingsState) {
+    let c = st.cfg.edit(cx.store.generation(), || mailer::mail_config(cx.store));
     ui.label("Casella da cui partono fatture, preventivi, solleciti e comunicazioni ai clienti. Le fatture elettroniche continuano a passare dalla PEC verso il Sistema di Interscambio.");
     ui.add_space(6.0);
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.label(theme::medium("Invia con"));
         for m in [MailMode::Smtp, MailMode::Pec, MailMode::MailClient] {
-            ui.radio_value(&mut c.mode, m, m.label());
+            theme::choice(ui, &mut c.mode, m, m.label());
         }
     });
     match c.mode {
@@ -383,69 +519,77 @@ pub fn settings_tab(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut SettingsState) {
                     }
                 }
             });
-            ui.label(theme::muted("Gmail e Outlook.com con la verifica in due passaggi richiedono una «password per le app» creata nelle impostazioni dell'account.").size(12.0));
+            ui.label(theme::muted("Gmail e Outlook.com con la verifica in due passaggi richiedono una «password per le app» creata nelle impostazioni dell'account."));
         }
     }
     ui.add_space(6.0);
-    egui::Grid::new("mail_cfg").num_columns(4).spacing([10.0, 8.0]).show(ui, |ui| {
-        ui.label("Nome del mittente");
-        ui.add(egui::TextEdit::singleline(&mut c.from_name).desired_width(260.0));
-        ui.label("Rispondi a (facoltativo)");
-        ui.add(egui::TextEdit::singleline(&mut c.reply_to).desired_width(220.0).hint_text("amministrazione@..."));
+    let two = ui.available_width() >= 860.0;
+    let name = |ui: &mut egui::Ui, text: &str| theme::field_name(ui, 150.0, text);
+    let half = |ui: &mut egui::Ui| {
+        if !two {
+            ui.end_row();
+        }
+    };
+    egui::Grid::new("mail_cfg").num_columns(if two { 4 } else { 2 }).spacing([10.0, 6.0]).show(ui, |ui| {
+        name(ui, "Nome del mittente");
+        widgets::sized(ui, egui::TextEdit::singleline(&mut c.from_name), 260.0);
+        half(ui);
+        name(ui, "Rispondi a (facoltativo)");
+        widgets::sized(ui, egui::TextEdit::singleline(&mut c.reply_to).hint_text("amministrazione@..."), 220.0);
         ui.end_row();
         if c.mode != MailMode::Pec {
-            ui.label("Indirizzo email");
+            name(ui, "Indirizzo email");
             let addr_color = if c.address.is_empty() || mail::is_valid_address(&c.address) { theme::INK } else { theme::NEGATIVE };
-            ui.add(egui::TextEdit::singleline(&mut c.address).desired_width(260.0).text_color(addr_color));
+            widgets::sized(ui, egui::TextEdit::singleline(&mut c.address).text_color(addr_color), 260.0);
             if c.mode == MailMode::Smtp {
-                ui.label("Utente (se diverso)");
-                ui.add(egui::TextEdit::singleline(&mut c.username).desired_width(220.0));
-            } else {
-                ui.label("");
-                ui.label("");
+                half(ui);
+                name(ui, "Utente (se diverso)");
+                widgets::sized(ui, egui::TextEdit::singleline(&mut c.username), 220.0);
             }
             ui.end_row();
         }
         if c.mode == MailMode::Smtp {
-            ui.label("Server SMTP / porta");
+            name(ui, "Server SMTP / porta");
             ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut c.smtp_host).desired_width(190.0));
+                widgets::sized(ui, egui::TextEdit::singleline(&mut c.smtp_host), 196.0);
                 let mut p = Decimal::from(c.smtp_port);
-                if widgets::dec_field(ui, "mail_port", &mut p, 54.0, 0) {
+                if widgets::dec_field(ui, "mail_port", &mut p, 50.0, 0) {
                     c.smtp_port = rust_decimal::prelude::ToPrimitive::to_u16(&p).unwrap_or(465);
                 }
             });
-            ui.label("Sicurezza");
+            half(ui);
+            name(ui, "Sicurezza");
             ui.horizontal(|ui| {
-                ui.radio_value(&mut c.smtp_tls, TlsMode::Implicit, "SSL/TLS (465)");
-                ui.radio_value(&mut c.smtp_tls, TlsMode::StartTls, "STARTTLS (587)");
+                theme::choice(ui, &mut c.smtp_tls, TlsMode::Implicit, "SSL/TLS (465)");
+                theme::choice(ui, &mut c.smtp_tls, TlsMode::StartTls, "STARTTLS (587)");
             });
             ui.end_row();
-            ui.label("Password");
+            name(ui, "Password");
             let stored = mailer::load_password(&c.address).is_some();
-            ui.add(egui::TextEdit::singleline(&mut st.password).password(true).desired_width(200.0).hint_text(if stored { "memorizzata" } else { "non memorizzata" }));
-            ui.label("");
-            ui.label("");
+            widgets::sized(ui, egui::TextEdit::singleline(&mut st.password).password(true).hint_text(if stored { "memorizzata" } else { "non memorizzata" }), 260.0);
             ui.end_row();
         }
-        ui.label("");
-        ui.checkbox(&mut c.bcc_self, "Mandami una copia nascosta di ogni messaggio");
-        ui.label("");
-        ui.label("");
-        ui.end_row();
     });
     ui.add_space(4.0);
-    ui.label(theme::medium("Firma"));
-    ui.add(egui::TextEdit::multiline(&mut c.signature).desired_width(520.0).desired_rows(3).hint_text("Se vuota: ragione sociale, telefono ed email dell'azienda"));
-    ui.add_space(8.0);
+    ui.horizontal_top(|ui| {
+        ui.allocate_ui(egui::vec2(150.0, 20.0), |ui| {
+            ui.set_min_width(150.0);
+            ui.add_space(2.0);
+            ui.label("Firma");
+        });
+        ui.add_space(4.0);
+        let width = (ui.available_width() - 8.0).min(520.0);
+        ui.add(egui::TextEdit::multiline(&mut c.signature).desired_width(width).desired_rows(3).hint_text("Se vuota: ragione sociale, telefono ed email dell'azienda"));
+    });
+    ui.add_space(4.0);
     ui.horizontal(|ui| {
-        if theme::primary(ui, icon::FLOPPY_DISK, "Salva").clicked() && cx.msgs.check(cx.store.set_setting("mail", c), "Impostazioni email salvate").is_some() && !st.password.is_empty() && c.mode == MailMode::Smtp {
-            match c.account(&services::pec_config(cx.store)).map_err(|e| e.to_string()).and_then(|acc| mailer::save_smtp_password(&acc, &st.password)) {
-                Ok(_) => cx.msgs.ok("Password memorizzata nel Gestore credenziali di Windows"),
-                Err(e) => cx.msgs.err(format!("Password non memorizzata: {}", e)),
-            }
-            st.password.clear();
-        }
+        ui.add_space(160.0);
+        ui.checkbox(&mut c.bcc_self, "Mandami una copia nascosta di ogni messaggio");
+    });
+    ui.add_space(8.0);
+    ui.horizontal_wrapped(|ui| {
+        let c = st.cfg.now();
+        let save = theme::primary(ui, icon::FLOPPY_DISK, "Salva").clicked();
         if c.mode != MailMode::MailClient && theme::button(ui, icon::PLUGS_CONNECTED, "Prova connessione").clicked() {
             match c.account(&services::pec_config(cx.store)) {
                 Ok(acc) => {
@@ -467,17 +611,22 @@ pub fn settings_tab(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut SettingsState) {
                 Err(e) => cx.msgs.err(e.to_string()),
             }
         }
-        if c.mode == MailMode::Smtp && theme::ghost(ui, true, icon::TRASH, "Dimentica password").clicked() {
+        if c.mode == MailMode::Smtp && theme::button(ui, icon::TRASH, "Dimentica password").clicked() {
             mailer::delete_password(&c.address);
             cx.msgs.ok("Password rimossa");
         }
+        if save {
+            st.save_config(cx);
+        }
+        if !st.password.is_empty() && !st.cfg.dirty() {
+            ui.label(RichText::new(format!("{}  Password scritta e non salvata", icon::WARNING_CIRCLE)).color(widgets::ORANGE));
+        }
+        st.cfg.status(ui);
     });
+}
 
-    ui.add_space(16.0);
-    theme::rule(ui);
-    ui.add_space(10.0);
-    ui.label(theme::bold("Testi dei messaggi").size(18.0));
-    let t = st.tpl.get_or_insert_with(|| mailer::templates(cx.store));
+fn texts(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut SettingsState) {
+    let t = st.tpl.edit(cx.store.generation(), || mailer::templates(cx.store));
     ui.horizontal(|ui| {
         ui.label("Solleciti dopo");
         let mut g = Decimal::from(t.grace_days);
@@ -501,7 +650,7 @@ pub fn settings_tab(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut SettingsState) {
     let which = st.which;
     let def = MailTemplates::default();
     let tm = template_mut(t, which);
-    ui.columns(2, |cols| {
+    theme::columns(ui, 2, |cols| {
         let ui = &mut cols[0];
         ui.label(theme::muted("Oggetto"));
         ui.add(egui::TextEdit::singleline(&mut tm.subject).desired_width(f32::INFINITY));
@@ -514,27 +663,31 @@ pub fn settings_tab(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut SettingsState) {
         match which {
             0 => list.extend_from_slice(mailtext::DOCUMENT_PLACEHOLDERS),
             1..=3 => list.extend_from_slice(mailtext::REMINDER_PLACEHOLDERS),
+            5 => list.extend_from_slice(mailtext::STATEMENT_PLACEHOLDERS),
             _ => {}
         }
         for (k, d) in list {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(k).monospace().color(theme::ACCENT));
-                ui.label(theme::muted(d).size(12.0));
+                ui.add(egui::Label::new(theme::muted(d).size(12.0)).truncate()).on_hover_text(d);
             });
         }
     });
     ui.add_space(8.0);
     ui.horizontal(|ui| {
-        if theme::primary(ui, icon::FLOPPY_DISK, "Salva i testi").clicked() {
-            cx.msgs.check(cx.store.set_setting("mail_templates", &*t), "Testi dei messaggi salvati");
-        }
-        if theme::ghost(ui, true, icon::ARROW_COUNTER_CLOCKWISE, "Ripristina questo testo").clicked() {
+        let save = theme::primary(ui, icon::FLOPPY_DISK, "Salva i testi").clicked();
+        if theme::button(ui, icon::ARROW_COUNTER_CLOCKWISE, "Ripristina questo testo").clicked() {
             let d = match which {
                 0 => def.document.clone(),
                 1..=3 => def.reminders[which - 1].clone(),
+                5 => def.statement.clone(),
                 _ => def.communication.clone(),
             };
-            *template_mut(t, which) = d;
+            *template_mut(st.tpl.now(), which) = d;
         }
+        if save {
+            st.save_texts(cx);
+        }
+        st.tpl.status(ui);
     });
 }

@@ -180,6 +180,86 @@ fn professional_withholding_pa_split() {
     assert_clean("parcella_pa_split", &g);
     assert_eq!(g.fattura.versione, "FPA12");
     assert_eq!(g.fattura.bodies[0].riepilogo[0].esigibilita_iva.as_deref(), Some("S"));
+    // non è uno scarto, ma per i professionisti con ritenuta la scissione non vale
+    let warned = |g: &Generated| g.issues.iter().any(|i| i.code == "GA-SPLIT" && i.severity == Severity::Warning);
+    assert!(warned(&g) && doc.split_excluded());
+    doc.withholdings[0].payment_reason = "R".into();
+    let t = finalize(&mut doc);
+    assert!(!warned(&generate(&company, &doc, &t, &BuildOptions { progressivo: "00003".into(), ..Default::default() }).unwrap()) && !doc.split_excluded());
+}
+
+#[test]
+fn san_marino_e_ruoli_per_tipo_documento() {
+    let company = sample_company();
+    let opt = BuildOptions { progressivo: "1".into(), ..Default::default() };
+    // vendita a un operatore di San Marino: codice destinatario dell'ufficio tributario
+    let mut doc = Document::new(DocKind::Invoice);
+    doc.date = NaiveDate::from_ymd_opt(2026, 6, 15).unwrap();
+    doc.stamp.mode = StampMode::No;
+    doc.party = Party { name: "Titano S.r.l.".into(), country: "SM".into(), vat_country: "SM".into(), vat_number: "SM03473".into(), address: "Via del Titano 1".into(), zip: "47890".into(), city: "San Marino".into(), ..Default::default() };
+    doc.lines.push(DocLine { description: "Merce".into(), qty: dec!(1), unit_price: dec!(100), vat: VatRef { rate: dec!(0), natura: Some("N3.3".into()), legal_ref: "Art. 71 DPR 633/72".into(), ..Default::default() }, ..Default::default() });
+    let t = finalize(&mut doc);
+    let g = generate(&company, &doc, &t, &opt).unwrap();
+    assert_clean("vendita_san_marino", &g);
+    assert_eq!(g.fattura.header.dati_trasmissione.codice_destinatario, "2R4GTO8");
+    // un privato di San Marino, e ogni altro paese, restano con le sette X
+    doc.party.vat_number.clear();
+    let g = generate(&company, &doc, &t, &opt).unwrap();
+    assert_eq!(g.fattura.header.dati_trasmissione.codice_destinatario, "XXXXXXX");
+
+    // controlli dello SdI sui ruoli: codici ed errori solo dove lo scarto c'è davvero
+    let base = {
+        let mut d = Document::new(DocKind::Invoice);
+        d.date = NaiveDate::from_ymd_opt(2026, 6, 15).unwrap();
+        d.party = sample_customer();
+        d.lines.push(DocLine { description: "x".into(), qty: dec!(1), unit_price: dec!(10), vat: v22(), ..Default::default() });
+        let t = finalize(&mut d);
+        build(&company, &d, &t, &opt).unwrap()
+    };
+    let check = |td: &str, ced: &str, same: bool| {
+        let mut f = base.clone();
+        f.bodies[0].dati_generali.documento.tipo_documento = td.into();
+        f.header.cedente.id_fiscale_iva.paese = ced.into();
+        if same {
+            f.header.cessionario.id_fiscale_iva = Some(f.header.cedente.id_fiscale_iva.clone());
+        }
+        let v = validate(&f);
+        let of = |s: Severity| v.iter().filter(|i| i.severity == s && (i.code.starts_with("0047") || i.code == "GA-TD")).map(|i| i.code.clone()).collect::<Vec<_>>();
+        (of(Severity::Error), of(Severity::Warning))
+    };
+    let no: Vec<String> = Vec::new();
+    let one = |c: &str| vec![c.to_string()];
+    assert_eq!(check("TD01", "IT", false), (no.clone(), no.clone()));
+    assert_eq!(check("TD01", "IT", true), (no.clone(), one("GA-TD")));
+    assert_eq!(check("TD16", "IT", true), (one("00471"), no.clone()));
+    assert_eq!(check("TD21", "IT", false), (one("00472"), no.clone()));
+    assert_eq!(check("TD17", "IT", false), (one("00473"), no.clone()));
+    assert_eq!(check("TD28", "IT", false), (one("00473"), no.clone()));
+    assert_eq!(check("TD29", "DE", false), (one("00473"), no.clone()));
+    assert_eq!(check("TD28", "SM", false), (no.clone(), no.clone()));
+    assert_eq!(check("TD28", "DE", false), (no.clone(), one("GA-TD")));
+    for country in ["DE", "EL", "GR", "XI"] {
+        assert_eq!(check("TD18", country, false), (no.clone(), no.clone()), "{}", country);
+    }
+    assert_eq!(check("TD18", "US", false), (no.clone(), one("GA-TD")));
+}
+
+#[test]
+fn sconto_a_tre_decimali_su_un_reso() {
+    let company = sample_company();
+    let mut doc = Document::new(DocKind::Invoice);
+    doc.date = NaiveDate::from_ymd_opt(2026, 6, 15).unwrap();
+    doc.party = sample_customer();
+    for qty in [dec!(10), dec!(-2)] {
+        doc.lines.push(DocLine { description: "Articolo".into(), qty, unit_price: dec!(10), discounts: "12.345".into(), vat: v22(), ..Default::default() });
+    }
+    let t = finalize(&mut doc);
+    let g = generate(&company, &doc, &t, &BuildOptions { progressivo: "1".into(), ..Default::default() }).unwrap();
+    assert_clean("sconto_su_reso", &g);
+    let l = &g.fattura.bodies[0].linee;
+    assert_eq!((l[0].sconto_maggiorazione[0].tipo.as_str(), l[0].prezzo_totale), ("SC", dec!(87.66)));
+    // reso: prezzo -10, sconto che lo porta a -8,7655
+    assert_eq!((l[1].sconto_maggiorazione[0].tipo.as_str(), l[1].prezzo_unitario, l[1].prezzo_totale), ("MG", dec!(-10), dec!(-17.53)));
 }
 
 #[test]
@@ -389,14 +469,14 @@ fn file_ricevuti_alterati_non_bloccano_il_programma() {
     let signed = crate::p7m::tests::fake_p7m(&xml, true);
 
     // generatore pseudo-casuale riproducibile
-    let mut seed: u64 = 0x5eed_0f_fa77;
+    let mut seed: u64 = 0x005e_ed0f_fa77;
     let mut next = move || {
         seed ^= seed << 13;
         seed ^= seed >> 7;
         seed ^= seed << 17;
         seed
     };
-    let mut mutate = |src: &[u8], next: &mut dyn FnMut() -> u64| -> Vec<u8> {
+    let mutate = |src: &[u8], next: &mut dyn FnMut() -> u64| -> Vec<u8> {
         let mut v = src.to_vec();
         match next() % 5 {
             0 => {
@@ -488,6 +568,20 @@ fn fattura_accompagnatoria_con_vettore() {
     let back = crate::parse::parse(&g.xml).unwrap();
     assert_eq!(back.bodies[0].dati_generali.trasporto.as_ref().unwrap().vettore.as_ref().unwrap().anagrafica.denominazione.as_deref(), Some("Trasporti Veloci S.r.l."));
 
+    // oltre 9999,99 lo schema non arriva: tonnellate, per entrambi i pesi; lo zero si omette
+    let weights = |gross: Option<rust_decimal::Decimal>, net: Option<rust_decimal::Decimal>, name: &str| {
+        let mut doc = doc.clone();
+        let tr = doc.transport.as_mut().unwrap();
+        (tr.gross_weight, tr.net_weight) = (gross, net);
+        let g = generate(&company, &doc, &t, &BuildOptions { progressivo: "VET03".into(), ..Default::default() }).unwrap();
+        assert_clean(name, &g);
+        let tr = g.fattura.bodies[0].dati_generali.trasporto.clone().unwrap();
+        (tr.unita_misura_peso, tr.peso_lordo, tr.peso_netto)
+    };
+    assert_eq!(weights(Some(dec!(12340)), Some(dec!(9800)), "accompagnatoria_tonnellate"), (Some("t".into()), Some(dec!(12.34)), Some(dec!(9.80))));
+    assert_eq!(weights(Some(dec!(9999.99)), Some(dec!(0)), "accompagnatoria_peso_massimo"), (Some("KG".into()), Some(dec!(9999.99)), None));
+    assert_eq!(weights(Some(dec!(0)), None, "accompagnatoria_senza_peso"), (None, None, None));
+
     // senza partita IVA del vettore il blocco non si scrive (lo schema la vuole)
     doc.transport.as_mut().unwrap().carrier_vat.clear();
     let g = generate(&company, &doc, &t, &BuildOptions { progressivo: "VET02".into(), ..Default::default() }).unwrap();
@@ -567,4 +661,184 @@ fn autofattura_agricoltore_esonerato() {
     let mut normal = doc.clone();
     normal.kind = DocKind::Invoice;
     assert!(!normal.is_agri_self_invoice());
+}
+
+/// Fatture ricevute con cassa, ritenute e arrotondamenti del fornitore: registrate, danno gli
+/// stessi importi (IVA, ritenuta, netto a pagare) scritti nella fattura.
+#[test]
+fn fattura_ricevuta_con_gli_importi_del_fornitore() {
+    use openfatt_core::calc::compute;
+    let company = sample_company();
+    let round_trip = |doc: &mut Document, edit: &dyn Fn(String) -> String| {
+        let t = finalize(doc);
+        let g = generate(&company, doc, &t, &BuildOptions { progressivo: "RIC01".into(), ..Default::default() }).unwrap();
+        let f = crate::parse(&edit(g.xml)).unwrap();
+        let p = crate::to_domain::purchase_document(&f, 0).unwrap();
+        (t, compute(&p).unwrap(), p)
+    };
+    // professionista: spese anticipate fuori dalla cassa e dalla ritenuta
+    let mut doc = Document::new(DocKind::Fee);
+    doc.number = Some(3);
+    doc.party = sample_customer();
+    doc.pension_fund = Some(PensionFund { kind: "TC03".into(), rate: dec!(4), vat: v22(), subject_to_withholding: false });
+    doc.withholdings = vec![Withholding { kind: "RT01".into(), rate: dec!(20), base_percent: dec!(100), payment_reason: "A".into(), max_base: None }];
+    let line = |d: &str, price: rust_decimal::Decimal, on: bool, vat: VatRef| DocLine { description: d.into(), qty: dec!(1), unit_price: price, vat, withholding: on, pension_fund: on, ..Default::default() };
+    let n1 = VatRef { vat_id: None, rate: dec!(0), natura: Some("N1".into()), legal_ref: "Escluso art. 15".into(), split: false };
+    doc.lines = vec![line("Consulenza", dec!(1000.55), true, v22()), line("Bolli anticipati", dec!(48.01), false, n1.clone())];
+    doc.stamp.mode = StampMode::No;
+    let (t, p, d) = round_trip(&mut doc, &|x| x);
+    assert_eq!((p.taxable, p.tax, p.total, p.withholding_total, p.net_to_pay), (t.taxable, t.tax, t.total, t.withholding_total, t.net_to_pay));
+    assert_eq!(d.lines.iter().map(|l| l.pension_fund).collect::<Vec<_>>(), [true, false]);
+    // la ritenuta senza le righe segnate vale per tutte, tranne le spese anticipate
+    let (t, p, _) = round_trip(&mut doc, &|x| x.replace("<Ritenuta>SI</Ritenuta>", ""));
+    assert_eq!(p.net_to_pay, t.net_to_pay);
+    // agente: ritenuta sul 50% e contributo Enasarco
+    let mut doc = Document::new(DocKind::Invoice);
+    doc.number = Some(4);
+    doc.party = sample_customer();
+    doc.withholdings = vec![
+        Withholding { kind: "RT01".into(), rate: dec!(23), base_percent: dec!(50), payment_reason: "R".into(), max_base: None },
+        Withholding { kind: "RT04".into(), rate: dec!(8.5), base_percent: dec!(100), payment_reason: "ZO".into(), max_base: None },
+    ];
+    doc.lines = vec![line("Provvigioni", dec!(3333.33), true, v22())];
+    doc.lines[0].pension_fund = false;
+    let (t, p, d) = round_trip(&mut doc, &|x| x);
+    assert_eq!((p.withholding_total, p.net_to_pay), (t.withholding_total, t.net_to_pay));
+    assert_eq!(d.withholdings.iter().map(|w| w.base_percent).collect::<Vec<_>>(), [dec!(50), dec!(100)]);
+    // imposta arrotondata in un altro modo dal fornitore: vale la sua
+    let mut doc = Document::new(DocKind::Invoice);
+    doc.number = Some(5);
+    doc.party = sample_customer();
+    doc.lines = vec![line("Merce", dec!(10.25), false, v22())];
+    let (t, p, mut d) = round_trip(&mut doc, &|x| x.replace("<Imposta>2.26</Imposta>", "<Imposta>2.25</Imposta>"));
+    assert_eq!((t.tax, p.tax, p.total), (dec!(2.26), dec!(2.25), dec!(12.50)));
+    // se poi le righe si cambiano, valgono le righe (e lo si dice)
+    d.lines[0].unit_price = dec!(100);
+    let c = compute(&d).unwrap();
+    assert_eq!((c.taxable, c.tax, c.warnings.len()), (dec!(100), dec!(22), 1));
+}
+
+/// Fatture emesse con un altro programma: dal file si ritrova il documento, con gli stessi
+/// importi, il numero com'era scritto e i dati del cliente.
+#[test]
+fn fattura_emessa_altrove_torna_un_documento() {
+    use crate::to_domain::{sales_document, split_number};
+    let company = sample_company();
+    let day = NaiveDate::from_ymd_opt(2026, 3, 10).unwrap();
+    let back = |doc: &mut Document, edit: &dyn Fn(String) -> String| {
+        doc.date = day;
+        let t = finalize(doc);
+        let g = generate(&company, doc, &t, &BuildOptions { progressivo: "EMS01".into(), ..Default::default() }).unwrap();
+        let p = sales_document(&crate::parse(&edit(g.xml)).unwrap(), 0).unwrap();
+        (t, compute(&p).unwrap(), p)
+    };
+    let line = |d: &str, qty: rust_decimal::Decimal, price: rust_decimal::Decimal, vat: VatRef| DocLine { description: d.into(), qty, unit_price: price, vat, ..Default::default() };
+    let n4 = VatRef { vat_id: None, rate: dec!(0), natura: Some("N4".into()), legal_ref: "Art. 10 DPR 633/72".into(), split: false };
+
+    // prezzi, sconti, righe di testo, riferimento normativo, bollo a carico del cliente, scadenze
+    let mut doc = Document::new(DocKind::Invoice);
+    doc.party = sample_customer();
+    doc.payment = Some(PaymentMethod { mp_code: "MP12".into(), installments: vec![Installment { days: 30, percent: dec!(50), ..Default::default() }, Installment { days: 60, percent: dec!(50), ..Default::default() }], ..Default::default() });
+    doc.lines = vec![
+        DocLine { code: "ART-1".into(), unit: "pz".into(), discounts: "10+2,5".into(), ..line("Bulloni", dec!(100), dec!(0.1234), v22()) },
+        DocLine { kind: LineKind::Text, description: "Consegna al magazzino nord".into(), ..Default::default() },
+        line("Corso", dec!(1), dec!(200), n4),
+    ];
+    let (t, p, d) = back(&mut doc, &|x| x.replace("<Numero>7</Numero>", "<Numero>FPR 7/26</Numero>"));
+    assert_eq!((p.taxable, p.tax, p.total, p.net_to_pay, p.stamp), (t.taxable, t.tax, t.total, t.net_to_pay, t.stamp));
+    assert_eq!((d.number, d.series.as_str(), d.number_label().as_str(), d.date, d.status), (Some(7), "", "FPR 7/26", day, DocStatus::Issued));
+    assert_eq!((d.lines[0].unit_price, d.lines[0].discounts.as_str(), d.lines[0].code.as_str(), d.lines[1].kind), (dec!(0.1234), "10+2,5", "ART-1", LineKind::Text));
+    assert_eq!(d.lines[2].vat.legal_ref, "Art. 10 DPR 633/72");
+    assert_eq!(d.lines.iter().filter(|l| l.description.to_lowercase().contains("bollo")).count(), 1, "il bollo addebitato è una riga e non si addebita due volte");
+    assert_eq!(d.due_dates.iter().map(|x| (x.amount, x.mp_code.as_str())).collect::<Vec<_>>(), doc.due_dates.iter().map(|x| (x.amount, "MP12")).collect::<Vec<_>>());
+    let c = &d.party;
+    assert_eq!((c.name.as_str(), c.vat_number.as_str(), c.sdi_code.as_str(), c.civic.as_str(), c.is_pa, c.role), ("Città & Servizi S.p.A.", "06363391001", "ABC1234", "5/B", false, PartyRole::Customer));
+
+    // sconto in euro sulla riga: resta il prezzo già scontato, il totale è quello
+    let mut doc = Document::new(DocKind::Invoice);
+    doc.party = sample_customer();
+    doc.lines = vec![line("Merce", dec!(3), dec!(10), v22())];
+    let edit = |x: String| x.replace("<PrezzoTotale>30.00</PrezzoTotale>", "<ScontoMaggiorazione><Tipo>SC</Tipo><Importo>1.00</Importo></ScontoMaggiorazione><PrezzoTotale>27.00</PrezzoTotale>").replace("<ImponibileImporto>30.00", "<ImponibileImporto>27.00").replace("<Imposta>6.60", "<Imposta>5.94");
+    let (_, p, d) = back(&mut doc, &edit);
+    assert_eq!((d.lines[0].unit_price, d.lines[0].discounts.as_str(), p.total), (dec!(9), "", dec!(32.94)));
+
+    // parcella alla PA con cassa, ritenuta e scissione
+    let mut doc = Document::new(DocKind::Fee);
+    doc.party = Party { is_pa: true, sdi_code: "UFY9MH".into(), ..sample_customer() };
+    doc.vat_liability = "S".into();
+    doc.lines = vec![DocLine { withholding: true, pension_fund: true, discounts: "5".into(), ..line("Progettazione", dec!(1), dec!(1000), v22()) }];
+    doc.pension_fund = Some(PensionFund { kind: "TC04".into(), rate: dec!(4), vat: v22(), subject_to_withholding: false });
+    doc.withholdings.push(Withholding { payment_reason: "R".into(), ..Default::default() });
+    doc.related.push(RelatedDoc { kind: "CONTRATTO".into(), number: "C-9".into(), cig: "Z123456789".into(), ..Default::default() });
+    let (t, p, d) = back(&mut doc, &|x| x);
+    assert_eq!((p.total, p.withholding_total, p.net_to_pay), (t.total, t.withholding_total, t.net_to_pay));
+    assert_eq!((d.kind, d.fe_type.as_str(), d.vat_liability.as_str(), d.lines[0].vat.split, d.party.is_pa), (DocKind::Fee, "", "S", true, true));
+    assert!(d.related.iter().any(|r| r.kind == "CONTRATTO" && r.cig == "Z123456789"));
+
+    // nota di credito, e fattura differita che resta TD24
+    let mut doc = Document::new(DocKind::CreditNote);
+    doc.party = sample_customer();
+    doc.lines = vec![line("Storno", dec!(1), dec!(50), v22())];
+    doc.related.push(RelatedDoc { kind: "FATTURA".into(), number: "FPR 7/26".into(), date: Some(day), ..Default::default() });
+    let (_, p, d) = back(&mut doc, &|x| x);
+    assert_eq!((d.kind, p.total, d.related[0].number.as_str()), (DocKind::CreditNote, dec!(61), "FPR 7/26"));
+    let mut doc = Document::new(DocKind::Invoice);
+    doc.party = sample_customer();
+    doc.lines = vec![line("Merce", dec!(1), dec!(10), v22())];
+    let (_, _, d) = back(&mut doc, &|x| x.replace("<TipoDocumento>TD01", "<TipoDocumento>TD24"));
+    assert_eq!((d.kind, d.fe_type.as_str()), (DocKind::Invoice, "TD24"));
+
+    // numeri scritti come capita
+    for (text, year, number, series) in [
+        ("12", 2026, Some(12), ""),
+        ("0012", 2026, Some(12), ""),
+        ("12/A", 2026, Some(12), "A"),
+        ("A/12", 2026, Some(12), "A"),
+        ("FPR 12/26", 2026, Some(12), ""),
+        ("FPA 3/26", 2026, Some(3), "FPA"),
+        ("12/2026", 2026, Some(12), ""),
+        ("2026/12", 2026, Some(12), ""),
+        ("26-0012", 2026, Some(12), ""),
+        ("20260012", 2026, Some(12), ""),
+        ("202612", 2026, Some(12), ""),
+        ("26/26", 2026, Some(26), ""),
+        ("26", 2026, Some(26), ""),
+        ("2026", 2026, Some(2026), ""),
+        ("12/3", 2026, Some(12), "3"),
+        ("Fatt. n. 7/2025/B", 2025, Some(7), "B"),
+        ("NC-4", 2026, Some(4), "NC"),
+        ("BOZZA", 2026, None, ""),
+        ("99999999999999", 2026, None, ""),
+        ("", 2026, None, ""),
+    ] {
+        assert_eq!(split_number(text, year), (number, series.to_string()), "{:?}", text);
+    }
+}
+
+/// Metadati delle fatture scaricate dal portale: il tracciato non è pubblicato, si leggono i campi
+/// in qualunque forma siano scritti. Una fattura non è un file di metadati.
+#[test]
+fn metadati_del_portale() {
+    use crate::notify::{delivery_info, parse_when};
+    let at = |d: u32, h: u32, m: u32| NaiveDate::from_ymd_opt(2026, 3, d).unwrap().and_hms_opt(h, m, 0).unwrap();
+    for (t, want) in [
+        ("2026-03-05T10:20:00.000+01:00", Some(at(5, 10, 20))),
+        ("2026-03-05T10:20:00", Some(at(5, 10, 20))),
+        ("2026-03-05 10:20:00", Some(at(5, 10, 20))),
+        ("05/03/2026 10:20", Some(at(5, 10, 20))),
+        ("2026-03-05", Some(at(5, 0, 0))),
+        ("05/03/2026", Some(at(5, 0, 0))),
+        ("ieri", None),
+        ("", None),
+    ] {
+        assert_eq!(parse_when(t), want, "{:?}", t);
+    }
+    let read = |x: &str| delivery_info(x.as_bytes()).map(|d| (d.file_name, d.sdi_id, d.received));
+    let full = ("IT01234567890_00001.xml".to_string(), "123".to_string(), Some(at(5, 10, 20)));
+    assert_eq!(read("<a><IdentificativoSdI>123</IdentificativoSdI><NomeFile>IT01234567890_00001.xml</NomeFile><DataRicezione>2026-03-01</DataRicezione><DataOraConsegna>2026-03-05T10:20:00</DataOraConsegna></a>"), Some(full.clone()));
+    assert_eq!(read("<a idSdi=\"123\" nomeFile=\"IT01234567890_00001.xml\" dataConsegna=\"2026-03-05T10:20:00\"/>"), Some(full.clone()));
+    assert_eq!(read("<a><campo nome=\"Id SdI\">123</campo><campo nome=\"Nome file\">IT01234567890_00001.xml</campo><campo nome=\"Data presa visione\">05/03/2026 10:20</campo></a>"), Some(full));
+    assert_eq!(read("<a><DataRicezione>2026-03-05</DataRicezione></a>"), Some((String::new(), String::new(), Some(at(5, 0, 0)))));
+    assert_eq!(read("<a><b>1</b></a>"), None);
+    assert_eq!(delivery_info(include_bytes!("../../../specs/esempi/IT01234567890_FPR01.xml")), None);
 }

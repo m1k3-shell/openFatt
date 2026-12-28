@@ -180,7 +180,7 @@ fn party_vat_id(p: &Party) -> Option<IdFiscale> {
 
 fn party_as_cessionario(p: &Party) -> Result<CessionarioCommittente, BuildError> {
     let mut id = party_vat_id(p);
-    let foreign = !p.country.trim().is_empty() && p.country.trim().to_ascii_uppercase() != "IT";
+    let foreign = !p.country.trim().is_empty() && !p.country.trim().eq_ignore_ascii_case("IT");
     let cf = clean_code(&p.tax_code);
     let mut codice_fiscale = if !foreign && !cf.is_empty() { Some(cf) } else { None };
     if id.is_none() && codice_fiscale.is_none() {
@@ -230,7 +230,8 @@ fn party_as_cedente(p: &Party) -> Result<CedentePrestatore, BuildError> {
 
 fn destinatario(p: &Party, foreign: bool) -> (String, Option<String>) {
     if foreign {
-        return (codes::CODICE_DESTINATARIO_ESTERO.into(), None);
+        let san_marino = p.country.trim().eq_ignore_ascii_case("SM") && !p.vat_number.trim().is_empty();
+        return (if san_marino { codes::CODICE_DESTINATARIO_SAN_MARINO } else { codes::CODICE_DESTINATARIO_ESTERO }.into(), None);
     }
     let code = p.sdi_code.trim().to_ascii_uppercase();
     let valid_len = if p.is_pa { 6 } else { 7 };
@@ -242,7 +243,19 @@ fn destinatario(p: &Party, foreign: bool) -> (String, Option<String>) {
     }
 }
 
-fn line_discounts(lc: &openfatt_core::calc::LineCalc) -> Vec<ScontoMaggiorazione> {
+/// Pesi del trasporto con la loro unità: lo schema arriva a 9999,99, oltre si passa alle
+/// tonnellate. Un peso a zero o negativo non si indica.
+fn weights(gross: Option<Decimal>, net: Option<Decimal>) -> (Option<String>, Option<Decimal>, Option<Decimal>) {
+    let written = |w: Option<Decimal>, divisor: Decimal| w.map(|w| openfatt_core::money::round2(w / divisor)).filter(|w| *w > Decimal::ZERO);
+    let too_heavy = [gross, net].into_iter().filter_map(|w| written(w, Decimal::ONE)).any(|w| w > Decimal::new(999_999, 2));
+    let (unit, divisor) = if too_heavy { ("t", Decimal::ONE_THOUSAND) } else { ("KG", Decimal::ONE) };
+    let (gross, net) = (written(gross, divisor), written(net, divisor));
+    ((gross.is_some() || net.is_some()).then(|| unit.to_string()), gross, net)
+}
+
+/// Sconti di una riga; `sign` è il segno del prezzo unitario (negativo nei resi, dove la
+/// quantità resta positiva).
+fn line_discounts(lc: &openfatt_core::calc::LineCalc, sign: Decimal) -> Vec<ScontoMaggiorazione> {
     if lc.discounts.is_empty() {
         return Vec::new();
     }
@@ -258,8 +271,9 @@ fn line_discounts(lc: &openfatt_core::calc::LineCalc) -> Vec<ScontoMaggiorazione
             })
             .collect()
     } else {
-        // percentuali con più di due decimali: si indica l'importo unitario dello sconto
-        let diff = lc.unit_net - lc.unit_discounted;
+        // percentuali con più di due decimali: si indica l'importo unitario dello sconto. Con
+        // il prezzo negativo toglierlo vuol dire avvicinarsi a zero: per lo SdI è un aumento
+        let diff = (lc.unit_net - lc.unit_discounted) * sign;
         if diff.is_zero() {
             return Vec::new();
         }
@@ -286,7 +300,7 @@ pub fn build(company: &Company, doc: &Document, totals: &Totals, opt: &BuildOpti
 
     let roles = roles_for(&td, doc);
     let p = &doc.party;
-    let foreign_party = !p.country.trim().is_empty() && p.country.trim().to_ascii_uppercase() != "IT";
+    let foreign_party = !p.country.trim().is_empty() && !p.country.trim().eq_ignore_ascii_case("IT");
 
     let (mut cedente, cessionario) = match roles {
         Roles::Normal => (company_as_cedente(company)?, party_as_cessionario(p)?),
@@ -499,7 +513,7 @@ pub fn build(company: &Company, doc: &Document, totals: &Totals, opt: &BuildOpti
             data_inizio_periodo: src.and_then(|l| l.period_start),
             data_fine_periodo: src.and_then(|l| l.period_end),
             prezzo_unitario: openfatt_core::money::round_dp(lc.unit_net * sign, 8),
-            sconto_maggiorazione: line_discounts(lc),
+            sconto_maggiorazione: line_discounts(lc, sign),
             prezzo_totale: lc.total,
             aliquota_iva: lc.vat.rate,
             ritenuta: lc.withholding && totals.withholdings.iter().any(|w| !w.amount.is_zero()),
@@ -526,15 +540,16 @@ pub fn build(company: &Company, doc: &Document, totals: &Totals, opt: &BuildOpti
                 codice_fiscale: Some(t.carrier_tax_code.trim().to_ascii_uppercase()).filter(|c| (11..=16).contains(&c.len()) && c.chars().all(|x| x.is_ascii_alphanumeric())),
                 anagrafica: Anagrafica { denominazione: Some(truncate(&latin(&t.carrier), 80)), ..Default::default() },
             });
+            let (unita_misura_peso, peso_lordo, peso_netto) = weights(t.gross_weight, t.net_weight);
             generali.trasporto = Some(DatiTrasporto {
                 vettore,
                 mezzo_trasporto: opt_latin(&t.by, 80),
                 causale_trasporto: opt_latin(&t.reason, 100),
                 numero_colli: t.packages.filter(|n| *n >= 1 && *n <= 9999),
                 descrizione: opt_latin(&t.appearance, 100),
-                unita_misura_peso: if t.gross_weight.is_some() || t.net_weight.is_some() { Some("KG".into()) } else { None },
-                peso_lordo: t.gross_weight,
-                peso_netto: t.net_weight,
+                unita_misura_peso,
+                peso_lordo,
+                peso_netto,
                 data_ora_ritiro: None,
                 data_inizio_trasporto: t.start.map(|d| d.date()),
                 tipo_resa: None,

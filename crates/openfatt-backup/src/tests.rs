@@ -28,8 +28,8 @@ impl Env {
         Env { dir, source }
     }
     fn folder(&self, name: &str) -> Dest {
-        let d = Dest { id: new_id(), name: name.into(), kind: DestKind::Folder, path: self.dir.join(name).to_string_lossy().to_string(), enabled: true, ..Default::default() };
-        prepare_and_test(&d, None, &self.dir.join("spool")).unwrap();
+        let mut d = Dest { id: new_id(), name: name.into(), kind: DestKind::Folder, path: self.dir.join(name).to_string_lossy().to_string(), enabled: true, ..Default::default() };
+        d.id = prepare_and_test(&d, None, &self.dir.join("spool"), &[]).unwrap();
         d
     }
     fn job(&self, dests: Vec<JobDest>, now: NaiveDateTime) -> JobResult {
@@ -176,6 +176,84 @@ fn controllo_periodico_scopre_una_copia_danneggiata() {
     assert_eq!(list_backups(&d, None, "azienda", "abcdef1234").unwrap().len(), 1, "non conta più come copia buona");
 }
 
+/// Una copia cancellata a mano non conta più: se ne fa un'altra anche se i dati non sono
+/// cambiati. Una rimasta a metà si segnala.
+#[test]
+fn copia_sparita_o_troncata() {
+    let e = Env::new("sparita");
+    let d = e.folder("disco");
+    let dir = Path::new(&d.path).join(archive_folder("azienda", "abcdef1234"));
+    let st = e.job(vec![jd(&d)], t0()).outcomes[0].state.clone();
+    std::fs::remove_file(dir.join(&st.last_file)).unwrap();
+    assert!(list_backups(&d, None, "azienda", "abcdef1234").unwrap().is_empty(), "la scheda da sola non è una copia");
+    let r = e.job(vec![JobDest { state: st, ..jd(&d) }], t0() + Duration::hours(2));
+    assert_eq!((r.outcomes[0].status, r.outcomes[0].state.copies), (Status::Saved, 1));
+    let cut = dir.join(&r.outcomes[0].state.last_file);
+    let half = std::fs::read(&cut).unwrap();
+    std::fs::write(&cut, &half[..half.len() / 2]).unwrap();
+    let r = e.job(vec![JobDest { state: r.outcomes[0].state.clone(), ..jd(&d) }], t0() + Duration::hours(4));
+    assert_eq!(r.outcomes[0].status, Status::Saved);
+    assert!(r.outcomes[0].state.warning.contains("rimasta a metà"), "{}", r.outcomes[0].state.warning);
+    assert_eq!(list_backups(&d, None, "azienda", "abcdef1234").unwrap().len(), 1);
+    assert!(cut.exists(), "non si cancella niente da soli");
+}
+
+/// Se il ricontrollo non riesce a leggere la copia (disco che si stacca, spazio finito sul
+/// computer) la copia resta: prima veniva tolta dall'elenco come danneggiata.
+#[test]
+fn ricontrollo_non_riuscito_non_scarta_la_copia() {
+    let e = Env::new("illeggibile");
+    let d = e.folder("disco");
+    let st = e.job(vec![jd(&d)], t0()).outcomes[0].state.clone();
+    let m = list_backups(&d, None, "azienda", "abcdef1234").unwrap();
+    let target = open_target(&d, None, &archive_folder("azienda", "abcdef1234")).unwrap();
+    let mut state = st.clone();
+    let now = t0() + Duration::days(10);
+    // cartella di appoggio che non esiste: la rilettura fallisce
+    scrub(target.as_ref(), &d, &mut state, &m, "altra", now, &e.dir.join("non esiste"));
+    assert!(state.warning.contains("non si è potuta ricontrollare"), "{}", state.warning);
+    assert_eq!(list_backups(&d, None, "azienda", "abcdef1234").unwrap(), m);
+    // si riprova il giorno dopo, non a ogni copia
+    state.warning.clear();
+    scrub(target.as_ref(), &d, &mut state, &m, "altra", now + Duration::hours(2), &e.dir.join("spool"));
+    assert_eq!(state.scrubbed[&m[0].file], (now - Duration::days(6)).format(TIME_FMT).to_string());
+    scrub(target.as_ref(), &d, &mut state, &m, "altra", now + Duration::days(1), &e.dir.join("spool"));
+    assert_eq!(state.scrubbed[&m[0].file], (now + Duration::days(1)).format(TIME_FMT).to_string());
+    assert!(state.warning.is_empty());
+}
+
+/// Due computer sulla stessa cartella (disco di rete, stesso cloud): il secondo non toglie la
+/// cartella al primo.
+#[test]
+fn due_computer_sulla_stessa_cartella() {
+    let e = Env::new("condivisa");
+    let first = e.folder("rete");
+    let second = e.folder("rete");
+    assert_eq!(first.id, second.id);
+    for d in [&first, &second] {
+        assert!(reachable(d));
+        e.touch(if d == &first { "a" } else { "b" });
+    }
+    let r = e.job(vec![jd(&first)], t0());
+    assert_eq!(r.outcomes[0].status, Status::Saved);
+    let spool = e.dir.join("spool");
+    let new = |path: &Path| Dest { id: new_id(), name: "Altra".into(), kind: DestKind::Folder, path: path.to_string_lossy().to_string(), enabled: true, ..Default::default() };
+    // due volte sullo stesso computer no: le copie sarebbero le stesse
+    let again = prepare_and_test(&new(Path::new(&first.path)), None, &spool, std::slice::from_ref(&first)).unwrap_err();
+    assert!(again.contains("già fra le destinazioni"), "{again}");
+    // la cartella duplicata su un altro disco invece è una destinazione in più
+    let twin = e.dir.join("gemella");
+    std::fs::create_dir_all(&twin).unwrap();
+    std::fs::copy(Path::new(&first.path).join(MARKER), twin.join(MARKER)).unwrap();
+    let mut d = new(&twin);
+    d.id = prepare_and_test(&d, None, &spool, std::slice::from_ref(&first)).unwrap();
+    assert_ne!(d.id, first.id);
+    assert!(reachable(&d) && reachable(&first));
+    // un riconoscimento rovinato si riscrive
+    std::fs::write(Path::new(&first.path).join(MARKER), "???").unwrap();
+    assert_ne!(e.folder("rete").id, first.id);
+}
+
 #[test]
 fn calo_improvviso_dei_dati_non_elimina_nulla() {
     let e = Env::new("calo");
@@ -239,6 +317,21 @@ fn cifratura_protegge_e_rileva_alterazioni() {
             }
         }
     }
+}
+
+/// Un archivio in uso, o chiuso all'improvviso, non si ripristina: mancherebbe l'ultimo lavoro.
+#[test]
+fn archivio_con_lavoro_in_sospeso_non_si_ripristina() {
+    let e = Env::new("sospeso");
+    let out = e.dir.join("nuovo.gadb");
+    let s = openfatt_store::Store::open(&e.source).unwrap();
+    s.set_setting("prova", &"ultimo").unwrap();
+    assert!(has_pending_work(&e.source));
+    assert!(restore_file(&e.source, None, &out).unwrap_err().contains("-wal") && !out.exists());
+    drop(s);
+    assert!(!has_pending_work(&e.source));
+    restore_file(&e.source, None, &out).unwrap();
+    assert_eq!(openfatt_store::Store::open(&out).unwrap().get_setting::<String>("prova").unwrap(), "ultimo");
 }
 
 #[test]
@@ -387,7 +480,7 @@ fn webdav_percorso_completo() {
     let e = Env::new("dav");
     let srv = Arc::new(Mutex::new(Dav::default()));
     let d = dav_dest(&serve(srv.clone()));
-    prepare_and_test(&d, Some("p"), &e.dir.join("spool")).unwrap();
+    prepare_and_test(&d, Some("p"), &e.dir.join("spool"), &[]).unwrap();
     assert!(srv.lock().unwrap().files.is_empty(), "la prova non lascia file");
     let r = e.job(vec![JobDest { secret: Some("p".into()), ..jd(&d) }], t0());
     assert_eq!(r.outcomes[0].status, Status::Saved, "{}", r.outcomes[0].message);

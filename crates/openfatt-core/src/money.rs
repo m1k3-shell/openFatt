@@ -96,6 +96,13 @@ pub fn fmt_it_trim(d: Decimal, min_dp: u32, max_dp: u32) -> String {
     fmt_it(r, scale)
 }
 
+/// Numero da modificare in un campo: come `fmt_it_trim` ma senza separatore delle migliaia,
+/// perché chi lo riscrive (o ci passa sopra) deve rileggere lo stesso numero. Con il separatore
+/// 1500 si vedrebbe "1.500", che `parse_dec` legge come 1,5.
+pub fn fmt_edit(d: Decimal, max_dp: u32) -> String {
+    fmt_it_trim(d, 0, max_dp).replace('.', "")
+}
+
 /// Formato XML FatturaPA: punto decimale, esattamente `dp` decimali, nessun separatore.
 pub fn fmt_xml(d: Decimal, dp: u32) -> String {
     let r = round_dp(d, dp);

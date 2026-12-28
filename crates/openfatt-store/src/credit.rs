@@ -44,7 +44,7 @@ impl Store {
         for r in self.customer_dues(p, exclude)? {
             st.exposure += r.signed_residual();
             if !r.is_credit() && r.date < today {
-                st.overdue += r.residual();
+                st.overdue += r.residual_eur();
             }
         }
         Ok(st)
@@ -75,7 +75,7 @@ impl Store {
         for due in self.customer_dues(p, exclude)? {
             pos.exposure += due.signed_residual();
             if due.is_credit() {
-                pos.credits += due.residual();
+                pos.credits += due.residual_eur();
                 continue;
             }
             let days = (today - due.date).num_days();
@@ -171,7 +171,7 @@ fn plural(n: usize, one: &str, many: &str) -> String {
 impl OpenPositions {
     /// Numero, importo e ritardo massimo delle scadenze in questa situazione.
     pub fn total(&self, state: DueState) -> (usize, Decimal, i64) {
-        self.dues.iter().filter(|d| d.state == state).fold((0, Decimal::ZERO, 0), |(n, t, g), d| (n + 1, t + d.due.residual(), g.max(d.days)))
+        self.dues.iter().filter(|d| d.state == state).fold((0, Decimal::ZERO, 0), |(n, t, g), d| (n + 1, t + d.due.residual_eur(), g.max(d.days)))
     }
 
     /// Quanto il cliente avrebbe già dovuto pagare: insoluti e scadenze passate, al netto

@@ -1,7 +1,7 @@
 //! Stampa tabellare generica (registri, elenchi): intestazione ripetuta su ogni pagina,
 //! colonne con larghezza relativa, pagine numerate.
 
-use crate::writer::{text_width, Align, Pdf, A4_H, A4_W};
+use crate::writer::{self, Align, Pdf, A4_H, A4_W};
 
 #[derive(Debug, Clone)]
 pub struct TableColumn {
@@ -44,18 +44,7 @@ const SIZE: f32 = 7.5;
 const ROW_H: f32 = 11.0;
 
 fn fit(s: &str, w: f32, bold: bool) -> String {
-    if text_width(s, SIZE, bold) <= w {
-        return s.to_string();
-    }
-    let mut out = String::new();
-    for c in s.chars() {
-        let next = format!("{}{}…", out, c);
-        if text_width(&next, SIZE, bold) > w {
-            break;
-        }
-        out.push(c);
-    }
-    format!("{}…", out.trim_end())
+    writer::fit(s, w, SIZE, bold)
 }
 
 pub fn render_table(doc: &TableDoc) -> Vec<u8> {

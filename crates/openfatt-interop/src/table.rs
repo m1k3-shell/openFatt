@@ -5,6 +5,7 @@
 use std::path::Path;
 
 use chrono::{Datelike, NaiveDate};
+use rust_decimal::Decimal;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum XValue {
@@ -83,6 +84,29 @@ pub fn export_table(path: &Path, sheet: &str, title: &str, columns: &[XColumn], 
     wb.save(path).map_err(|x| format!("Salvataggio di {} non riuscito: {}", path.display(), x))
 }
 
+/// Legge un foglio di calcolo (.xlsx, .xlsm, .xls, .ods) come testo: il foglio `prefer`, se
+/// c'è, altrimenti il primo. I numeri non perdono cifre; le date escono come AAAA-MM-GG.
+pub fn read_sheet(bytes: &[u8], prefer: &str) -> Result<Vec<Vec<String>>, String> {
+    use calamine::{open_workbook_auto_from_rs, Data, Reader};
+    let mut wb = open_workbook_auto_from_rs(std::io::Cursor::new(bytes)).map_err(|e| format!("File non leggibile: {}", e))?;
+    let names = wb.sheet_names().to_vec();
+    let sheet = names.iter().find(|n| n.eq_ignore_ascii_case(prefer)).or_else(|| names.first()).ok_or("Il file non contiene fogli")?.clone();
+    let range = wb.worksheet_range(&sheet).map_err(|e| format!("Foglio '{}': {}", sheet, e))?;
+    let cell = |c: &Data| match c {
+        Data::Empty | Data::Error(_) => String::new(),
+        Data::String(s) => s.clone(),
+        Data::Float(f) => Decimal::from_f64_retain(*f).map(|d| openfatt_core::money::round_dp(d, 6).normalize().to_string()).unwrap_or_default(),
+        Data::Int(i) => i.to_string(),
+        Data::Bool(b) => b.to_string(),
+        Data::DateTime(t) if t.is_datetime() => {
+            let (y, m, d, ..) = t.to_ymd_hms_milli();
+            format!("{:04}-{:02}-{:02}", y, m, d)
+        }
+        other => other.to_string(),
+    };
+    Ok(range.rows().map(|r| r.iter().map(cell).collect()).collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -111,5 +135,28 @@ mod tests {
         assert_eq!(r.get_value((4, 1)), Some(&Data::String("Città & Co.".into())));
         assert!(matches!(r.get_value((3, 0)), Some(Data::DateTime(_))));
         assert_eq!(r.get_value((5, 0)), Some(&Data::String("Totale".into())));
+        // lo stesso file rovinato in tanti modi: si legge o si rifiuta, senza bloccarsi
+        let good = std::fs::read(&p).unwrap();
+        assert_eq!(read_sheet(&good, "fatture").unwrap()[3][1], "Rossi S.p.A.");
+        let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut rnd = |m: usize| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x % m as u64) as usize
+        };
+        let mut refused = 0;
+        for i in 0..400 {
+            let mut b = good.clone();
+            for _ in 0..1 + i % 5 {
+                let at = rnd(b.len());
+                b[at] = if i % 2 == 0 { rnd(256) as u8 } else { 0xff };
+            }
+            if i % 7 == 0 {
+                b.truncate(rnd(b.len()));
+            }
+            refused += usize::from(read_sheet(&b, "fatture").is_err());
+        }
+        assert!(refused > 100, "{}", refused);
     }
 }

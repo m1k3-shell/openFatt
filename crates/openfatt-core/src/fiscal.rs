@@ -2,6 +2,16 @@
 //! Sono controlli di forma e di carattere di controllo: l'esistenza in Anagrafe
 //! Tributaria (errori SdI 00301/00305) si può verificare solo con i servizi dell'Agenzia.
 
+/// Partita IVA come va salvata: maiuscola, senza spazi e, se è italiana, senza "IT" davanti
+/// (lo scrivono così molti siti, ma nelle fatture elettroniche il paese è un dato a parte).
+pub fn tidy_vat(vat: &str) -> String {
+    let v = vat.trim().replace(' ', "").to_uppercase();
+    match v.strip_prefix("IT").filter(|n| n.len() == 11 && n.bytes().all(|b| b.is_ascii_digit())) {
+        Some(n) => n.to_string(),
+        None => v,
+    }
+}
+
 /// Partita IVA italiana: 11 cifre con carattere di controllo (algoritmo di Luhn modificato).
 pub fn partita_iva_valida(piva: &str) -> bool {
     let p = piva.trim();
@@ -134,6 +144,16 @@ mod tests {
         assert!(!partita_iva_valida("00000000000"));
         // Partita IVA dell'Agenzia delle Entrate
         assert!(partita_iva_valida("06363391001"));
+    }
+
+    #[test]
+    fn piva_da_salvare() {
+        assert_eq!(tidy_vat(" it 123 456 789 03 "), "12345678903");
+        assert_eq!(tidy_vat("12345678903"), "12345678903");
+        // estere, o non riconoscibili: restano com'erano
+        assert_eq!(tidy_vat("de123456789"), "DE123456789");
+        assert_eq!(tidy_vat("IT1234"), "IT1234");
+        assert_eq!(tidy_vat(""), "");
     }
 
     #[test]

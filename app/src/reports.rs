@@ -5,6 +5,7 @@ use std::path::Path;
 
 use chrono::NaiveDate;
 use openfatt_core::money::{fmt_it, fmt_it_trim};
+use openfatt_interop::csv::for_excel;
 use openfatt_interop::table::{export_table, XColumn, XValue};
 use openfatt_pdf::table::{render_table, TableColumn, TableDoc, TableRow};
 use openfatt_store::{Agent, CommissionRow, StatRow, Store};
@@ -107,7 +108,7 @@ pub fn inventory_valuation(store: &Store, year: i32) -> Result<(TableDoc, Vec<Ve
     items.sort_by(|a, b| a.0.cmp(&b.0));
     let total: Decimal = items.iter().map(|i| i.3 * i.4).sum();
     let mut rows: Vec<TableRow> = items.iter().map(|i| TableRow { cells: vec![i.0.clone(), i.1.clone(), i.2.clone(), fmt_it_trim(i.3, 0, 3), fmt_it(i.4, 4), fmt_it(i.3 * i.4, 2)], ..Default::default() }).collect();
-    rows.push(TableRow { cells: vec!["".into(), format!("Totale ({} articoli)", items.len()), "".into(), "".into(), "".into(), fmt_it(total, 2)], bold: true, shaded: true });
+    rows.push(TableRow { cells: vec!["".into(), format!("Totale ({})", openfatt_core::count(items.len(), "articolo", "articoli")), "".into(), "".into(), "".into(), fmt_it(total, 2)], bold: true, shaded: true });
     let doc = TableDoc {
         title: format!("Inventario delle merci al 31/12/{}", year),
         subtitle: vec![company_line(store), "Valorizzazione al costo di acquisto dell'anagrafica articoli".into()],
@@ -237,8 +238,8 @@ pub fn run_scheduled(store: &Store, today: chrono::NaiveDate) -> (Vec<String>, V
                 openfatt_store::ReportKind::Accountant => {
                     let a = dir.join(format!("prima_nota_{}.csv", tag));
                     let b = dir.join(format!("registri_iva_{}.csv", tag));
-                    std::fs::write(&a, store.ledger_export_csv(from, to).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-                    std::fs::write(&b, store.vat_export_csv(from, to).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+                    std::fs::write(&a, for_excel(&store.ledger_export_csv(from, to).map_err(|e| e.to_string())?)).map_err(|e| e.to_string())?;
+                    std::fs::write(&b, for_excel(&store.vat_export_csv(from, to).map_err(|e| e.to_string())?)).map_err(|e| e.to_string())?;
                     vec![a, b]
                 }
                 openfatt_store::ReportKind::SalesByCustomer | openfatt_store::ReportKind::SalesByProduct => {
@@ -261,7 +262,7 @@ pub fn run_scheduled(store: &Store, today: chrono::NaiveDate) -> (Vec<String>, V
                 },
                 openfatt_store::ReportKind::OpenDues => {
                     let p = dir.join(format!("scadenze_aperte_{}.csv", to.format("%Y%m%d")));
-                    std::fs::write(&p, store.open_dues_csv().map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+                    std::fs::write(&p, for_excel(&store.open_dues_csv().map_err(|e| e.to_string())?)).map_err(|e| e.to_string())?;
                     vec![p]
                 }
             })

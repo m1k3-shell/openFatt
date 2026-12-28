@@ -264,32 +264,8 @@ fn rows_to_counts(table: Vec<Vec<String>>) -> Result<ImportResult, String> {
 /// Legge un file compilato: Excel (.xlsx, .xlsm, .xls), OpenDocument (.ods) o CSV.
 pub fn import_counts(path: &Path) -> Result<ImportResult, String> {
     let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
-    let table: Vec<Vec<String>> = if ext == "csv" || ext == "txt" {
-        let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-        crate::csv::parse_csv(&openfatt_fatturapa::parse::decode_xml_bytes(&bytes))
-    } else {
-        use calamine::{open_workbook_auto, Data, Reader};
-        let mut wb = open_workbook_auto(path).map_err(|e| format!("File non leggibile: {}", e))?;
-        let names = wb.sheet_names().to_vec();
-        let sheet = names.iter().find(|n| n.eq_ignore_ascii_case("Inventario")).or_else(|| names.first()).ok_or("Il file non contiene fogli")?.clone();
-        let range = wb.worksheet_range(&sheet).map_err(|e| format!("Foglio '{}': {}", sheet, e))?;
-        range
-            .rows()
-            .map(|r| {
-                r.iter()
-                    .map(|c| match c {
-                        Data::Empty => String::new(),
-                        Data::String(s) => s.clone(),
-                        // i numeri si convertono senza perdere i decimali significativi
-                        Data::Float(f) => Decimal::from_f64_retain(*f).map(|d| openfatt_core::money::round_dp(d, 6).normalize().to_string()).unwrap_or_default(),
-                        Data::Int(i) => i.to_string(),
-                        Data::Bool(b) => b.to_string(),
-                        other => other.to_string(),
-                    })
-                    .collect()
-            })
-            .collect()
-    };
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    let table = if ext == "csv" || ext == "txt" { crate::csv::parse_csv(&crate::csv::decode(&bytes)) } else { crate::table::read_sheet(&bytes, "Inventario")? };
     rows_to_counts(table)
 }
 

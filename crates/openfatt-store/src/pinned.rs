@@ -1,7 +1,7 @@
 //! Note fissate: un avviso legato a un cliente, fornitore, articolo o documento che
 //! compare ogni volta che lo si apre, finché qualcuno non lo segna come visionato.
 
-use rusqlite::{params, OptionalExtension};
+use rusqlite::params;
 
 use crate::{now_sql, Result, Store, StoreError};
 
@@ -83,28 +83,34 @@ impl Store {
             }
             id
         };
-        self.audit("pinned_note", id, "save", &format!("{} {}", entity, entity_id))?;
+        self.audit("pinned_note", id, "save", &format!("{}: {}", self.owner_name(entity, entity_id), text.chars().take(120).collect::<String>()))?;
         Ok(id)
+    }
+
+    /// A chi è fissata una nota e come comincia, per il registro delle operazioni.
+    fn pinned_text(&self, id: i64) -> String {
+        let row = self.conn().query_row("SELECT entity, entity_id, text FROM pinned_notes WHERE id = ?1", [id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?)));
+        row.map(|(entity, owner, text)| format!("{}: {}", self.owner_name(&entity, owner), text.chars().take(120).collect::<String>())).unwrap_or_default()
     }
 
     /// «Ok, visionato»: la nota non compare più all'apertura, ma resta nell'elenco.
     pub fn acknowledge_pinned_note(&self, id: i64) -> Result<()> {
         self.conn().execute("UPDATE pinned_notes SET active = 0, seen_at = ?1, seen_by = ?2 WHERE id = ?3", params![now_sql(), self.current_user(), id])?;
-        self.audit("pinned_note", id, "seen", "")?;
+        self.audit("pinned_note", id, "seen", &self.pinned_text(id))?;
         Ok(())
     }
 
     /// Torna a far comparire una nota già visionata.
     pub fn reactivate_pinned_note(&self, id: i64) -> Result<()> {
         self.conn().execute("UPDATE pinned_notes SET active = 1, seen_at = '', seen_by = '' WHERE id = ?1", [id])?;
-        self.audit("pinned_note", id, "reactivate", "")?;
+        self.audit("pinned_note", id, "reactivate", &self.pinned_text(id))?;
         Ok(())
     }
 
     pub fn delete_pinned_note(&self, id: i64) -> Result<()> {
-        let what: Option<String> = self.conn().query_row("SELECT entity || ' ' || entity_id FROM pinned_notes WHERE id = ?1", [id], |r| r.get(0)).optional()?;
+        let what = self.pinned_text(id);
         self.conn().execute("DELETE FROM pinned_notes WHERE id = ?1", [id])?;
-        self.audit("pinned_note", id, "delete", &what.unwrap_or_default())?;
+        self.audit("pinned_note", id, "delete", &what)?;
         Ok(())
     }
 
@@ -154,14 +160,17 @@ mod tests {
         s.delete_pinned_note(n1).unwrap();
         assert_eq!(s.pinned_notes("party", c.id).unwrap().len(), 1);
 
-        // eliminando il soggetto e il documento spariscono anche le loro note
+        // eliminando il soggetto e il documento le loro note restano con loro nel cestino, e
+        // spariscono quando si svuota
         s.delete_party(c.id).unwrap();
-        assert!(s.pinned_notes("party", c.id).unwrap().is_empty());
+        assert_eq!(s.pinned_notes("party", c.id).unwrap().len(), 1);
         let mut d = Document::new(DocKind::Quote);
         d.lines.push(Default::default());
         let d = s.save_document(&d).unwrap();
         s.save_pinned_note(0, "document", d.id, "Attendere conferma del colore").unwrap();
         s.delete_document(d.id).unwrap();
-        assert!(s.pinned_notes("document", d.id).unwrap().is_empty());
+        assert_eq!(s.pinned_notes("document", d.id).unwrap().len(), 1);
+        assert_eq!(s.empty_trash().unwrap(), 2);
+        assert!(s.pinned_notes("document", d.id).unwrap().is_empty() && s.pinned_notes("party", c.id).unwrap().is_empty());
     }
 }

@@ -4,7 +4,9 @@
 pub mod barcode;
 pub mod freeform;
 pub mod labels;
+pub mod qr;
 pub mod receipt;
+pub mod statement;
 pub mod table;
 pub mod writer;
 
@@ -14,7 +16,7 @@ use openfatt_core::model::{Company, DocKind, Document, LineKind};
 use openfatt_core::money::{fmt_eur, fmt_it_trim};
 use rust_decimal::Decimal;
 
-use writer::{wrap, Align, Pdf, A4_H, A4_W};
+use writer::{fit, text_width, wrap, Align, Pdf, A4_H, A4_W};
 pub use writer::Image;
 
 /// Impaginazione del documento.
@@ -56,6 +58,11 @@ impl PrintStyle {
         let (r, g, b) = self.accent_f();
         (0.86 + r * 0.14, 0.86 + g * 0.14, 0.86 + b * 0.14)
     }
+    /// Colore del testo sopra il colore aziendale: bianco, o nero se il colore è chiaro.
+    fn on_accent(&self) -> (f32, f32, f32) {
+        let (r, g, b) = self.accent_f();
+        if 0.299 * r + 0.587 * g + 0.114 * b > 0.62 { (0.0, 0.0, 0.0) } else { (1.0, 1.0, 1.0) }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -69,6 +76,15 @@ pub struct PrintLine {
     pub total: String,
     pub vat: String,
     pub is_text: bool,
+}
+
+/// QR del bonifico stampato accanto alle scadenze.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PayQr {
+    /// Contenuto del codice (bonifico SEPA, EPC069-12).
+    pub payload: String,
+    /// Righe accanto al codice; la prima in grassetto.
+    pub lines: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -85,7 +101,9 @@ pub struct PrintDoc {
     /// aliquota/natura, imponibile, imposta, descrizione
     pub vat_rows: Vec<(String, String, String, String)>,
     pub totals: Vec<(String, String, bool)>,
+    /// data, modalità, importo
     pub payments: Vec<(String, String, String)>,
+    pub pay_qr: Option<PayQr>,
     pub notes: Vec<String>,
     pub footer: String,
     pub show_prices: bool,
@@ -94,75 +112,350 @@ pub struct PrintDoc {
 }
 
 const M: f32 = 36.0; // margine
+/// Fine dello spazio per il contenuto: sotto stanno "segue", piè di pagina e numero di pagina.
+const BOTTOM: f32 = A4_H - 70.0;
+/// Lato del QR del bonifico, zona di rispetto compresa (circa 3 cm: si legge dal telefono).
+const QR_SIDE: f32 = 84.0;
 
-struct Layout {
+/// Impaginazione comune: posizione corrente, cambio pagina, numerazione.
+pub(crate) struct Layout {
     pdf: Pdf,
     y: f32,
-    page: usize,
     style: PrintStyle,
     logo: Option<usize>,
+    /// Prima pagina del documento in corso.
+    first_page: usize,
+    /// "Fattura 12", accanto al numero di pagina.
+    name: String,
+    /// Titolo ripetuto in testa alle pagine successive.
+    heading: String,
+    footer: String,
 }
 
-const COLS: [(f32, Align); 8] = [
-    (M, Align::Left),          // codice
-    (M + 62.0, Align::Left),   // descrizione
-    (M + 330.0, Align::Right), // qta
-    (M + 336.0, Align::Left),  // um
-    (M + 412.0, Align::Right), // prezzo
-    (M + 448.0, Align::Right), // sconto
-    (M + 500.0, Align::Right), // importo
-    (A4_W - M, Align::Right),  // iva
-];
-
 impl Layout {
-    fn hidden(&self, i: usize, show_prices: bool) -> bool {
-        (!show_prices && (4..=7).contains(&i)) || (i == 0 && !self.style.show_codes) || (i == 5 && !self.style.show_discount) || (i == 7 && !self.style.show_vat)
+    fn new(title: &str) -> Layout {
+        Layout { pdf: Pdf::new(title), y: M + 10.0, style: PrintStyle::default(), logo: None, first_page: 0, name: String::new(), heading: String::new(), footer: String::new() }
     }
 
-    fn header_row(&mut self, show_prices: bool) {
-        let y = self.y;
-        let white = (1.0, 1.0, 1.0);
-        match self.style.template {
-            Template::Classic => self.pdf.rect(M, y - 10.0, A4_W - 2.0 * M, 14.0, Some(0.90), false),
-            Template::Modern => self.pdf.rect_rgb(M, y - 10.0, A4_W - 2.0 * M, 14.0, self.style.accent_f()),
-            Template::Essential => self.pdf.line(M, y + 4.0, A4_W - M, y + 4.0, 0.6),
-        }
-        let labels = ["Codice", "Descrizione", "Q.tà", "U.M.", "Prezzo", "Sc.%", "Importo", "IVA"];
-        for (i, l) in labels.iter().enumerate() {
-            if self.hidden(i, show_prices) {
-                continue;
-            }
-            let (x, a) = if i == 1 && !self.style.show_codes { (M + 4.0, Align::Left) } else { COLS[i] };
-            if self.style.template == Template::Modern {
-                self.pdf.text_rgb(x, y, 7.5, true, l, a, white);
-            } else {
-                self.pdf.text(x, y, 7.5, true, l, a);
-            }
-        }
-        self.y += 14.0;
-    }
-
-    /// Piè di pagina e numero della pagina.
-    fn page_footer(&mut self, doc: &PrintDoc) {
-        if !doc.footer.is_empty() {
-            self.pdf.text(A4_W / 2.0, A4_H - 28.0, 6.5, false, &doc.footer, Align::Center);
-        }
-        if self.style.page_numbers {
-            self.pdf.text(A4_W - M, A4_H - 18.0, 6.5, false, &format!("{} {} - pagina {}", doc.title, doc.number, self.page), Align::Right);
-        }
-    }
-
-    fn ensure(&mut self, h: f32, doc: &PrintDoc) {
-        if self.y + h > A4_H - 70.0 {
-            self.pdf.text(A4_W - M, A4_H - 40.0, 7.0, false, "segue", Align::Right);
-            self.page_footer(doc);
+    /// Comincia un documento; il primo usa la pagina già aperta.
+    fn begin(&mut self, first: bool, style: &PrintStyle, name: String, heading: String, footer: &str) {
+        if !first {
             self.pdf.new_page();
-            self.page += 1;
-            self.y = M + 12.0;
-            self.pdf.text(M, self.y, 9.0, true, &format!("{} n. {} del {} (segue)", doc.title, doc.number, doc.date), Align::Left);
-            self.y += 18.0;
-            self.header_row(doc.show_prices);
         }
+        self.y = M + 10.0;
+        self.style = style.clone();
+        self.logo = style.logo.as_ref().map(|img| self.pdf.add_image(img));
+        self.first_page = self.pdf.page_count() - 1;
+        self.name = name;
+        self.heading = heading;
+        self.footer = footer.to_string();
+    }
+
+    /// Passa alla pagina successiva se restano meno di `h` punti; vero se l'ha fatto.
+    fn ensure(&mut self, h: f32) -> bool {
+        if self.y + h <= BOTTOM {
+            return false;
+        }
+        self.pdf.text(A4_W - M, A4_H - 58.0, 7.0, false, "segue", Align::Right);
+        self.pdf.new_page();
+        self.y = M + 12.0;
+        self.pdf.text(M, self.y, 9.0, true, &fit(&self.heading, A4_W - 2.0 * M, 9.0, true), Align::Left);
+        self.y += 18.0;
+        true
+    }
+
+    /// Piè di pagina e "pagina 1 di 3" su tutte le pagine del documento.
+    fn end(&mut self) {
+        let last = self.pdf.page_count() - 1;
+        let pages = last - self.first_page + 1;
+        let footer: Vec<String> = if self.footer.trim().is_empty() { Vec::new() } else { wrap(self.footer.trim(), A4_W - 2.0 * M, 6.5, false).into_iter().take(3).collect() };
+        for page in self.first_page..=last {
+            let label = format!("{} - pagina {} di {}", self.name, page - self.first_page + 1, pages);
+            let numbers = self.style.page_numbers;
+            self.pdf.on_page(page, |pdf| {
+                for (i, line) in footer.iter().enumerate() {
+                    pdf.text(A4_W / 2.0, A4_H - 28.0 - (footer.len() - 1 - i) as f32 * 7.5, 6.5, false, line, Align::Center);
+                }
+                if numbers {
+                    pdf.text(A4_W - M, A4_H - 18.0, 6.5, false, &label, Align::Right);
+                }
+            });
+        }
+    }
+
+    /// Fascia di intestazione di una tabella, secondo il modello scelto. `main` per la tabella
+    /// principale (colore pieno nel modello moderno).
+    fn band(&mut self, x: f32, w: f32, main: bool) {
+        let y = self.y;
+        match (self.style.template, main) {
+            (Template::Classic, _) => self.pdf.rect(x, y - 10.0, w, 14.0, Some(0.90), false),
+            (Template::Modern, true) => self.pdf.rect_rgb(x, y - 10.0, w, 14.0, self.style.accent_f()),
+            (Template::Modern, false) => self.pdf.rect_rgb(x, y - 10.0, w, 14.0, self.style.accent_light()),
+            (Template::Essential, _) => self.pdf.line(x, y + 4.0, x + w, y + 4.0, 0.6),
+        }
+    }
+
+    /// Riga sottile fra due voci di una tabella.
+    fn rule(&mut self, y: f32) {
+        self.pdf.line_rgb(M, y, A4_W - M, y, 0.4, (0.75, 0.75, 0.75));
+    }
+
+    /// Testo sulla fascia di una tabella principale.
+    fn band_text(&mut self, x: f32, s: &str, align: Align) {
+        if self.style.template == Template::Modern {
+            self.pdf.text_rgb(x, self.y, 7.5, true, s, align, self.style.on_accent());
+        } else {
+            self.pdf.text(x, self.y, 7.5, true, s, align);
+        }
+    }
+
+    /// Voci e importi in fondo a destra; l'ultima di solito è il totale in evidenza.
+    fn amounts(&mut self, rows: &[(String, String, bool)], top: f32) -> f32 {
+        let x = A4_W - M - 190.0;
+        // dentro la fascia colorata il totale non tocca il bordo, e gli altri importi gli stanno
+        // in colonna
+        let edge = A4_W - M - if self.style.template == Template::Essential { 0.0 } else { 4.0 };
+        let mut y = top;
+        for (k, v, strong) in rows {
+            if *strong {
+                y += 4.0;
+                match self.style.template {
+                    Template::Classic => self.pdf.rect(x - 4.0, y - 10.0, 194.0, 15.0, Some(0.85), false),
+                    Template::Modern => self.pdf.rect_rgb(x - 4.0, y - 10.0, 194.0, 15.0, self.style.accent_f()),
+                    Template::Essential => self.pdf.line(x - 4.0, y - 11.0, A4_W - M, y - 11.0, 0.8),
+                }
+            }
+            let size = if *strong { 10.0 } else { 8.5 };
+            let label = fit(k, edge - x - 6.0 - text_width(v, size, *strong), if *strong { 9.5 } else { 8.0 }, *strong);
+            if *strong && self.style.template == Template::Modern {
+                let ink = self.style.on_accent();
+                self.pdf.text_rgb(x, y, 9.5, true, &label, Align::Left, ink);
+                self.pdf.text_rgb(edge, y, 10.0, true, v, Align::Right, ink);
+            } else {
+                self.pdf.text(x, y, if *strong { 9.5 } else { 8.0 }, *strong, &label, Align::Left);
+                self.pdf.text(edge, y, size, *strong, v, Align::Right);
+            }
+            y += if *strong { 16.0 } else { 11.0 };
+        }
+        y
+    }
+
+    /// QR del bonifico in alto a destra di un blocco che comincia in `top`, con le sue righe.
+    fn pay_box(&mut self, code: &qr::Qr, lines: &[String], top: f32) {
+        let x = A4_W - M - QR_SIDE;
+        code.draw(&mut self.pdf, x, top, QR_SIDE);
+        let (tx, tw) = (x - 128.0, 126.0);
+        let mut y = top + 16.0;
+        for (i, s) in lines.iter().enumerate() {
+            let (size, bold) = if i == 0 { (8.0, true) } else { (7.0, false) };
+            for part in wrap(s, tw, size, bold) {
+                self.pdf.text(tx, y, size, bold, &part, Align::Left);
+                y += if i == 0 { 10.0 } else { 8.5 };
+            }
+        }
+    }
+
+    fn notes(&mut self, notes: &[String]) {
+        for n in notes {
+            for p in wrap(n, A4_W - 2.0 * M, 8.0, false) {
+                self.ensure(10.0);
+                self.pdf.text(M, self.y, 8.0, false, &p, Align::Left);
+                self.y += 10.0;
+            }
+            self.y += 4.0;
+        }
+    }
+}
+
+/// Testata di un documento: azienda, titolo, destinatario, informazioni.
+pub(crate) struct Head<'a> {
+    pub title: &'a str,
+    pub subtitle: String,
+    pub issuer: &'a [String],
+    pub watermark: Option<&'a str>,
+    pub recipient_title: &'a str,
+    pub recipient: &'a [String],
+    pub destination: &'a [String],
+    pub info: &'a [(String, String)],
+}
+
+/// Larghezza dei valori accanto al riquadro del destinatario.
+const INFO_W: f32 = A4_W / 2.0 + 10.0 - M - 84.0;
+/// Righe di riferimenti (pagamento, ordini, DDT) che stanno in testata.
+const INFO_ROWS: usize = 24;
+
+/// Riferimenti da scrivere in testata e quelli di troppo (una differita con decine di DDT), che
+/// continuano fra le note: lì c'è il salto pagina.
+fn head_info(info: &[(String, String)]) -> (Vec<(String, String)>, Vec<String>) {
+    let mut used = 0;
+    let mut shown: Vec<(String, String)> = Vec::new();
+    let mut rest: Vec<(String, Vec<&str>)> = Vec::new();
+    for (k, v) in info {
+        used += wrap(v, INFO_W, 8.0, false).len();
+        if used <= INFO_ROWS {
+            shown.push((k.clone(), v.clone()));
+        } else {
+            match rest.iter_mut().find(|(r, _)| r == k) {
+                Some((_, l)) => l.push(v),
+                None => rest.push((k.clone(), vec![v])),
+            }
+        }
+    }
+    (shown, rest.into_iter().map(|(k, l)| format!("{}: {}", k, l.join("; "))).collect())
+}
+
+fn letterhead(l: &mut Layout, h: &Head) {
+    let room = A4_W - 2.0 * M;
+    // logo sopra i dati dell'emittente
+    if let (Some(idx), Some(img)) = (l.logo, l.style.logo.as_ref()) {
+        let ratio = img.width as f32 / img.height.max(1) as f32;
+        let (mw, mh) = (170.0_f32, 52.0_f32);
+        let (w, h) = if mw / ratio <= mh { (mw, mw / ratio) } else { (mh * ratio, mh) };
+        l.pdf.image(idx, M, M - 6.0, w, h);
+        l.y = M - 6.0 + h + 14.0;
+    }
+
+    // titolo del documento a destra: se è lungo si rimpicciolisce
+    let modern = l.style.template == Template::Modern;
+    let title = h.title.to_uppercase();
+    let mut size = if modern { 17.0 } else { 15.0 };
+    while size > 10.0 && text_width(&title, size, true) > room * 0.6 {
+        size -= 0.5;
+    }
+    let title = fit(&title, room * 0.6, size, true);
+    let marks: Vec<String> = h.watermark.map(|w| wrap(w, room * 0.6, 9.0, true)).unwrap_or_default();
+    let right = marks.iter().map(|w| text_width(w, 9.0, true)).chain([text_width(&title, size, true), text_width(&h.subtitle, 10.0, false)]).fold(0.0, f32::max);
+    let tx = A4_W - M;
+    if modern {
+        l.pdf.text_rgb(tx, M + 10.0, size, true, &title, Align::Right, l.style.accent_f());
+    } else {
+        l.pdf.text(tx, M + 10.0, size, true, &title, Align::Right);
+    }
+    l.pdf.text(tx, M + 28.0, 10.0, false, &h.subtitle, Align::Right);
+    let mut title_bottom = M + 34.0;
+    for (i, w) in marks.iter().enumerate() {
+        l.pdf.text(tx, M + 42.0 + i as f32 * 10.0, 9.0, true, w, Align::Right);
+        title_bottom = M + 48.0 + i as f32 * 10.0;
+    }
+
+    // intestazione emittente: accanto al titolo la riga è più corta
+    for (i, s) in h.issuer.iter().enumerate() {
+        let (size, bold, step) = if i == 0 { (13.0, true, 15.0) } else { (8.0, false, 10.0) };
+        let width = if l.y - size < title_bottom { (room - right - 14.0).max(150.0) } else { room };
+        for part in wrap(s, width, size, bold) {
+            l.pdf.text(M, l.y, size, bold, &part, Align::Left);
+            l.y += step;
+        }
+    }
+    let top = l.y.max(M + 58.0).max(title_bottom + 4.0);
+
+    // riquadro destinatario
+    let box_x = A4_W / 2.0 + 10.0;
+    let box_w = A4_W - M - box_x;
+    let mut by = top + 6.0;
+    let boxed = |l: &mut Layout, by: f32, title: &str, lines: &[String], strong: bool| -> f32 {
+        let mut parts: Vec<(String, f32, bool)> = Vec::new();
+        for (i, s) in lines.iter().enumerate() {
+            let (size, bold) = if i == 0 && strong { (9.5, true) } else { (8.5, false) };
+            parts.extend(wrap(s, box_w - 12.0, size, bold).into_iter().map(|p| (p, size, bold)));
+        }
+        let h = 19.0 + 10.0 * parts.len() as f32;
+        l.pdf.rect(box_x, by, box_w, h, None, true);
+        l.pdf.text(box_x + 6.0, by + 11.0, 7.0, true, title, Align::Left);
+        let mut y = by + 22.0;
+        for (p, size, bold) in &parts {
+            l.pdf.text(box_x + 6.0, y, *size, *bold, p, Align::Left);
+            y += 10.0;
+        }
+        by + h + 6.0
+    };
+    if !h.recipient.is_empty() {
+        by = boxed(l, by, h.recipient_title, h.recipient, true);
+    }
+    if !h.destination.is_empty() {
+        by = boxed(l, by, "DESTINAZIONE", h.destination, false);
+    }
+    // informazioni a sinistra (pagamento, riferimenti...)
+    let mut iy = top + 14.0;
+    for (k, v) in h.info {
+        l.pdf.text(M, iy, 7.0, true, k, Align::Left);
+        for (j, part) in wrap(v, INFO_W, 8.0, false).iter().enumerate() {
+            if j > 0 {
+                iy += 9.5;
+            }
+            l.pdf.text(M + 78.0, iy, 8.0, false, part, Align::Left);
+        }
+        iy += 11.0;
+    }
+    l.y = by.max(iy) + 10.0;
+}
+
+/// Colonne delle righe del documento. Le posizioni sono quelle solite finché il contenuto ci
+/// sta; con importi o codici lunghi le colonne si allargano a spese della descrizione.
+struct LineCols {
+    desc: f32,
+    desc_w: f32,
+    code: f32,
+    /// Bordo destro della quantità e bordo sinistro dell'unità di misura.
+    qty: f32,
+    unit: f32,
+    unit_w: f32,
+    price: f32,
+    discount: f32,
+    total: f32,
+    vat: f32,
+    codes: bool,
+    prices: bool,
+}
+
+impl LineCols {
+    fn new(style: &PrintStyle, doc: &PrintDoc) -> LineCols {
+        let widest = |label: &str, size: f32, cell: fn(&PrintLine) -> &str| doc.lines.iter().filter(|l| !l.is_text).map(|l| text_width(cell(l), size, false)).fold(text_width(label, 7.5, true), f32::max);
+        // sulla fascia dell'intestazione il testo sta un poco dentro
+        let pad = if style.template == Template::Essential { 0.0 } else { 3.0 };
+        let edge = A4_W - M - pad;
+        let unit_w = widest("U.M.", 7.5, |l| &l.unit).min(42.0);
+        let (mut price, mut discount, total, unit);
+        if doc.show_prices {
+            total = if style.show_vat { edge - widest("IVA", 7.5, |l| &l.vat).max(15.0) - 8.0 } else { edge };
+            // la riga di subtotale ha solo l'importo
+            discount = total - widest("Importo", 8.0, |l| &l.total) - 8.0;
+            price = discount;
+            if style.show_discount {
+                discount = discount.min(total - 52.0);
+                price = (discount - widest("Sc.%", 7.5, |l| &l.discount) - 8.0).min(discount - 36.0);
+            }
+            unit = (M + 336.0).min(price - widest("Prezzo", 8.0, |l| &l.price) - 8.0 - unit_w);
+        } else {
+            // senza prezzi la quantità sta in fondo a destra e la descrizione usa tutto il foglio
+            (price, discount, total) = (edge, edge, edge);
+            unit = edge - unit_w.max(30.0);
+        }
+        let qty = unit - 6.0;
+        let desc = if style.show_codes { M + 62.0 } else { M + pad };
+        LineCols { code: M + pad, vat: edge, desc, desc_w: (qty - widest("Q.tà", 8.0, |l| &l.qty) - 8.0 - desc).max(100.0), qty, unit, unit_w, price, discount, total, codes: style.show_codes, prices: doc.show_prices }
+    }
+
+    fn header(&self, l: &mut Layout) {
+        l.band(M, A4_W - 2.0 * M, true);
+        let mut cols = vec![(self.desc, "Descrizione", Align::Left), (self.qty, "Q.tà", Align::Right), (self.unit, "U.M.", Align::Left)];
+        if self.codes {
+            cols.push((self.code, "Codice", Align::Left));
+        }
+        if self.prices {
+            cols.push((self.price, "Prezzo", Align::Right));
+            cols.push((self.total, "Importo", Align::Right));
+            if l.style.show_discount {
+                cols.push((self.discount, "Sc.%", Align::Right));
+            }
+            if l.style.show_vat {
+                cols.push((self.vat, "IVA", Align::Right));
+            }
+        }
+        for (x, label, align) in cols {
+            l.band_text(x, label, align);
+        }
+        l.y += 14.0;
     }
 }
 
@@ -177,200 +470,139 @@ pub fn render_many(docs: &[PrintDoc]) -> Vec<u8> {
         [d] => format!("{} {}", d.title, d.number),
         _ => format!("{} documenti", docs.len()),
     };
-    let mut l = Layout { pdf: Pdf::new(&title), y: M + 10.0, page: 1, style: PrintStyle::default(), logo: None };
+    let mut l = Layout::new(&title);
     for (i, d) in docs.iter().enumerate() {
-        if i > 0 {
-            l.pdf.new_page();
-        }
-        l.y = M + 10.0;
-        l.page = 1;
-        l.style = d.style.clone();
-        l.logo = d.style.logo.as_ref().map(|img| l.pdf.add_image(img));
+        l.begin(i == 0, &d.style, format!("{} {}", d.title, d.number), format!("{} n. {} del {} (segue)", d.title, d.number, d.date), &d.footer);
         draw_doc(&mut l, d);
+        l.end();
     }
     l.pdf.finish()
 }
 
 fn draw_doc(l: &mut Layout, doc: &PrintDoc) {
-    // logo sopra i dati dell'emittente
-    if let (Some(idx), Some(img)) = (l.logo, doc.style.logo.as_ref()) {
-        let ratio = img.width as f32 / img.height.max(1) as f32;
-        let (mw, mh) = (170.0_f32, 52.0_f32);
-        let (w, h) = if mw / ratio <= mh { (mw, mw / ratio) } else { (mh * ratio, mh) };
-        l.pdf.image(idx, M, M - 6.0, w, h);
-        l.y = M - 6.0 + h + 14.0;
-    }
-
-    // intestazione emittente
-    for (i, s) in doc.issuer.iter().enumerate() {
-        let (size, bold) = if i == 0 { (13.0, true) } else { (8.0, false) };
-        l.pdf.text(M, l.y, size, bold, s, Align::Left);
-        l.y += if i == 0 { 15.0 } else { 10.0 };
-    }
-    let header_bottom = l.y;
-
-    // titolo documento a destra
-    let tx = A4_W - M;
-    match l.style.template {
-        Template::Modern => l.pdf.text_rgb(tx, M + 10.0, 17.0, true, &doc.title.to_uppercase(), Align::Right, l.style.accent_f()),
-        _ => l.pdf.text(tx, M + 10.0, 15.0, true, &doc.title.to_uppercase(), Align::Right),
-    }
-    l.pdf.text(tx, M + 28.0, 10.0, false, &format!("N. {}   del {}", doc.number, doc.date), Align::Right);
-    if let Some(w) = &doc.watermark {
-        l.pdf.text(tx, M + 42.0, 9.0, true, w, Align::Right);
-    }
-
-    // riquadro destinatario
-    let box_x = A4_W / 2.0 + 10.0;
-    let box_w = A4_W - M - box_x;
-    let mut by = header_bottom.max(M + 58.0) + 6.0;
-    let rec_h = 16.0 + 10.0 * doc.recipient.len() as f32;
-    l.pdf.rect(box_x, by, box_w, rec_h, None, true);
-    l.pdf.text(box_x + 6.0, by + 11.0, 7.0, true, &doc.recipient_title, Align::Left);
-    let mut ry = by + 22.0;
-    for (i, s) in doc.recipient.iter().enumerate() {
-        l.pdf.text(box_x + 6.0, ry, if i == 0 { 9.5 } else { 8.5 }, i == 0, s, Align::Left);
-        ry += 10.0;
-    }
-    by += rec_h + 6.0;
-    if !doc.destination.is_empty() {
-        let h = 14.0 + 10.0 * doc.destination.len() as f32;
-        l.pdf.rect(box_x, by, box_w, h, None, true);
-        l.pdf.text(box_x + 6.0, by + 10.0, 7.0, true, "DESTINAZIONE", Align::Left);
-        let mut dy = by + 20.0;
-        for s in &doc.destination {
-            l.pdf.text(box_x + 6.0, dy, 8.5, false, s, Align::Left);
-            dy += 10.0;
-        }
-        by += h + 6.0;
-    }
-    // informazioni a sinistra (pagamento, riferimenti...)
-    let mut iy = header_bottom.max(M + 58.0) + 14.0;
-    for (k, v) in &doc.info {
-        l.pdf.text(M, iy, 7.0, true, k, Align::Left);
-        for (j, part) in wrap(v, box_x - M - 80.0, 8.0, false).iter().enumerate() {
-            l.pdf.text(M + 78.0, iy + j as f32 * 9.5, 8.0, false, part, Align::Left);
-            if j > 0 {
-                iy += 9.5;
-            }
-        }
-        iy += 11.0;
-    }
-    l.y = by.max(iy) + 10.0;
+    let (info, more) = head_info(&doc.info);
+    letterhead(
+        l,
+        &Head {
+            title: &doc.title,
+            subtitle: format!("N. {}   del {}", doc.number, doc.date),
+            issuer: &doc.issuer,
+            watermark: doc.watermark.as_deref(),
+            recipient_title: &doc.recipient_title,
+            recipient: &doc.recipient,
+            destination: &doc.destination,
+            info: &info,
+        },
+    );
 
     // righe
-    l.header_row(doc.show_prices);
-    let codes = l.style.show_codes;
-    let desc_x = if codes { COLS[1].0 } else { M + 4.0 };
-    let desc_w = if codes { 260.0 } else { 260.0 + COLS[1].0 - M - 4.0 };
+    let cols = LineCols::new(&l.style, doc);
+    cols.header(l);
     for line in &doc.lines {
-        let parts = wrap(&line.description, desc_w, 8.0, line.is_text);
-        let h = 10.0 * parts.len() as f32 + 2.0;
-        l.ensure(h, doc);
-        let y = l.y;
+        // le righe di solo testo non hanno importi: possono arrivare al margine
+        let width = if line.is_text { A4_W - M - cols.desc } else { cols.desc_w };
+        let parts = wrap(&line.description, width, 8.0, line.is_text);
+        let codes = if cols.codes && !line.is_text { wrap(&line.code, cols.desc - cols.code - 4.0, 7.5, false) } else { Vec::new() };
+        let count = parts.len().max(codes.len());
+        let h = 10.0 * count as f32 + 3.0;
+        // una riga resta intera, se sta in una pagina
+        if l.ensure(if h <= 400.0 { h } else { 40.0 }) {
+            cols.header(l);
+        }
         if !line.is_text {
-            if codes {
-                l.pdf.text(COLS[0].0, y, 7.5, false, &line.code, Align::Left);
-            }
-            l.pdf.text(COLS[2].0, y, 8.0, false, &line.qty, Align::Right);
-            l.pdf.text(COLS[3].0, y, 7.5, false, &line.unit, Align::Left);
+            let y = l.y;
+            l.pdf.text(cols.qty, y, 8.0, false, &line.qty, Align::Right);
+            l.pdf.text(cols.unit, y, 7.5, false, &fit(&line.unit, cols.unit_w, 7.5, false), Align::Left);
             if doc.show_prices {
-                l.pdf.text(COLS[4].0, y, 8.0, false, &line.price, Align::Right);
+                l.pdf.text(cols.price, y, 8.0, false, &line.price, Align::Right);
                 if l.style.show_discount {
-                    l.pdf.text(COLS[5].0, y, 7.5, false, &line.discount, Align::Right);
+                    l.pdf.text(cols.discount, y, 7.5, false, &line.discount, Align::Right);
                 }
-                l.pdf.text(COLS[6].0, y, 8.0, false, &line.total, Align::Right);
+                l.pdf.text(cols.total, y, 8.0, false, &line.total, Align::Right);
                 if l.style.show_vat {
-                    l.pdf.text(COLS[7].0, y, 7.5, false, &line.vat, Align::Right);
+                    l.pdf.text(cols.vat, y, 7.5, false, &line.vat, Align::Right);
                 }
             }
         }
-        for (j, p) in parts.iter().enumerate() {
-            l.pdf.text(desc_x, y + j as f32 * 10.0, 8.0, line.is_text, p, Align::Left);
+        for j in 0..count {
+            if l.ensure(10.0) {
+                cols.header(l);
+            }
+            if let Some(c) = codes.get(j) {
+                l.pdf.text(cols.code, l.y, 7.5, false, c, Align::Left);
+            }
+            if let Some(p) = parts.get(j) {
+                l.pdf.text(cols.desc, l.y, 8.0, line.is_text, p, Align::Left);
+            }
+            l.y += 10.0;
         }
-        l.y += h;
-        l.pdf.line(M, l.y - 7.0, A4_W - M, l.y - 7.0, 0.2);
+        l.y += 3.0;
+        l.rule(l.y - 8.8);
     }
     l.y += 8.0;
 
     // riepilogo IVA e totali
     if doc.show_prices {
-        let block_h = 24.0 + 11.0 * doc.vat_rows.len().max(doc.totals.len()) as f32;
-        l.ensure(block_h + 10.0, doc);
+        let note_x = M + 218.0;
+        let notes: Vec<Vec<String>> = doc.vat_rows.iter().map(|(_, _, _, d)| if d.trim().is_empty() { Vec::new() } else { wrap(d, A4_W - M - 204.0 - note_x, 6.5, false) }).collect();
+        let row_h = |n: &Vec<String>| (n.len() as f32 * 7.5 + 3.5).max(11.0);
+        let vat_h: f32 = notes.iter().map(row_h).sum();
+        let tot_h: f32 = doc.totals.iter().map(|t| if t.2 { 20.0 } else { 11.0 }).sum();
+        l.ensure(vat_h.max(tot_h) + 24.0);
         let top = l.y;
-        match l.style.template {
-            Template::Classic => l.pdf.rect(M, top - 10.0, 300.0, 14.0, Some(0.90), false),
-            Template::Modern => l.pdf.rect_rgb(M, top - 10.0, 300.0, 14.0, l.style.accent_light()),
-            Template::Essential => l.pdf.line(M, top + 4.0, M + 300.0, top + 4.0, 0.6),
+        if !doc.vat_rows.is_empty() {
+            l.band(M, 300.0, false);
+            l.pdf.text(M + 4.0, top, 7.5, true, "Aliquota", Align::Left);
+            l.pdf.text(M + 150.0, top, 7.5, true, "Imponibile", Align::Right);
+            l.pdf.text(M + 210.0, top, 7.5, true, "Imposta", Align::Right);
+            l.pdf.text(note_x, top, 7.5, true, "Note", Align::Left);
         }
-        l.pdf.text(M + 4.0, top, 7.5, true, "Aliquota", Align::Left);
-        l.pdf.text(M + 150.0, top, 7.5, true, "Imponibile", Align::Right);
-        l.pdf.text(M + 210.0, top, 7.5, true, "Imposta", Align::Right);
-        l.pdf.text(M + 218.0, top, 7.5, true, "Note", Align::Left);
         let mut vy = top + 13.0;
-        for (a, imp, iva, d) in &doc.vat_rows {
-            l.pdf.text(M + 4.0, vy, 8.0, false, a, Align::Left);
+        for ((a, imp, iva, _), note) in doc.vat_rows.iter().zip(&notes) {
+            l.pdf.text(M + 4.0, vy, 8.0, false, &fit(a, 140.0 - text_width(imp, 8.0, false), 8.0, false), Align::Left);
             l.pdf.text(M + 150.0, vy, 8.0, false, imp, Align::Right);
             l.pdf.text(M + 210.0, vy, 8.0, false, iva, Align::Right);
-            let short: String = d.chars().take(30).collect();
-            l.pdf.text(M + 218.0, vy, 6.5, false, &short, Align::Left);
-            vy += 11.0;
+            for (j, p) in note.iter().enumerate() {
+                l.pdf.text(note_x, vy + j as f32 * 7.5, 6.5, false, p, Align::Left);
+            }
+            vy += row_h(note);
         }
-        let tx0 = A4_W - M - 190.0;
-        let mut ty = top;
-        for (k, v, strong) in &doc.totals {
-            if *strong {
-                ty += 4.0;
-            }
-            let modern = *strong && l.style.template == Template::Modern;
-            if *strong {
-                match l.style.template {
-                    Template::Classic => l.pdf.rect(tx0 - 4.0, ty - 10.0, 194.0, 15.0, Some(0.85), false),
-                    Template::Modern => l.pdf.rect_rgb(tx0 - 4.0, ty - 10.0, 194.0, 15.0, l.style.accent_f()),
-                    Template::Essential => l.pdf.line(tx0 - 4.0, ty - 11.0, A4_W - M, ty - 11.0, 0.8),
-                }
-            }
-            if modern {
-                l.pdf.text_rgb(tx0, ty, 9.5, true, k, Align::Left, (1.0, 1.0, 1.0));
-                l.pdf.text_rgb(A4_W - M - 3.0, ty, 10.0, true, v, Align::Right, (1.0, 1.0, 1.0));
-            } else {
-                l.pdf.text(tx0, ty, if *strong { 9.5 } else { 8.0 }, *strong, k, Align::Left);
-                l.pdf.text(A4_W - M, ty, if *strong { 10.0 } else { 8.5 }, *strong, v, Align::Right);
-            }
-            ty += if *strong { 16.0 } else { 11.0 };
-        }
+        let ty = l.amounts(&doc.totals, top);
         l.y = vy.max(ty) + 10.0;
     }
 
-    // scadenze
-    if !doc.payments.is_empty() {
-        l.ensure(20.0 + 10.0 * doc.payments.len() as f32, doc);
-        l.pdf.text(M, l.y, 8.0, true, "SCADENZE", Align::Left);
-        l.y += 11.0;
+    // scadenze, con il QR del bonifico accanto
+    let code = doc.pay_qr.as_ref().and_then(|q| Some((qr::encode(q.payload.as_bytes())?, &q.lines)));
+    if !doc.payments.is_empty() || code.is_some() {
+        let list = 20.0 + 10.0 * doc.payments.len() as f32;
+        l.ensure(list.min(400.0).max(if code.is_some() { QR_SIDE + 4.0 } else { 0.0 }));
+        let (top, page) = (l.y, l.pdf.page_count());
+        if let Some((code, lines)) = &code {
+            l.pay_box(code, lines, top - 12.0);
+        }
+        if !doc.payments.is_empty() {
+            l.pdf.text(M, l.y, 8.0, true, "SCADENZE", Align::Left);
+            l.y += 11.0;
+        }
         for (data, mode, amount) in &doc.payments {
+            l.ensure(10.0);
             l.pdf.text(M, l.y, 8.0, false, data, Align::Left);
-            l.pdf.text(M + 70.0, l.y, 8.0, false, mode, Align::Left);
-            l.pdf.text(M + 300.0, l.y, 8.0, false, amount, Align::Right);
+            l.pdf.text(M + 70.0, l.y, 8.0, false, &fit(mode, 212.0 - text_width(amount, 8.0, false), 8.0, false), Align::Left);
+            l.pdf.text(M + 290.0, l.y, 8.0, false, amount, Align::Right);
             l.y += 10.0;
         }
         l.y += 6.0;
-    }
-
-    // note
-    for n in &doc.notes {
-        for p in wrap(n, A4_W - 2.0 * M, 8.0, false) {
-            l.ensure(10.0, doc);
-            l.pdf.text(M, l.y, 8.0, false, &p, Align::Left);
-            l.y += 10.0;
+        if code.is_some() && l.pdf.page_count() == page {
+            l.y = l.y.max(top + QR_SIDE - 2.0);
         }
-        l.y += 4.0;
     }
 
-    // piè di pagina dell'ultima pagina (le precedenti lo ricevono al cambio pagina)
-    l.page_footer(doc);
+    l.notes(&more);
+    l.notes(&doc.notes);
 }
 
-fn company_lines(c: &Company) -> Vec<String> {
+/// Dati dell'azienda per l'intestazione delle stampe.
+pub fn company_lines(c: &Company) -> Vec<String> {
     let mut v = vec![c.display_name()];
     let mut addr = c.address.clone();
     if !c.civic.is_empty() {
@@ -413,16 +645,23 @@ fn company_lines(c: &Company) -> Vec<String> {
     v
 }
 
+/// Nome, indirizzo e codici fiscali di un cliente o fornitore, come si stampano nel riquadro.
+pub fn party_lines(p: &openfatt_core::model::Party) -> Vec<String> {
+    let mut v = vec![p.display_name(), p.full_address(), p.city_line()];
+    if !p.vat_number.is_empty() {
+        v.push(format!("P.IVA {}{}", if p.vat_country == "IT" || p.vat_country.is_empty() { "" } else { &p.vat_country }, p.vat_number));
+    }
+    if !p.tax_code.is_empty() && p.tax_code != p.vat_number {
+        v.push(format!("C.F. {}", p.tax_code));
+    }
+    v.retain(|s| !s.trim().is_empty());
+    v
+}
+
 /// Prepara la stampa di un documento del gestionale.
 pub fn from_document(company: &Company, doc: &Document, totals: &Totals) -> PrintDoc {
     let p = &doc.party;
-    let mut recipient = vec![p.display_name(), p.full_address(), p.city_line()];
-    if !p.vat_number.is_empty() {
-        recipient.push(format!("P.IVA {}{}", if p.vat_country == "IT" || p.vat_country.is_empty() { "" } else { &p.vat_country }, p.vat_number));
-    }
-    if !p.tax_code.is_empty() && p.tax_code != p.vat_number {
-        recipient.push(format!("C.F. {}", p.tax_code));
-    }
+    let mut recipient = party_lines(p);
     if doc.kind.is_fiscal() {
         if !p.sdi_code.is_empty() {
             recipient.push(format!("Codice destinatario {}", p.sdi_code));
@@ -434,7 +673,9 @@ pub fn from_document(company: &Company, doc: &Document, totals: &Totals) -> Prin
 
     let mut info = Vec::new();
     if let Some(pay) = &doc.payment {
-        info.push(("Pagamento".to_string(), format!("{} ({})", pay.name, describe_installments(pay))));
+        let terms = describe_installments(pay);
+        let known = pay.name.to_lowercase().contains(&terms.to_lowercase());
+        info.push(("Pagamento".to_string(), if known { pay.name.clone() } else { format!("{} ({})", pay.name, terms) }));
         if pay.show_iban && !company.iban.is_empty() {
             info.push(("IBAN".to_string(), format!("{} {}", company.iban, company.bank_name).trim().to_string()));
         }
@@ -457,8 +698,9 @@ pub fn from_document(company: &Company, doc: &Document, totals: &Totals) -> Prin
         }
         info.push((kind.to_string(), s));
     }
-    if !doc.external_number.is_empty() {
-        info.push(("Doc. fornitore".into(), doc.external_number.clone()));
+    // in una fattura emessa con un altro programma quel campo è il suo stesso numero
+    if !doc.external_number.is_empty() && doc.external_number.trim() != doc.number_label() {
+        info.push((if doc.kind == DocKind::RetailSale { "Scontrino" } else { "Doc. fornitore" }.into(), doc.external_number.clone()));
     }
     if doc.kind == DocKind::StockTransfer {
         info.push(("Da magazzino".into(), if doc.warehouse.is_empty() { "predefinito".into() } else { doc.warehouse.clone() }));
@@ -552,11 +794,11 @@ pub fn from_document(company: &Company, doc: &Document, totals: &Totals) -> Prin
 
     let mut tot = vec![("Imponibile".to_string(), fmt_eur(totals.taxable), false), ("IVA".to_string(), fmt_eur(totals.tax), false)];
     if let Some(pf) = &totals.pension_fund {
-        tot.insert(0, (format!("Contributo {} {}%", pf.kind, fmt_it_trim(pf.rate, 0, 2)), fmt_eur(pf.amount), false));
+        tot.insert(0, (format!("{} {}%", codes::pension_name(&pf.kind), fmt_it_trim(pf.rate, 0, 2)), fmt_eur(pf.amount), false));
     }
     tot.push(("Totale documento".to_string(), format!("{} {}", cur, fmt_eur(totals.total)), true));
     for w in &totals.withholdings {
-        tot.push((format!("Ritenuta {} {}%", w.kind, fmt_it_trim(w.rate, 0, 2)), format!("-{}", fmt_eur(w.amount)), false));
+        tot.push((format!("{} {}%", codes::withholding_name(&w.kind), fmt_it_trim(w.rate, 0, 2)), format!("-{}", fmt_eur(w.amount)), false));
     }
     if doc.vat_liability == "S" {
         tot.push(("IVA in scissione".into(), format!("-{}", fmt_eur(totals.tax)), false));
@@ -593,7 +835,7 @@ pub fn from_document(company: &Company, doc: &Document, totals: &Totals) -> Prin
         notes.push(format!(
             "Importi in {}. Cambio 1 EUR = {} {}. Controvalore in euro: imponibile EUR {}, IVA EUR {}, totale EUR {}.",
             cur,
-            doc.exchange_rate.normalize(),
+            fmt_it_trim(doc.exchange_rate, 0, 8),
             cur,
             fmt_eur(doc.to_eur(totals.taxable)),
             fmt_eur(doc.to_eur(totals.tax)),
@@ -617,6 +859,7 @@ pub fn from_document(company: &Company, doc: &Document, totals: &Totals) -> Prin
         vat_rows,
         totals: tot,
         payments,
+        pay_qr: None,
         notes,
         footer: company.invoice_footer.clone(),
         show_prices,
@@ -660,7 +903,7 @@ pub fn from_einvoice(f: &openfatt_fatturapa::FatturaElettronica, body: usize) ->
     }
     let d = &b.dati_generali.documento;
     let mut info = vec![
-        ("Tipo documento".to_string(), format!("{} {}", d.tipo_documento, codes::describe(codes::TIPO_DOCUMENTO, &d.tipo_documento))),
+        ("Tipo documento".to_string(), format!("{} {}", d.tipo_documento, codes::document_type(&d.tipo_documento))),
         ("Trasmissione".to_string(), format!("{} - prog. {} - dest. {}", f.versione, f.header.dati_trasmissione.progressivo_invio, f.header.dati_trasmissione.codice_destinatario)),
     ];
     for o in &b.dati_generali.ordini_acquisto {
@@ -721,7 +964,7 @@ pub fn from_einvoice(f: &openfatt_fatturapa::FatturaElettronica, body: usize) ->
     let total = openfatt_fatturapa::to_domain::declared_total(b);
     let mut totals = vec![("Imponibile".into(), fmt_eur(taxable), false), ("IVA".into(), fmt_eur(tax), false), ("Totale documento".into(), format!("EUR {}", fmt_eur(total)), true)];
     for r in &d.dati_ritenuta {
-        totals.push((format!("Ritenuta {} {}%", r.tipo_ritenuta, fmt_it_trim(r.aliquota_ritenuta, 0, 2)), format!("-{}", fmt_eur(r.importo_ritenuta)), false));
+        totals.push((format!("{} {}%", codes::withholding_name(&r.tipo_ritenuta), fmt_it_trim(r.aliquota_ritenuta, 0, 2)), format!("-{}", fmt_eur(r.importo_ritenuta)), false));
     }
     let payments = b
         .pagamenti
@@ -747,7 +990,7 @@ pub fn from_einvoice(f: &openfatt_fatturapa::FatturaElettronica, body: usize) ->
         notes.push(format!("Allegati: {}", b.allegati.iter().map(|a| a.nome.clone()).collect::<Vec<_>>().join(", ")));
     }
     PrintDoc {
-        title: codes::describe(codes::TIPO_DOCUMENTO, &d.tipo_documento).to_string(),
+        title: codes::document_type(&d.tipo_documento).to_string(),
         number: d.numero.clone(),
         date: d.data.map(|x| x.format("%d/%m/%Y").to_string()).unwrap_or_default(),
         issuer,
@@ -759,6 +1002,7 @@ pub fn from_einvoice(f: &openfatt_fatturapa::FatturaElettronica, body: usize) ->
         vat_rows,
         totals,
         payments,
+        pay_qr: None,
         notes,
         footer: "Rappresentazione leggibile della fattura elettronica".into(),
         show_prices: true,
@@ -787,6 +1031,136 @@ mod tests {
         assert!(s.matches("/Type /Page ").count() > 2);
         // le parentesi nel testo sono protette
         assert!(s.contains("\\(prova\\)"));
+    }
+
+    /// Testo stampato: pagina, x, y dal basso, larghezza, corpo.
+    #[derive(Debug, Clone)]
+    pub(crate) struct Placed {
+        pub page: usize,
+        pub x: f32,
+        pub y: f32,
+        pub w: f32,
+        pub size: f32,
+        pub text: String,
+    }
+
+    /// Rilegge i testi dai comandi del PDF (i contenuti delle pagine non sono compressi).
+    pub(crate) fn placed(pdf: &[u8]) -> Vec<Placed> {
+        let s: String = pdf.iter().map(|&b| b as char).collect();
+        let mut out = Vec::new();
+        for (page, body) in s.split("stream\n").skip(1).step_by(2).enumerate() {
+            for line in body.lines().filter(|l| l.starts_with("BT /F")) {
+                let bold = line.starts_with("BT /F2");
+                let n: Vec<f32> = line[6..line.find('(').unwrap()].split_whitespace().filter_map(|t| t.parse().ok()).collect();
+                let text = line[line.find('(').unwrap() + 1..line.rfind(") Tj").unwrap()].replace("\\(", "(").replace("\\)", ")").replace("\\\\", "\\");
+                let (size, x, y) = (n[0], n[1], n[2]);
+                // byte cp1252 -> larghezza: i caratteri oltre l'ASCII qui servono solo per la misura
+                let w = text.chars().map(|c| writer::text_width(&match c as u32 { 0x80 => "€".to_string(), 0x85 => "…".into(), 0x92 => "’".into(), _ => c.to_string() }, size, bold)).sum();
+                out.push(Placed { page, x, y, w, size, text });
+            }
+        }
+        out
+    }
+
+    /// Niente fuori dal foglio e niente testi uno sopra l'altro.
+    pub(crate) fn assert_tidy(pdf: &[u8], what: &str) {
+        let all = placed(pdf);
+        assert!(!all.is_empty(), "{}: nessun testo", what);
+        for t in &all {
+            assert!(t.x >= 20.0 && t.x + t.w <= A4_W - 20.0 && t.y >= 14.0 && t.y <= A4_H - 14.0, "{}: fuori dal foglio {:?}", what, t);
+        }
+        for (i, a) in all.iter().enumerate() {
+            for b in all[i + 1..].iter().filter(|b| b.page == a.page) {
+                let x = (a.x + a.w).min(b.x + b.w) - a.x.max(b.x);
+                let y = (a.y + a.size * 0.68).min(b.y + b.size * 0.68) - a.y.max(b.y);
+                assert!(x <= 0.6 || y <= 0.6, "{}: {:?} sopra {:?}", what, a, b);
+            }
+        }
+    }
+
+    fn crowded(template: Template, prices: bool, codes: bool) -> PrintDoc {
+        let mut d = PrintDoc { title: "Autofattura / integrazione".into(), number: "1234/ESTERO".into(), date: "31/12/2026".into(), show_prices: prices, ..Default::default() };
+        d.issuer = vec!["Società Cooperativa Agricola Produttori Ortofrutticoli della Valle di Non e di Sole a responsabilità limitata".into(), "Via Alcide De Gasperi 118/A".into(), "38121 Trento (TN)".into(), "P.IVA 12345678903  C.F. RSSMRA80A01H501U".into(), "Tel. 0461 000000  amministrazione.contabilita@cooperativa-produttori-valle.example  PEC cooperativa-produttori-valle@pec.example".into()];
+        d.watermark = Some("BOZZA - documento non emesso - COPIA PER IL DESTINATARIO".into());
+        d.recipient_title = "SPETT.LE".into();
+        d.recipient = vec!["Istituto Autonomo per l'Edilizia Residenziale Pubblica della Provincia di Reggio nell'Emilia".into(), "Strada Provinciale per Castelnovo di Sotto e Cadelbosco di Sopra 1024 interno 7".into(), "42121 Reggio nell'Emilia (RE)".into()];
+        d.destination = vec!["Cantiere di via Monsignor Giovanni Battista Scalabrini angolo via dei Mille".into(), "20100 Milano".into()];
+        d.info = vec![("Pagamento".into(), "Bonifico bancario 30-60-90 giorni data fattura fine mese con anticipo del trenta per cento all'ordine".into()), ("IBAN".into(), "IT60X0542811101000000123456 Banca Popolare di Prova".into())];
+        for i in 0..70 {
+            d.lines.push(PrintLine { code: format!("ART-SPECIALE-LUNGHISSIMO-{:04}", i), description: "Descrizione molto lunga che deve andare a capo più volte senza finire sopra la quantità né sopra il codice dell'articolo".into(), qty: "12.345,6789".into(), unit: "confezione".into(), price: "1.234,567891".into(), discount: "10+5+3".into(), total: "123.456,78".into(), vat: "N3.6".into(), is_text: false });
+        }
+        d.lines.push(PrintLine { description: "Capitolato. ".repeat(900), is_text: true, ..Default::default() });
+        d.lines.push(PrintLine { description: "Ultima riga".into(), qty: "1".into(), unit: "pz".into(), price: "1,00".into(), total: "1,00".into(), vat: "22%".into(), ..Default::default() });
+        for i in 0..6 {
+            d.vat_rows.push((format!("N3.{} Non imponibili - a seguito", i + 1), "1.234.567,89".into(), "271.604,94".into(), "Operazione in franchigia da IVA ai sensi dell'art. 1, commi da 54 a 89, della Legge n. 190/2014 e successive modificazioni".into()));
+        }
+        d.totals = vec![("Contributo Cassa commercialisti 4%".into(), "1.000,00".into(), false), ("Imponibile".into(), "1.234.567,89".into(), false), ("IVA".into(), "271.604,94".into(), false), ("Totale documento".into(), "EUR 1.506.172,83".into(), true), ("Ritenuta d'acconto 20%".into(), "-246.913,58".into(), false), ("Netto a pagare".into(), "EUR 1.259.259,25".into(), true)];
+        d.payments = (1..=4).map(|i| (format!("31/0{}/2027", i), "Bonifico IBAN IT60X0542811101000000123456 presso Banca Popolare".into(), "314.814,81".into())).collect();
+        d.pay_qr = Some(PayQr { payload: "BCD\n002\n1\nSCT\n\nSocieta Prova\nIT60X0542811101000000123456\nEUR314814.81\n\n\nFattura 1234".into(), lines: vec!["Paga con il QR".into(), "Inquadra il codice con l'app della tua banca: beneficiario, IBAN, importo e causale sono già scritti.".into(), "Rata del 31/01/2027: € 314.814,81".into()] });
+        d.notes = vec!["Nota molto lunga. ".repeat(40)];
+        d.footer = "Società soggetta a direzione e coordinamento di Esempio Holding S.p.A. - Registro delle imprese di Trento - Capitale sociale € 1.000.000,00 interamente versato - Albo delle società cooperative n. A000000 - I dati personali sono trattati secondo il Regolamento UE 2016/679".into();
+        d.style = PrintStyle { template, show_codes: codes, ..Default::default() };
+        d
+    }
+
+    #[test]
+    fn stampa_ordinata_anche_con_testi_lunghi() {
+        for template in [Template::Classic, Template::Modern, Template::Essential] {
+            for (prices, codes) in [(true, true), (true, false), (false, true)] {
+                let pdf = render(&crowded(template, prices, codes));
+                assert_tidy(&pdf, &format!("{:?} prezzi {} codici {}", template, prices, codes));
+                let all = placed(&pdf);
+                let pages = all.iter().map(|t| t.page).max().unwrap() + 1;
+                assert!(pages > 3);
+                // ogni pagina porta il suo numero e il totale delle pagine
+                for p in 0..pages {
+                    let label = format!("pagina {} di {}", p + 1, pages);
+                    assert!(all.iter().any(|t| t.page == p && t.text.ends_with(&label)), "manca {}", label);
+                }
+                let has = |s: &str| all.iter().any(|t| t.text.contains(s));
+                assert!(has("Ultima riga"));
+                // il riferimento normativo esce per intero, su più righe
+                assert_eq!(has("modificazioni"), prices);
+            }
+        }
+    }
+
+    /// Una differita con ottanta DDT: i riferimenti non escono dal foglio e ci sono tutti.
+    #[test]
+    fn differita_con_molti_ddt() {
+        let mut d = crowded(Template::Classic, true, true);
+        d.lines.truncate(2);
+        d.info = vec![("Pagamento".into(), "Bonifico 30 gg".into())];
+        d.info.extend((1..=80).map(|i| ("DDT".to_string(), format!("{} del 15/11/2026", 1000 + i))));
+        d.info.push(("Vettore".into(), "Trasporti Prova S.r.l.".into()));
+        let pdf = render(&d);
+        assert_tidy(&pdf, "molti DDT");
+        let text = placed(&pdf).iter().map(|t| t.text.clone()).collect::<Vec<_>>().join(" ");
+        for i in 1..=80 {
+            assert!(text.contains(&format!("{} del", 1000 + i)), "manca il DDT {}", 1000 + i);
+        }
+        assert!(text.contains("Trasporti Prova"));
+    }
+
+    #[test]
+    fn documento_corto_con_qr_del_bonifico() {
+        let mut d = crowded(Template::Classic, true, true);
+        d.lines.truncate(2);
+        d.vat_rows.truncate(1);
+        d.payments.truncate(1);
+        d.notes.clear();
+        let with = render(&d);
+        assert_tidy(&with, "corto");
+        assert!(placed(&with).iter().any(|t| t.text.contains("Paga con il QR")));
+        d.pay_qr = None;
+        assert!(render(&d).len() + 5000 < with.len(), "il codice è disegnato");
+    }
+
+    #[test]
+    fn testo_leggibile_sul_colore_aziendale() {
+        let on = |c: (u8, u8, u8)| PrintStyle { accent: c, ..Default::default() }.on_accent();
+        assert_eq!(on((0x1d, 0x5f, 0xbf)), (1.0, 1.0, 1.0));
+        assert_eq!(on((0xff, 0xe0, 0x3a)), (0.0, 0.0, 0.0));
     }
 
     #[test]

@@ -65,7 +65,8 @@ impl BankKind {
     }
     /// La scadenza può entrare in questo tipo di distinta?
     pub fn accepts(self, d: &DueRow) -> bool {
-        d.receivable == self.receivable() && self.mp_codes().contains(&d.mp_code.as_str())
+        // le distinte sono in euro
+        d.foreign.is_none() && d.receivable == self.receivable() && self.mp_codes().contains(&d.mp_code.as_str())
     }
 }
 
@@ -93,6 +94,44 @@ pub struct BankBatch {
     /// Voci ancora da incassare/pagare (escluse le insolute).
     pub open_items: i64,
     pub unpaid_items: i64,
+    /// Voci di una distinta annullata, com'erano: le scadenze sono tornate libere.
+    pub old_items: Vec<OldBatchItem>,
+}
+
+/// Voce di una distinta annullata.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OldBatchItem {
+    pub party_name: String,
+    pub doc_label: String,
+    pub date: NaiveDate,
+    pub amount: Decimal,
+    pub reference: String,
+}
+
+fn old_items(json: Option<String>) -> Vec<OldBatchItem> {
+    #[derive(Deserialize)]
+    struct Raw {
+        party: String,
+        kind: String,
+        number: Option<i64>,
+        series: String,
+        #[serde(default)]
+        original: String,
+        doc_date: String,
+        date: String,
+        amount: String,
+        reference: String,
+    }
+    let list: Vec<Raw> = json.and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default();
+    list.into_iter()
+        .map(|r| OldBatchItem {
+            party_name: r.party,
+            doc_label: crate::ledger::doc_label(openfatt_core::model::DocKind::from_code(&r.kind).unwrap_or_default(), r.number, &r.series, &r.original, date_from_sql(&r.doc_date)),
+            date: date_from_sql(&r.date),
+            amount: dec_from_sql(Some(r.amount)),
+            reference: r.reference,
+        })
+        .collect()
 }
 
 impl BankBatch {
@@ -144,6 +183,7 @@ impl Store {
         if items.is_empty() {
             return Err(StoreError::Invalid("Distinta senza voci".into()));
         }
+        let tx = self.begin()?;
         let pending = self.bank_pending(kind)?;
         for (due, amount, _) in items {
             let d = pending.iter().find(|d| d.id == *due).ok_or_else(|| StoreError::Invalid(format!("La scadenza {} non è più da presentare: aggiornare l'elenco", due)))?;
@@ -155,7 +195,6 @@ impl Store {
             return Err(StoreError::Conflict("numero di distinta già usato: ripetere l'operazione".into()));
         }
         let total: Decimal = items.iter().map(|i| i.1).sum();
-        let tx = self.begin()?;
         self.conn().execute(
             "INSERT INTO bank_batches(kind, year, number, created_at, date, file_name, content, total, count, status, note)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'EMESSA', '')",
@@ -165,21 +204,25 @@ impl Store {
         for (due, amount, reference) in items {
             self.conn().execute("INSERT INTO bank_batch_items(batch_id, due_id, amount, ref) VALUES (?1, ?2, ?3, ?4)", params![id, due, dec_to_sql(*amount), reference])?;
         }
-        self.audit("bank_batch", id, "create", &format!("{} {}/{} - {} voci - {}", kind.code(), number, year, items.len(), dec_to_sql(total)))?;
+        self.audit("bank_batch", id, "create", &format!("{} n. {}/{}: {}, {}", kind.label(), number, year, openfatt_core::count(items.len(), "voce", "voci"), crate::euro(total)))?;
         tx.commit()?;
         self.batch(id).map(|b| b.0)
     }
 
     /// Distinte, le più recenti prima.
     pub fn batches(&self, kind: Option<BankKind>) -> Result<Vec<BankBatch>> {
+        self.query_batches(kind, None)
+    }
+
+    fn query_batches(&self, kind: Option<BankKind>, id: Option<i64>) -> Result<Vec<BankBatch>> {
         let mut st = self.conn().prepare(
             "SELECT b.id, b.kind, b.year, b.number, b.created_at, b.date, b.file_name, b.content, b.total, b.count, b.status, b.note,
                     (SELECT COUNT(*) FROM bank_batch_items i JOIN due_dates s ON s.id = i.due_id
                       WHERE i.batch_id = b.id AND i.status = '' AND (CAST(s.amount AS REAL) - CAST(s.paid AS REAL) - CAST(s.writeoff AS REAL)) > 0.004),
-                    (SELECT COUNT(*) FROM bank_batch_items i WHERE i.batch_id = b.id AND i.status = 'INSOLUTO')
-             FROM bank_batches b WHERE (?1 IS NULL OR b.kind = ?1) ORDER BY b.id DESC",
+                    (SELECT COUNT(*) FROM bank_batch_items i WHERE i.batch_id = b.id AND i.status = 'INSOLUTO'), b.old_items
+             FROM bank_batches b WHERE (?1 IS NULL OR b.kind = ?1) AND (?2 IS NULL OR b.id = ?2) ORDER BY b.id DESC",
         )?;
-        let rows = st.query_map([kind.map(|k| k.code())], |r| {
+        let rows = st.query_map(params![kind.map(|k| k.code()), id], |r| {
             Ok((
                 r.get::<_, i64>(0)?,
                 r.get::<_, String>(1)?,
@@ -195,11 +238,12 @@ impl Store {
                 r.get::<_, Option<String>>(11)?,
                 r.get::<_, i64>(12)?,
                 r.get::<_, i64>(13)?,
+                r.get::<_, Option<String>>(14)?,
             ))
         })?;
         let mut out = Vec::new();
         for row in rows {
-            let (id, kind, year, number, created, date, file_name, content, total, count, status, note, open, unpaid) = row?;
+            let (id, kind, year, number, created, date, file_name, content, total, count, status, note, open, unpaid, old) = row?;
             out.push(BankBatch {
                 id,
                 kind: BankKind::from_code(&kind).unwrap_or(BankKind::Riba),
@@ -215,6 +259,7 @@ impl Store {
                 note: note.unwrap_or_default(),
                 open_items: open,
                 unpaid_items: unpaid,
+                old_items: old_items(old),
             });
         }
         Ok(out)
@@ -222,13 +267,13 @@ impl Store {
 
     /// Distinta con le sue voci.
     pub fn batch(&self, id: i64) -> Result<(BankBatch, Vec<BatchItem>)> {
-        let b = self.batches(None)?.into_iter().find(|b| b.id == id).ok_or_else(|| StoreError::NotFound("distinta".into()))?;
-        let dues = self.due_list_with_drafts(false, None)?;
+        let b = self.query_batches(None, Some(id))?.pop().ok_or_else(|| StoreError::NotFound("distinta".into()))?;
         let mut st = self.conn().prepare("SELECT id, due_id, amount, ref, status FROM bank_batch_items WHERE batch_id = ?1 ORDER BY id")?;
         let rows = st.query_map([id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?)))?;
+        let rows: Vec<_> = rows.collect::<std::result::Result<_, _>>()?;
+        let dues = self.dues_by_id(&rows.iter().map(|r| r.1).collect::<Vec<_>>())?;
         let mut items = Vec::new();
-        for row in rows {
-            let (iid, due_id, amount, reference, status) = row?;
+        for (iid, due_id, amount, reference, status) in rows {
             if let Some(due) = dues.iter().find(|d| d.id == due_id) {
                 items.push(BatchItem { id: iid, due: due.clone(), amount: dec_from_sql(Some(amount)), reference, unpaid: status == "INSOLUTO" });
             }
@@ -240,6 +285,7 @@ impl Store {
     /// Non ammesso se sono già stati registrati incassi o pagamenti sulle sue scadenze.
     pub fn cancel_batch(&self, id: i64) -> Result<()> {
         let _g = self.need(crate::Area::Accounting)?;
+        let tx = self.begin()?;
         let (b, items) = self.batch(id)?;
         if b.status == BatchStatus::Cancelled {
             return Ok(());
@@ -247,43 +293,93 @@ impl Store {
         if items.iter().any(|i| !i.due.paid.is_zero() && !i.unpaid) {
             return Err(StoreError::Invalid("Sulla distinta sono già registrati incassi o pagamenti: annullarli prima dallo scadenzario".into()));
         }
-        self.conn().execute("UPDATE bank_batches SET status = 'ANNULLATA' WHERE id = ?1", [id])?;
+        // le voci restano come copia, da consultare: tenendole collegate alle scadenze i
+        // documenti non si potrebbero più correggere né annullare
+        self.conn().execute(
+            &format!(
+                "UPDATE bank_batches SET status = 'ANNULLATA', old_items = (
+                    SELECT json_group_array(json_object('party', COALESCE(d.party_name, ''), 'kind', d.kind, 'number', d.number, 'series', COALESCE(d.series, ''), 'original', {},
+                                                        'doc_date', d.date, 'date', s.date, 'amount', i.amount, 'reference', COALESCE(i.ref, '')))
+                    FROM bank_batch_items i JOIN due_dates s ON s.id = i.due_id JOIN documents d ON d.id = s.document_id WHERE i.batch_id = ?1)
+                 WHERE id = ?1",
+                crate::ledger::ORIGINAL_NUMBER
+            ),
+            [id],
+        )?;
+        self.conn().execute("DELETE FROM bank_batch_items WHERE batch_id = ?1", [id])?;
         self.audit("bank_batch", id, "cancel", &b.label())?;
-        Ok(())
+        tx.commit()
     }
 
     /// Registra l'incasso (Ri.Ba./SDD) o il pagamento (bonifici) di tutte le voci aperte
     /// della distinta, alla data indicata, sul conto indicato. Restituisce il numero di voci.
     pub fn settle_batch(&self, id: i64, date: NaiveDate, account: &str) -> Result<usize> {
         let _g = self.need(crate::Area::Accounting)?;
+        let tx = self.begin()?;
         let (b, items) = self.batch(id)?;
         if b.status == BatchStatus::Cancelled {
             return Err(StoreError::Invalid("Distinta annullata".into()));
         }
-        let tx = self.begin()?;
         let mut n = 0;
         for i in items.iter().filter(|i| !i.unpaid && i.due.residual() > Decimal::ZERO) {
-            self.pay_due(i.due.id, date, i.due.residual(), account, false)?;
+            // la distinta incassa quello che c'è scritto: un acconto arrivato nel frattempo per
+            // altra via resta un acconto
+            let pid = self.pay_due(i.due.id, date, i.due.residual().min(i.amount), account, false)?;
+            self.conn().execute("UPDATE bank_batch_items SET payment_id = ?1 WHERE id = ?2", params![pid, i.id])?;
             n += 1;
         }
-        self.audit("bank_batch", id, "settle", &format!("{} voci al {}", n, date_to_sql(date)))?;
+        self.audit("bank_batch", id, "settle", &format!("{}: {} al {}", b.label(), openfatt_core::count(n, "voce", "voci"), crate::day(date)))?;
         tx.commit()?;
         Ok(n)
     }
 
-    /// Ricevuta o addebito tornato insoluto: annulla l'eventuale incasso registrato e
-    /// rimette la scadenza tra quelle da presentare.
+    /// Ricevuta o addebito tornato insoluto: annulla l'incasso registrato con la distinta (non
+    /// gli acconti arrivati per altra via) e rimette la scadenza tra quelle da presentare.
     pub fn mark_batch_item_unpaid(&self, item_id: i64, note: &str) -> Result<()> {
         let _g = self.need(crate::Area::Accounting)?;
-        let row: Option<(i64, i64)> = self.conn().query_row("SELECT batch_id, due_id FROM bank_batch_items WHERE id = ?1", [item_id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
-        let (batch_id, due_id) = row.ok_or_else(|| StoreError::NotFound("voce di distinta".into()))?;
         let tx = self.begin()?;
-        let paid: Option<String> = self.conn().query_row("SELECT paid FROM due_dates WHERE id = ?1", [due_id], |r| r.get(0)).optional()?;
-        if !dec_from_sql(paid).is_zero() {
-            self.unpay_due(due_id)?;
+        let row: Option<(i64, i64, String, Option<i64>)> = self
+            .conn()
+            .query_row("SELECT batch_id, due_id, amount, payment_id FROM bank_batch_items WHERE id = ?1", [item_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .optional()?;
+        let (batch_id, due_id, amount, payment) = row.ok_or_else(|| StoreError::NotFound("voce di distinta".into()))?;
+        let amount = dec_from_sql(Some(amount));
+        // incasso della distinta; per quelle incassate con le versioni precedenti si cerca la
+        // registrazione più recente dello stesso importo
+        let payment = match payment {
+            Some(p) => Some(p),
+            None => {
+                let mut st = self.conn().prepare("SELECT payment_id, amount FROM payment_allocations WHERE due_id = ?1 ORDER BY id DESC")?;
+                let rows = st.query_map([due_id], |r| Ok((r.get::<_, i64>(0)?, dec_from_sql(r.get(1)?))))?;
+                let rows: Vec<(i64, Decimal)> = rows.collect::<std::result::Result<_, _>>()?;
+                rows.into_iter().find(|(_, a)| *a == amount).map(|(p, _)| p)
+            }
+        };
+        // zero anche se quel numero è di un'altra registrazione (la sua, eliminata da una versione
+        // precedente del programma, l'aveva lasciato libero)
+        let covers = match payment {
+            Some(p) => self.conn().query_row(
+                "SELECT COUNT(*) FROM payment_allocations WHERE payment_id = ?1 AND EXISTS (SELECT 1 FROM payment_allocations WHERE payment_id = ?1 AND due_id = ?2)",
+                [p, due_id],
+                |r| r.get::<_, i64>(0),
+            )?,
+            None => 0,
+        };
+        match payment {
+            // la registrazione della distinta è di quella sola scadenza
+            Some(p) if covers == 1 => self.cancel_payment(p)?,
+            // già annullata dallo scadenzario
+            Some(_) if covers == 0 => {}
+            _ => {
+                let paid: Option<String> = self.conn().query_row("SELECT paid FROM due_dates WHERE id = ?1", [due_id], |r| r.get(0)).optional()?;
+                if dec_from_sql(paid) >= amount {
+                    self.unpay_due(due_id)?;
+                }
+            }
         }
-        self.conn().execute("UPDATE bank_batch_items SET status = 'INSOLUTO' WHERE id = ?1", [item_id])?;
-        self.audit("bank_batch", batch_id, "unpaid", &format!("scadenza {} {}", due_id, note))?;
+        self.conn().execute("UPDATE bank_batch_items SET status = 'INSOLUTO', payment_id = NULL WHERE id = ?1", [item_id])?;
+        let due = self.dues_by_id(&[due_id])?.pop().map(|d| format!("{}, {}", d.party_name, d.doc_label)).unwrap_or_default();
+        self.audit("bank_batch", batch_id, "unpaid", &format!("{}, {} {}", due, crate::euro(amount), note.trim()))?;
         tx.commit()?;
         Ok(())
     }

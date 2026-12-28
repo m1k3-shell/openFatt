@@ -102,12 +102,13 @@ impl Store {
 
     /// Scadenze aperte in CSV (per i report programmati).
     pub fn open_dues_csv(&self) -> Result<String> {
+        use crate::accounting::{csv_cell, num2};
         let mut out = String::from("Scadenza;Documento;Soggetto;Da incassare;Da pagare\r\n");
         for d in self.due_list(true, None)? {
             let r = d.signed_residual();
             let (inc, pay) = if d.customer_side() { (r, rust_decimal::Decimal::ZERO) } else { (rust_decimal::Decimal::ZERO, r) };
-            let f = |x: rust_decimal::Decimal| if x.is_zero() { String::new() } else { format!("{:.2}", x).replace('.', ",") };
-            out.push_str(&format!("{};{};{};{};{}\r\n", d.date.format("%d/%m/%Y"), d.doc_label.replace(';', ","), d.party_name.replace(';', ","), f(inc), f(pay)));
+            let f = |x: rust_decimal::Decimal| if x.is_zero() { String::new() } else { num2(x) };
+            out.push_str(&format!("{};{};{};{};{}\r\n", d.date.format("%d/%m/%Y"), csv_cell(&d.doc_label), csv_cell(&d.party_name), f(inc), f(pay)));
         }
         Ok(out)
     }

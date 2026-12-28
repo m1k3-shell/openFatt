@@ -8,7 +8,7 @@ use super::widgets::{GRAY, RED};
 
 /// Disegna i controlli per la riga. `incoming` = la riga carica il magazzino.
 /// Restituisce true se la riga è stata modificata.
-pub fn cell(ui: &mut egui::Ui, store: &openfatt_store::Store, product: Option<&Product>, line: &mut DocLine, idx: usize, incoming: bool, warehouse: Option<&str>) -> bool {
+pub fn cell(ui: &mut egui::Ui, store: &openfatt_store::Store, product: Option<&Product>, line: &mut DocLine, idx: usize, incoming: bool, warehouse: Option<&str>, tight: bool) -> bool {
     let Some(p) = product else {
         ui.label("");
         return false;
@@ -32,7 +32,7 @@ pub fn cell(ui: &mut egui::Ui, store: &openfatt_store::Store, product: Option<&P
             Tracking::None => {}
             Tracking::Lot => {
                 if incoming {
-                    changed |= ui.add(egui::TextEdit::singleline(&mut line.lot).desired_width(70.0).hint_text("lotto")).changed();
+                    changed |= super::widgets::sized(ui, egui::TextEdit::singleline(&mut line.lot).hint_text("lotto"), 70.0).changed();
                     let mut has = line.lot_expiry.is_some();
                     if ui.checkbox(&mut has, "").on_hover_text("scadenza").changed() {
                         line.lot_expiry = if has { Some(chrono::Local::now().date_naive()) } else { None };
@@ -63,19 +63,9 @@ pub fn cell(ui: &mut egui::Ui, store: &openfatt_store::Store, product: Option<&P
                 }
             }
             Tracking::Serial => {
-                let mut text = line.serials.join(", ");
-                let need = line.qty.abs();
-                let ok = rust_decimal::Decimal::from(line.serials.len()) == need;
-                let r = ui.add(
-                    egui::TextEdit::singleline(&mut text)
-                        .desired_width(150.0)
-                        .hint_text("numeri di serie, separati da virgola")
-                        .text_color(if ok { ui.visuals().text_color() } else { RED }),
-                );
-                if r.changed() {
-                    line.serials = text.split([',', ';']).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
-                    changed = true;
-                }
+                let ok = rust_decimal::Decimal::from(line.serials.len()) == line.qty.abs();
+                let color = if ok { ui.visuals().text_color() } else { RED };
+                changed |= super::widgets::list_field(ui, ("seriali", idx), &mut line.serials, &[',', ';'], if tight { 124.0 } else { 150.0 }, "numeri di serie, separati da virgola", color);
                 if !incoming {
                     let avail = store.serials_in_stock(p.id, warehouse).unwrap_or_default();
                     let choices: Vec<(String, String)> = avail

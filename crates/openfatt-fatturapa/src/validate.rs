@@ -228,25 +228,37 @@ pub fn validate(f: &FatturaElettronica) -> Vec<Issue> {
             c.err("00425", &format!("{}/Numero", bp), "il numero deve contenere almeno una cifra");
         }
 
-        // ruoli per tipo documento
-        let must_differ = ["TD01", "TD02", "TD03", "TD06", "TD16", "TD17", "TD18", "TD19", "TD20", "TD24", "TD25", "TD28", "TD29"];
+        // ruoli per tipo documento: errore dove lo SdI scarta (elenco controlli 2.0), avviso
+        // dove passa ma di solito è uno sbaglio
+        let must_differ = ["TD16", "TD17", "TD18", "TD19", "TD20", "TD29"];
+        let should_differ = ["TD01", "TD02", "TD03", "TD06", "TD24", "TD25", "TD28"];
         let must_equal = ["TD21", "TD27"];
         if must_differ.contains(&td) && same_subject {
             c.err("00471", &format!("{}/TipoDocumento", bp), "cedente e cessionario non possono coincidere per questo tipo documento");
         }
+        if should_differ.contains(&td) && same_subject {
+            c.warn("GA-TD", &format!("{}/TipoDocumento", bp), "cedente e cessionario sono la stessa azienda: per autoconsumo e omaggi il tipo documento è TD27");
+        }
         if must_equal.contains(&td) && !same_subject {
             c.err("00472", &format!("{}/TipoDocumento", bp), "cedente e cessionario devono coincidere per questo tipo documento");
         }
-        if ["TD17", "TD18", "TD19"].contains(&td) && ced_paese == "IT" {
-            c.err("00473", "CedentePrestatore/IdPaese", "per le integrazioni TD17-TD19 il cedente deve essere estero");
+        if ["TD17", "TD18", "TD19", "TD28"].contains(&td) && ced_paese == "IT" {
+            c.err("00473", "CedentePrestatore/IdPaese", "per le integrazioni TD17, TD18, TD19 e TD28 il cedente deve essere estero");
         }
-        if td == "TD18" && !codes::PAESI_UE.contains(&ced_paese) {
-            c.err("00473", "CedentePrestatore/IdPaese", "TD18: il cedente deve essere di un paese UE");
+        if td == "TD29" && ced_paese != "IT" {
+            c.err("00473", "CedentePrestatore/IdPaese", "TD29: il cedente deve essere italiano");
         }
-        if td == "TD28" && ced_paese != "SM" {
-            c.err("00473", "CedentePrestatore/IdPaese", "TD28: il cedente deve essere di San Marino");
+        // Grecia e Irlanda del Nord hanno due sigle: quella del paese e quella dell'IVA
+        if td == "TD18" && ced_paese != "IT" && !codes::PAESI_UE.contains(&ced_paese) && !["GR", "XI"].contains(&ced_paese) {
+            c.warn("GA-TD", "CedentePrestatore/IdPaese", "TD18 è per i beni comprati nell'Unione europea: da un altro paese il tipo documento è TD19");
         }
-        if ["TD16", "TD17", "TD18", "TD19", "TD20", "TD22", "TD23", "TD26", "TD27", "TD28"].contains(&td) && cess.id_fiscale_iva.is_none() {
+        if td == "TD28" && !["IT", "SM"].contains(&ced_paese) {
+            c.warn("GA-TD", "CedentePrestatore/IdPaese", "TD28 è per le fatture con IVA di San Marino o di un'azienda estera che ha addebitato l'IVA italiana: per gli altri acquisti si usano TD17, TD18 e TD19");
+        }
+        if td == "TD21" && b.linee.iter().any(|l| l.aliquota_iva.is_zero()) {
+            c.err("00474", &format!("{}/TipoDocumento", bp), "TD21: non sono ammesse righe con aliquota zero");
+        }
+        if ["TD16", "TD17", "TD18", "TD19", "TD20", "TD22", "TD23", "TD28", "TD29"].contains(&td) && cess.id_fiscale_iva.is_none() {
             c.err("00475", "CessionarioCommittente/IdFiscaleIVA", "per questo tipo documento è obbligatoria la partita IVA del cessionario");
         }
 
@@ -273,6 +285,10 @@ pub fn validate(f: &FatturaElettronica) -> Vec<Issue> {
             if !codes::is_valid(codes::CAUSALE_PAGAMENTO, &r.causale_pagamento) {
                 c.err("GA-RIT", &format!("{}/DatiRitenuta/CausalePagamento", bp), "causale di pagamento non valida");
             }
+        }
+
+        if d.dati_ritenuta.iter().any(|r| codes::is_fee_withholding(&r.tipo_ritenuta, &r.causale_pagamento)) && b.riepilogo.iter().any(|r| r.esigibilita_iva.as_deref() == Some("S")) {
+            c.warn("GA-SPLIT", &format!("{}/DatiRiepilogo/EsigibilitaIVA", bp), "la scissione dei pagamenti non vale per i compensi con ritenuta d'acconto (art. 17-ter, comma 1-sexies, DPR 633/72): l'IVA va incassata dal professionista");
         }
 
         // casse
@@ -477,7 +493,7 @@ pub fn validate(f: &FatturaElettronica) -> Vec<Issue> {
         }
     }
 
-    c.issues.sort_by(|a, b| a.severity.cmp(&b.severity));
+    c.issues.sort_by_key(|i| i.severity);
     c.issues
 }
 

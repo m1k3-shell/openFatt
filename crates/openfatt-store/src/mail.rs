@@ -194,6 +194,13 @@ impl Store {
         Ok(self.mail_log(None, Some(document_id), 20)?.into_iter().find(|e| e.status != MailStatus::Failed && e.kind == MailKind::Document))
     }
 
+    /// Data dell'ultimo invio riuscito di ogni documento mandato per email.
+    pub fn mailed_documents(&self) -> Result<std::collections::HashMap<i64, NaiveDate>> {
+        let mut st = self.conn().prepare_cached("SELECT document_id, MAX(ts) FROM mail_log WHERE document_id IS NOT NULL AND kind = 'DOCUMENTO' AND status <> 'ERRORE' GROUP BY document_id")?;
+        let rows = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+        rows.map(|r| r.map(|(id, ts)| (id, ts_from_sql(&ts).date())).map_err(Into::into)).collect()
+    }
+
     /// Clienti con scadenze aperte scadute da più di `grace_days` giorni, raggruppati per
     /// cliente, con il livello del prossimo sollecito. I più in ritardo prima.
     pub fn reminder_candidates(&self, today: NaiveDate, grace_days: u32, min_days_between: u32) -> Result<Vec<ReminderCandidate>> {
@@ -203,7 +210,7 @@ impl Store {
         // ha un credito pari o maggiore)
         let mut credits: BTreeMap<(Option<i64>, String), Decimal> = BTreeMap::new();
         for d in open.iter().filter(|d| d.customer_side() && d.is_credit()) {
-            *credits.entry((d.party_id, if d.party_id.is_some() { String::new() } else { d.party_name.clone() })).or_default() += d.residual();
+            *credits.entry((d.party_id, if d.party_id.is_some() { String::new() } else { d.party_name.clone() })).or_default() += d.residual_eur();
         }
         let dues: Vec<DueRow> = open.into_iter().filter(|d| d.receivable && !d.is_credit() && d.date < limit && d.residual() > Decimal::ZERO).collect();
         let mut groups: BTreeMap<(Option<i64>, String), Vec<DueRow>> = BTreeMap::new();
@@ -224,7 +231,7 @@ impl Store {
         let mut out = Vec::new();
         for (key, dues) in groups {
             let party_id = key.0;
-            let overdue: Decimal = dues.iter().map(|d| d.residual()).sum::<Decimal>() - credits.get(&key).copied().unwrap_or_default();
+            let overdue: Decimal = dues.iter().map(|d| d.residual_eur()).sum::<Decimal>() - credits.get(&key).copied().unwrap_or_default();
             if overdue <= Decimal::ZERO {
                 continue;
             }

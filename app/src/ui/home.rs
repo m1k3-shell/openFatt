@@ -7,6 +7,7 @@
 
 use chrono::{Datelike, NaiveDate, Timelike};
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Sense, Stroke, Ui, Vec2};
+use openfatt_core::calendar::{day_and_month, weekday, MONTHS, MONTHS_SHORT};
 use openfatt_core::model::{DocKind, DocStatus, PartyRole};
 use openfatt_store::{Direction, EInvoiceStatus};
 use rust_decimal::prelude::ToPrimitive;
@@ -14,14 +15,12 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
 use super::theme::{self, icon, Section, Tone, MUTED, NEGATIVE};
-use super::widgets::eur;
+use super::widgets::{count, eur, truncate};
 use super::{Ctx, DocGroup, Nav, Screen};
 
 // ============================================================================ stato
 
 pub struct State {
-    issues: Option<(String, Vec<openfatt_fatturapa::Issue>)>,
-    data: super::Cache<NaiveDate, HomeData>,
     /// Schede nell'ordine in cui compaiono.
     pub cards: Vec<Slot>,
     /// Scorciatoie (codici del catalogo `SHORTCUTS`).
@@ -33,6 +32,8 @@ pub struct State {
     todo_all: bool,
     /// Post-it appena creato, a cui dare il cursore.
     focus_note: Option<u64>,
+    /// Post-it da eliminare, dopo averlo chiesto.
+    drop_note: Option<u64>,
     /// Archivio e utente per cui è stata letta la disposizione.
     loaded: Option<(std::path::PathBuf, String)>,
     /// Ultima disposizione salvata e momento dell'ultima modifica non salvata.
@@ -78,14 +79,13 @@ const PREF: &str = "scrivania";
 impl Default for State {
     fn default() -> Self {
         State {
-            issues: None,
-            data: Default::default(),
             cards: default_cards(),
             shortcuts: DEFAULT_SHORTCUTS.iter().map(|s| s.to_string()).collect(),
             notes: Vec::new(),
             editing: false,
             todo_all: false,
             focus_note: None,
+            drop_note: None,
             loaded: None,
             saved: None,
             dirty_at: None,
@@ -417,22 +417,29 @@ const SHORTCUTS: &[Shortcut] = &[
     Shortcut { code: "nuovo_ordine", icon: icon::CLIPBOARD_TEXT, label: "Ordine cliente", section: Section::Sales },
     Shortcut { code: "nuovo_ddt", icon: icon::TRUCK, label: "Nuovo DDT", section: Section::Sales },
     Shortcut { code: "nota_credito", icon: icon::RECEIPT, label: "Nota di credito", section: Section::Sales },
+    Shortcut { code: "ricorrenti", icon: icon::REPEAT, label: "Ricorrenti", section: Section::Sales },
+    Shortcut { code: "ordine_fornitore", icon: icon::CLIPBOARD_TEXT, label: "Ordine fornitore", section: Section::Purchases },
     Shortcut { code: "fattura_acquisto", icon: icon::SHOPPING_CART, label: "Fattura di acquisto", section: Section::Purchases },
     Shortcut { code: "banco", icon: icon::CASH_REGISTER, label: "Vendita al banco", section: Section::Counter },
     Shortcut { code: "registra_incasso", icon: icon::HAND_COINS, label: "Registra incasso", section: Section::Payments },
     Shortcut { code: "scadenzario", icon: icon::CALENDAR_CHECK, label: "Scadenzario", section: Section::Payments },
     Shortcut { code: "solleciti", icon: icon::ENVELOPE_SIMPLE, label: "Solleciti", section: Section::Payments },
     Shortcut { code: "prima_nota", icon: icon::BOOK_OPEN, label: "Prima nota", section: Section::Payments },
+    Shortcut { code: "distinte", icon: icon::BANK, label: "Ri.Ba. e distinte", section: Section::Payments },
+    Shortcut { code: "previsione", icon: icon::CHART_LINE_UP, label: "Liquidità", section: Section::Payments },
     Shortcut { code: "fatturazione_differita", icon: icon::FILES, label: "Fatturazione DDT", section: Section::Sales },
     Shortcut { code: "fe_inviate", icon: icon::PAPER_PLANE_TILT, label: "Fatture inviate", section: Section::EInvoice },
     Shortcut { code: "fe_ricevute", icon: icon::TRAY_ARROW_DOWN, label: "Fatture ricevute", section: Section::EInvoice },
     Shortcut { code: "clienti", icon: icon::USERS, label: "Clienti", section: Section::Customers },
     Shortcut { code: "fornitori", icon: icon::TRUCK, label: "Fornitori", section: Section::Suppliers },
     Shortcut { code: "articoli", icon: icon::PACKAGE, label: "Articoli", section: Section::Products },
+    Shortcut { code: "listini", icon: icon::TAG, label: "Listini", section: Section::Products },
     Shortcut { code: "magazzino", icon: icon::WAREHOUSE, label: "Magazzino", section: Section::Stock },
+    Shortcut { code: "inventario", icon: icon::BARCODE, label: "Inventario", section: Section::Stock },
     Shortcut { code: "liquidazione_iva", icon: icon::PERCENT, label: "Liquidazione IVA", section: Section::Tools },
     Shortcut { code: "agenda", icon: icon::CALENDAR_BLANK, label: "Agenda", section: Section::Agenda },
     Shortcut { code: "statistiche", icon: icon::CHART_LINE_UP, label: "Statistiche", section: Section::Analysis },
+    Shortcut { code: "controllo", icon: icon::STETHOSCOPE, label: "Controllo archivio", section: Section::Archives },
     Shortcut { code: "copia_sicurezza", icon: icon::CLOUD_ARROW_UP, label: "Copia di sicurezza", section: Section::Archives },
 ];
 
@@ -450,22 +457,29 @@ fn shortcut_nav(code: &str) -> Option<Nav> {
         "nuovo_ordine" => Nav::NewDocument(DocKind::CustomerOrder),
         "nuovo_ddt" => Nav::NewDocument(DocKind::DeliveryNote),
         "nota_credito" => Nav::NewDocument(DocKind::CreditNote),
+        "ricorrenti" => Nav::Go(Screen::Extra(Extra::Recurring)),
+        "ordine_fornitore" => Nav::NewDocument(DocKind::SupplierOrder),
         "fattura_acquisto" => Nav::NewDocument(DocKind::PurchaseInvoice),
         "banco" => Nav::Go(Screen::Counter),
         "registra_incasso" => Nav::Payments(super::ledger::PayView::Register),
         "scadenzario" => Nav::Go(Screen::Dues),
         "solleciti" => Nav::Reminders,
         "prima_nota" => Nav::Go(Screen::Cash),
+        "distinte" => Nav::BankTab(super::bank::Tab::Riba),
+        "previsione" => Nav::StatsTab(3),
         "fatturazione_differita" => Nav::DeferredInvoicing,
         "fe_inviate" => Nav::Go(Screen::EInvoicesOut),
         "fe_ricevute" => Nav::Go(Screen::EInvoicesIn),
         "clienti" => Nav::Go(Screen::Parties(PartyRole::Customer)),
         "fornitori" => Nav::Go(Screen::Parties(PartyRole::Supplier)),
         "articoli" => Nav::Go(Screen::Products),
+        "listini" => Nav::Go(Screen::PriceLists),
         "magazzino" => Nav::Go(Screen::Stock),
+        "inventario" => Nav::Go(Screen::Inventory),
         "liquidazione_iva" => Nav::VatTab(super::vat::Tab::Liquidation),
         "agenda" => Nav::Go(Screen::Extra(Extra::Agenda)),
         "statistiche" => Nav::Go(Screen::Extra(Extra::Stats)),
+        "controllo" => Nav::Go(Screen::Extra(Extra::Checkup)),
         "copia_sicurezza" => Nav::Go(Screen::Backup),
         _ => return None,
     })
@@ -473,19 +487,7 @@ fn shortcut_nav(code: &str) -> Option<Nav> {
 
 // ============================================================================ dati
 
-/// Dati della scrivania, riletti solo quando l'archivio cambia.
-struct HomeData {
-    out: Vec<openfatt_store::EInvoice>,
-    incoming: Vec<openfatt_store::EInvoice>,
-    without_fe: Vec<i64>,
-    dues: Vec<openfatt_store::DueRow>,
-    under_min: Vec<openfatt_store::StockRow>,
-    open_inv: Option<openfatt_store::InventorySession>,
-    recent_docs: Vec<openfatt_store::DocSummary>,
-    year_docs: Vec<openfatt_store::DocSummary>,
-}
-
-/// Tutto quello che le schede mostrano, calcolato una volta per ridisegno.
+/// Tutto quello che le schede mostrano, calcolato una volta per ogni cambio dell'archivio.
 struct Facts {
     today: NaiveDate,
     todo: Vec<Todo>,
@@ -493,7 +495,7 @@ struct Facts {
     open_sum: Decimal,
     overdue_sum: Decimal,
     overdue_count: usize,
-    oldest_overdue_days: i64,
+    oldest_overdue_days: usize,
     in30: Decimal,
     payables: Decimal,
     payables_overdue: Decimal,
@@ -524,17 +526,14 @@ struct Todo {
     go: Go,
 }
 
+#[derive(Clone)]
 enum Go {
     Nav(Nav),
     Generate(i64),
 }
 
-const WEEKDAYS: [&str; 7] = ["Lunedì", "Martedì", "Mercoledì", "Giovedì", "Venerdì", "Sabato", "Domenica"];
-const MONTHS: [&str; 12] = ["gennaio", "febbraio", "marzo", "aprile", "maggio", "giugno", "luglio", "agosto", "settembre", "ottobre", "novembre", "dicembre"];
-const MONTHS_SHORT: [&str; 12] = ["gen", "feb", "mar", "apr", "mag", "giu", "lug", "ago", "set", "ott", "nov", "dic"];
-
 fn long_date(d: NaiveDate) -> String {
-    format!("{} {} {} {}", WEEKDAYS[d.weekday().num_days_from_monday() as usize], d.day(), MONTHS[d.month0() as usize], d.year())
+    format!("{} {}", day_and_month(d), d.year())
 }
 
 fn sales_sign(k: DocKind) -> Option<Decimal> {
@@ -545,45 +544,45 @@ fn sales_sign(k: DocKind) -> Option<Decimal> {
     }
 }
 
-fn gather(ui: &Ui, s: &openfatt_store::Store, st: &mut State, today: NaiveDate) -> Facts {
+/// " e un altro", " e altri 3"; niente se non ce ne sono.
+fn and_more(n: usize) -> String {
+    match n {
+        0 => String::new(),
+        1 => " e un altro".into(),
+        n => format!(" e altri {}", n),
+    }
+}
+
+fn gather(ctx: &egui::Context, s: &openfatt_store::Store, today: NaiveDate) -> Facts {
     let company = s.company().unwrap_or_default();
     let first_month = {
         let m = today.month0() as i32 - 5;
         let (y, m) = if m < 0 { (today.year() - 1, m + 12) } else { (today.year(), m) };
         NaiveDate::from_ymd_opt(y, m as u32 + 1, 1).unwrap()
     };
-    let hd = st.data.get(s.generation(), &today, || HomeData {
-        out: s.einvoices(Direction::Out, "", None).unwrap_or_default(),
-        incoming: s.einvoices(Direction::In, "", None).unwrap_or_default().into_iter().filter(|e| e.status == EInvoiceStatus::Received).collect(),
-        without_fe: s.documents_without_einvoice().unwrap_or_default(),
-        dues: s.due_list(true, None).unwrap_or_default(),
-        under_min: s.stock_report("", None).unwrap_or_default().into_iter().filter(|r| r.under_min).collect(),
-        open_inv: s.inventory_sessions().unwrap_or_default().into_iter().find(|x| x.status == openfatt_store::InventoryStatus::Open),
-        recent_docs: s.documents(&openfatt_store::DocFilter { from: Some(first_month), ..Default::default() }).unwrap_or_default(),
-        year_docs: s.documents(&openfatt_store::DocFilter { year: Some(today.year()), status: Some(DocStatus::Issued), ..Default::default() }).unwrap_or_default(),
-    });
-    let out = &hd.out;
+    let out = s.einvoices_in(Direction::Out, &[EInvoiceStatus::Rejected, EInvoiceStatus::ToSend, EInvoiceStatus::Sent], None).unwrap_or_default();
+    let incoming = s.einvoices_in(Direction::In, &[EInvoiceStatus::Received], None).unwrap_or_default();
+    let without_fe = s.documents_without_einvoice().unwrap_or_default();
+    let dues = s.due_list(true, None).unwrap_or_default();
+    let under_min: Vec<_> = s.stock_with_minimum().unwrap_or_default().into_iter().filter(|r| r.under_min).collect();
+    let open_inv = s.inventory_sessions().unwrap_or_default().into_iter().find(|x| x.status == openfatt_store::InventoryStatus::Open);
+    let recent_docs = s.documents(&openfatt_store::DocFilter { from: Some(first_month), ..Default::default() }).unwrap_or_default();
+    let year_docs = s.documents(&openfatt_store::DocFilter { year: Some(today.year()), status: Some(DocStatus::Issued), ..Default::default() }).unwrap_or_default();
     let rejected: Vec<_> = out.iter().filter(|e| e.status == EInvoiceStatus::Rejected).collect();
     let ready: Vec<_> = out.iter().filter(|e| e.status == EInvoiceStatus::ToSend).collect();
     let sent = out.iter().filter(|e| e.status == EInvoiceStatus::Sent).count();
-    let incoming = &hd.incoming;
-    let without_fe = &hd.without_fe;
-    let dues = &hd.dues;
     let mut receivables: Vec<openfatt_store::DueRow> = dues.iter().filter(|d| d.customer_side() && !d.is_credit() && d.residual() > Decimal::ZERO).cloned().collect();
     receivables.sort_by_key(|d| d.date);
     // note di credito ai clienti ancora da compensare o rimborsare: riducono il da incassare
-    let open_credits: Decimal = dues.iter().filter(|d| d.customer_side() && d.is_credit()).map(|d| d.residual()).sum();
+    let open_credits: Decimal = dues.iter().filter(|d| d.customer_side() && d.is_credit()).map(|d| d.residual_eur()).sum();
     let overdue: Vec<_> = receivables.iter().filter(|d| d.date < today).collect();
-    let overdue_sum: Decimal = overdue.iter().map(|d| d.residual()).sum();
-    let open_sum: Decimal = receivables.iter().map(|d| d.residual()).sum::<Decimal>() - open_credits;
-    let in30: Decimal = receivables.iter().filter(|d| d.date >= today && d.date <= today + chrono::Duration::days(30)).map(|d| d.residual()).sum();
+    let overdue_sum: Decimal = overdue.iter().map(|d| d.residual_eur()).sum();
+    let open_sum: Decimal = receivables.iter().map(|d| d.residual_eur()).sum::<Decimal>() - open_credits;
+    let in30: Decimal = receivables.iter().filter(|d| d.date >= today && d.date <= today + chrono::Duration::days(30)).map(|d| d.residual_eur()).sum();
     let payable_rows: Vec<_> = dues.iter().filter(|d| !d.customer_side() && !d.is_credit() && d.residual() > Decimal::ZERO).collect();
-    let payables_overdue: Decimal = payable_rows.iter().filter(|d| d.date < today).map(|d| d.residual()).sum();
-    let supplier_credits: Decimal = dues.iter().filter(|d| !d.customer_side() && d.is_credit()).map(|d| d.residual()).sum();
-    let payables: Decimal = payable_rows.iter().map(|d| d.residual()).sum::<Decimal>() - supplier_credits;
-    let under_min = &hd.under_min;
-    let open_inv = &hd.open_inv;
-    let recent_docs = &hd.recent_docs;
+    let payables_overdue: Decimal = payable_rows.iter().filter(|d| d.date < today).map(|d| d.residual_eur()).sum();
+    let supplier_credits: Decimal = dues.iter().filter(|d| !d.customer_side() && d.is_credit()).map(|d| d.residual_eur()).sum();
+    let payables: Decimal = payable_rows.iter().map(|d| d.residual_eur()).sum::<Decimal>() - supplier_credits;
     let drafts: Vec<_> = recent_docs.iter().filter(|d| d.status == DocStatus::Draft).collect();
 
     let mut todo: Vec<Todo> = Vec::new();
@@ -595,7 +594,7 @@ fn gather(ui: &Ui, s: &openfatt_store::Store, st: &mut State, today: NaiveDate) 
             desc: "Ragione sociale, partita IVA, sede e regime fiscale servono per emettere fatture".into(),
             amount: None,
             action_icon: icon::GEAR_SIX,
-            action: "Apri impostazioni",
+            action: "Apri opzioni",
             go: Go::Nav(Nav::Go(Screen::Settings)),
         });
     }
@@ -611,21 +610,17 @@ fn gather(ui: &Ui, s: &openfatt_store::Store, st: &mut State, today: NaiveDate) 
             go: Go::Nav(e.document_id.map(Nav::OpenDocument).unwrap_or(Nav::Go(Screen::EInvoicesOut))),
         });
     }
-    // tutto quello che segue si legge dall'archivio solo quando cambia (non a ogni ridisegno)
     let gen = s.generation();
-    let ctx = ui.ctx().clone();
-    let (to_remind, _) = super::memo(&ctx, "home_reminders", gen, today, || {
-        let tpl = crate::mailer::templates(s);
-        s.reminder_candidates(today, tpl.grace_days, tpl.min_days_between).unwrap_or_default().into_iter().filter(|c| !c.recently_reminded).collect::<Vec<_>>()
-    });
+    let tpl = crate::mailer::templates(s);
+    let to_remind: Vec<_> = s.reminder_candidates(today, tpl.grace_days, tpl.min_days_between).unwrap_or_default().into_iter().filter(|c| !c.recently_reminded).collect();
     if !to_remind.is_empty() {
         let n = to_remind.len();
         let names: Vec<String> = to_remind.iter().take(3).map(|c| c.party_name.clone()).collect();
         todo.push(Todo {
             icon: icon::ENVELOPE_SIMPLE,
             bad: true,
-            title: if n == 1 { "1 cliente da sollecitare".to_string() } else { format!("{} clienti da sollecitare", n) },
-            desc: format!("{}{}", names.join(", "), if n > 3 { format!(" e altri {}", n - 3) } else { String::new() }),
+            title: count(n, "cliente da sollecitare", "clienti da sollecitare"),
+            desc: format!("{}{}", names.join(", "), and_more(n.saturating_sub(3))),
             amount: Some(to_remind.iter().map(|c| c.overdue_total).sum()),
             action_icon: icon::PAPER_PLANE_TILT,
             action: "Prepara solleciti",
@@ -633,14 +628,16 @@ fn gather(ui: &Ui, s: &openfatt_store::Store, st: &mut State, today: NaiveDate) 
         });
     }
     // versamento IVA dell'ultimo periodo chiuso, se la scadenza è vicina
-    if let Ok(vs) = super::memo(&ctx, "vat_settings", gen, (), || s.vat_settings().map_err(|e| e.to_string())).0.as_ref() {
+    let mut vat_listed = false;
+    if let Ok(vs) = super::memo(ctx, "vat_settings", gen, (), || s.vat_settings().map_err(|e| e.to_string())).0.as_ref() {
         let cur = openfatt_core::vat::Period::containing(today, vs.periodicity);
         let last = if cur.index > 1 { openfatt_core::vat::Period { index: cur.index - 1, ..cur } } else { openfatt_core::vat::Period::new(cur.year - 1, cur.count(), vs.periodicity) };
         let due = last.payment_due();
-        if due >= today - chrono::Duration::days(60) && due <= today + chrono::Duration::days(12) {
-            let (liq, _) = super::memo(&ctx, "home_vat", gen, (last.year, last.index), || s.vat_liquidations(last.year, last.index).ok().and_then(|y| y.into_iter().last()));
-            if let Some((_, l)) = liq.as_ref() {
+        // il versamento trimestrale di un forfettario è fra le scadenze fiscali
+        if due >= today - chrono::Duration::days(60) && due <= today + chrono::Duration::days(12) && s.flat_vat(last.year).is_ok_and(|q| q.is_empty()) {
+            if let Some((_, l)) = s.vat_liquidations(last.year, last.index).ok().and_then(|y| y.into_iter().last()) {
                 if l.pay_now && l.inputs.paid_on.is_none() {
+                    vat_listed = true;
                     todo.push(Todo {
                         icon: icon::PERCENT,
                         bad: due < today,
@@ -655,19 +652,38 @@ fn gather(ui: &Ui, s: &openfatt_store::Store, st: &mut State, today: NaiveDate) 
             }
         }
     }
+    // altre scadenze fiscali dei prossimi dieci giorni; quelle passate solo se il programma
+    // conosce l'importo (delle altre non può sapere se sono state fatte)
+    if !company.vat_number.is_empty() {
+        let mut taxes = s.tax_deadlines(today - chrono::Duration::days(15), today + chrono::Duration::days(10), today).unwrap_or_default();
+        taxes.retain(|d| d.open() && (d.date >= today || d.amount.is_some()));
+        for d in taxes.iter().filter(|d| !(vat_listed && d.duty == openfatt_store::TaxDuty::Vat && d.amount.is_some())).take(3) {
+            let (action, nav) = super::agenda::deadline_action(d).unwrap_or(("Apri l'agenda", Nav::Go(Screen::Extra(super::business::Extra::Agenda))));
+            todo.push(Todo {
+                icon: icon::CALENDAR_BLANK,
+                bad: d.date <= today,
+                title: d.title.clone(),
+                desc: format!("entro il {} · {}", d.date.format("%d/%m/%Y"), d.detail),
+                amount: d.amount,
+                action_icon: icon::CALENDAR_CHECK,
+                action,
+                go: Go::Nav(nav),
+            });
+        }
+    }
     // distinte bancarie: Ri.Ba./SDD in scadenza entro 30 giorni, bonifici entro 7
-    for (kind, days, tab, title, action) in [
-        (openfatt_store::BankKind::Riba, 30, super::bank::Tab::Riba, "Ri.Ba. da presentare in banca", "Crea distinta"),
-        (openfatt_store::BankKind::Sdd, 30, super::bank::Tab::Sdd, "Addebiti SDD da presentare", "Crea distinta"),
-        (openfatt_store::BankKind::Sct, 7, super::bank::Tab::Sct, "Bonifici a fornitori da disporre", "Prepara bonifici"),
+    for (kind, days, tab, (one, many), action) in [
+        (openfatt_store::BankKind::Riba, 30, super::bank::Tab::Riba, ("Ri.Ba. da presentare in banca", "Ri.Ba. da presentare in banca"), "Crea distinta"),
+        (openfatt_store::BankKind::Sdd, 30, super::bank::Tab::Sdd, ("addebito SDD da presentare", "addebiti SDD da presentare"), "Crea distinta"),
+        (openfatt_store::BankKind::Sct, 7, super::bank::Tab::Sct, ("bonifico a fornitore da disporre", "bonifici a fornitori da disporre"), "Prepara bonifici"),
     ] {
-        let (list, _) = super::memo(&ctx, ("home_bank", kind), gen, today, || s.bank_pending(kind).unwrap_or_default().into_iter().filter(|d| d.date <= today + chrono::Duration::days(days)).collect::<Vec<_>>());
+        let list: Vec<_> = s.bank_pending(kind).unwrap_or_default().into_iter().filter(|d| d.date <= today + chrono::Duration::days(days)).collect();
         if !list.is_empty() {
             let first = list.iter().map(|d| d.date).min().unwrap();
             todo.push(Todo {
                 icon: if kind == openfatt_store::BankKind::Sct { icon::ARROW_SQUARE_UP_RIGHT } else { icon::BANK },
                 bad: first < today,
-                title: format!("{} {}", list.len(), title),
+                title: count(list.len(), one, many),
                 desc: format!("{} · prima scadenza {}", list.iter().map(|d| d.party_name.clone()).collect::<std::collections::BTreeSet<_>>().into_iter().collect::<Vec<_>>().join(", "), first.format("%d/%m/%Y")),
                 amount: Some(list.iter().map(|d| d.residual()).sum()),
                 action_icon: icon::FILE_ARROW_DOWN,
@@ -681,9 +697,9 @@ fn gather(ui: &Ui, s: &openfatt_store::Store, st: &mut State, today: NaiveDate) 
         todo.push(Todo {
             icon: icon::CLOCK_COUNTDOWN,
             bad: true,
-            title: format!("{} scaduta da {} {}", d.doc_label, days, if days == 1 { "giorno" } else { "giorni" }),
+            title: format!("{} scaduta da {}", d.doc_label, count(days as usize, "giorno", "giorni")),
             desc: format!("{} · scadenza {}", d.party_name, d.date.format("%d/%m/%Y")),
-            amount: Some(d.residual()),
+            amount: Some(d.residual_eur()),
             action_icon: icon::HAND_COINS,
             action: "Registra incasso",
             go: Go::Nav(Nav::PayDue(d.id)),
@@ -693,23 +709,21 @@ fn gather(ui: &Ui, s: &openfatt_store::Store, st: &mut State, today: NaiveDate) 
         todo.push(Todo {
             icon: icon::CLOCK_COUNTDOWN,
             bad: true,
-            title: format!("Altre {} scadenze non incassate", overdue.len() - 3),
+            title: if overdue.len() == 4 { "Un'altra scadenza non incassata".into() } else { format!("Altre {} scadenze non incassate", overdue.len() - 3) },
             desc: "Scadenze passate dei clienti".into(),
-            amount: Some(overdue.iter().skip(3).map(|d| d.residual()).sum()),
+            amount: Some(overdue.iter().skip(3).map(|d| d.residual_eur()).sum()),
             action_icon: icon::CALENDAR_CHECK,
             action: "Scadenzario",
             go: Go::Nav(Nav::Go(Screen::Dues)),
         });
     }
-    let first_ids: Vec<i64> = without_fe.iter().take(4).copied().collect();
-    let (without_docs, _) = super::memo(&ctx, "home_without_fe", gen, first_ids.clone(), || first_ids.iter().filter_map(|id| s.document(*id).ok()).collect::<Vec<_>>());
-    for d in without_docs.iter() {
+    for d in without_fe.iter().take(4).filter_map(|id| s.document(*id).ok()) {
         todo.push(Todo {
             icon: icon::PAPER_PLANE_TILT,
             bad: false,
             title: format!("{} {} da trasmettere allo SdI", d.kind.label(), d.number_label()),
             desc: format!("{} · emessa il {}", d.party.display_name(), d.date.format("%d/%m/%Y")),
-            amount: openfatt_core::calc::compute(d).ok().map(|t| t.total),
+            amount: openfatt_core::calc::compute(&d).ok().map(|t| t.total),
             action_icon: icon::FILE_ARROW_UP,
             action: "Genera XML",
             go: Go::Generate(d.id),
@@ -732,7 +746,7 @@ fn gather(ui: &Ui, s: &openfatt_store::Store, st: &mut State, today: NaiveDate) 
         todo.push(Todo {
             icon: icon::TRAY_ARROW_DOWN,
             bad: false,
-            title: if incoming.len() == 1 { "1 fattura ricevuta da registrare".into() } else { format!("{} fatture ricevute da registrare", incoming.len()) },
+            title: count(incoming.len(), "fattura ricevuta da registrare", "fatture ricevute da registrare"),
             desc: names.join(" · "),
             amount: Some(incoming.iter().map(|e| e.total).sum()),
             action_icon: icon::CHECK,
@@ -753,7 +767,7 @@ fn gather(ui: &Ui, s: &openfatt_store::Store, st: &mut State, today: NaiveDate) 
         });
     }
     if let Some(r) = under_min.first() {
-        let more = if under_min.len() > 1 { format!(" e altri {}", under_min.len() - 1) } else { String::new() };
+        let more = and_more(under_min.len() - 1);
         todo.push(Todo {
             icon: icon::PACKAGE,
             bad: false,
@@ -766,19 +780,19 @@ fn gather(ui: &Ui, s: &openfatt_store::Store, st: &mut State, today: NaiveDate) 
         });
     }
     if let Some(inv) = &open_inv {
-        let (t, _) = super::memo(&ctx, "home_inventory", gen, inv.id, || s.inventory_totals(inv.id).unwrap_or_default());
+        let (lines, counted) = s.inventory_progress().unwrap_or_default().get(&inv.id).copied().unwrap_or_default();
         todo.push(Todo {
             icon: icon::LIST_CHECKS,
             bad: false,
             title: format!("Inventario {} in corso", inv.warehouse),
-            desc: format!("contati {} articoli su {}", t.counted, t.lines),
+            desc: format!("righe contate: {} su {}", counted, lines),
             amount: None,
             action_icon: icon::ARROW_RIGHT,
             action: "Continua",
             go: Go::Nav(Nav::Go(Screen::Inventory)),
         });
     }
-    let (rec, _) = super::memo(&ctx, "home_recurrences", gen, today, || s.due_recurrences(today).unwrap_or_default());
+    let rec = s.due_recurrences(today).unwrap_or_default();
     if !rec.is_empty() {
         todo.push(Todo {
             icon: icon::REPEAT,
@@ -791,13 +805,13 @@ fn gather(ui: &Ui, s: &openfatt_store::Store, st: &mut State, today: NaiveDate) 
             go: Go::Nav(Nav::Go(Screen::Extra(super::business::Extra::Recurring))),
         });
     }
-    let (agenda, _) = super::memo(&ctx, "home_agenda_week", gen, today, || s.agenda(today, today + chrono::Duration::days(7)).unwrap_or_default().into_iter().filter(|a| !a.done).collect::<Vec<_>>());
-    let (late, _) = super::memo(&ctx, "home_agenda_late", gen, today, || s.agenda_overdue(today).unwrap_or_default());
+    let agenda: Vec<_> = s.agenda(today, today + chrono::Duration::days(7)).unwrap_or_default().into_iter().filter(|a| !a.done).collect();
+    let late = s.agenda_overdue(today).unwrap_or_default();
     if !late.is_empty() {
         todo.push(Todo {
             icon: icon::CALENDAR_BLANK,
             bad: true,
-            title: if late.len() == 1 { "1 attività arretrata in agenda".into() } else { format!("{} attività arretrate in agenda", late.len()) },
+            title: count(late.len(), "attività arretrata in agenda", "attività arretrate in agenda"),
             desc: format!("la più vecchia del {}", late.first().map(|a| a.date.format("%d/%m/%Y").to_string()).unwrap_or_default()),
             amount: None,
             action_icon: icon::CALENDAR_BLANK,
@@ -820,14 +834,13 @@ fn gather(ui: &Ui, s: &openfatt_store::Store, st: &mut State, today: NaiveDate) 
             .sum();
         month_values.push(v.to_f64().unwrap_or(0.0));
     }
-    let year_total: Decimal = hd.year_docs.iter().filter_map(|d| sales_sign(d.kind).map(|k| k * d.total)).sum();
+    let year_total: Decimal = year_docs.iter().filter_map(|d| sales_sign(d.kind).map(|k| k * d.total)).sum();
 
     Facts {
         today,
         todo,
         overdue_count: overdue.len(),
-        oldest_overdue_days: overdue.first().map(|d| (today - d.date).num_days()).unwrap_or(0),
-        receivables: receivables.clone(),
+        oldest_overdue_days: overdue.first().map(|d| (today - d.date).num_days()).unwrap_or(0) as usize,
         open_sum,
         overdue_sum,
         in30,
@@ -842,10 +855,11 @@ fn gather(ui: &Ui, s: &openfatt_store::Store, st: &mut State, today: NaiveDate) 
         sent,
         to_generate: without_fe.len(),
         to_register: incoming.len(),
-        agenda: agenda.as_ref().clone(),
+        agenda,
         agenda_late: late.len(),
-        under_min: under_min.clone(),
         recent: recent_docs.iter().take(8).cloned().collect(),
+        under_min,
+        receivables,
     }
 }
 
@@ -871,25 +885,13 @@ pub fn show(ui: &mut Ui, cx: &mut Ctx, st: &mut State) {
     let today = chrono::Local::now().date_naive();
     let company = s.company().unwrap_or_default();
 
-    if let Some((title, issues)) = &st.issues {
-        let mut close = false;
-        crate::ui::theme::window(title.as_str()).collapsible(false).default_width(640.0).show(ui.ctx(), |ui| {
-            egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
-                for i in issues {
-                    ui.label(i.to_string());
-                }
-            });
-            if theme::button(ui, "", "Chiudi").clicked() {
-                close = true;
-            }
-        });
-        if close {
-            st.issues = None;
-        }
-    }
-
     st.sync(s);
-    let f = gather(ui, s, st, today);
+    let (f, _) = super::memo(ui.ctx(), "scrivania", s.generation(), today, || gather(ui.ctx(), s, today));
+    // un post-it con qualcosa di scritto non sparisce per un clic sbagliato
+    let ask = st.drop_note.take().and_then(|id| st.notes.iter().find(|n| n.id == id)).map(|n| (n.id as i64, format!("Eliminare questo post-it?\n\n{}", truncate(n.text.trim(), 160))));
+    if let Some(id) = super::widgets::ask_first(ui.ctx(), "Elimina post-it", ask) {
+        st.notes.retain(|n| n.id != id as u64);
+    }
     let mut acts: Vec<Act> = Vec::new();
     let mut go: Vec<Go> = Vec::new();
 
@@ -929,7 +931,7 @@ pub fn show(ui: &mut Ui, cx: &mut Ctx, st: &mut State) {
         match g {
             Go::Nav(n) => cx.nav.push(n),
             Go::Generate(id) => {
-                super::documents::generate_einvoices(cx, &[id], &mut st.issues);
+                super::documents::generate_einvoices(cx, &[id]);
                 cx.nav.push(Nav::Go(Screen::EInvoicesOut));
             }
         }
@@ -994,7 +996,13 @@ fn apply(st: &mut State, a: Act, today: NaiveDate) {
             st.notes.push(Note { id, text: String::new(), color, done: false, date: today });
             st.focus_note = Some(id);
         }
-        Act::RemoveNote(id) => st.notes.retain(|n| n.id != id),
+        Act::RemoveNote(id) => {
+            if st.notes.iter().any(|n| n.id == id && !n.text.trim().is_empty()) {
+                st.drop_note = Some(id);
+            } else {
+                st.notes.retain(|n| n.id != id);
+            }
+        }
         Act::Appearance => {}
     }
 }
@@ -1015,7 +1023,7 @@ fn greeting(ui: &mut Ui, company: &openfatt_core::model::Company, f: &Facts) {
                 if f.todo.is_empty() {
                     "nessuna attività in sospeso".into()
                 } else if urgent > 0 {
-                    format!("{} attività, {} urgenti", f.todo.len(), urgent)
+                    format!("{} attività, {}", f.todo.len(), count(urgent, "urgente", "urgenti"))
                 } else {
                     format!("{} attività da completare", f.todo.len())
                 },
@@ -1036,6 +1044,7 @@ fn edit_banner(ui: &mut Ui, st: &State, acts: &mut Vec<Act>) {
         ui.set_width(ui.available_width());
         let hidden: Vec<Card> = st.cards.iter().filter(|c| c.hidden).map(|c| c.kind).collect();
         super::theme::split_row(ui, "home:1051", |ui| {
+            ui.set_min_height(36.0);
             ui.label(RichText::new(icon::SLIDERS_HORIZONTAL).size(18.0).color(t.main));
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 1.0;
@@ -1054,7 +1063,7 @@ fn edit_banner(ui: &mut Ui, st: &State, acts: &mut Vec<Act>) {
                 }
                 ui.add_enabled_ui(!hidden.is_empty(), |ui| {
                     let b = theme::button_widget(icon::PLUS, &if hidden.is_empty() { "Tutte le schede sono visibili".to_string() } else { format!("Aggiungi scheda ({})", hidden.len()) });
-                    egui::menu::menu_custom_button(ui, b, |ui| {
+                    theme::menu_with(ui, b, |ui| {
                         for k in &hidden {
                             if ui.button(format!("{}  {}", k.icon(), k.title())).clicked() {
                                 acts.push(Act::Show(*k));
@@ -1142,7 +1151,7 @@ fn board(ui: &mut Ui, cx: &mut Ctx, st: &mut State, f: &Facts, acts: &mut Vec<Ac
             let text = format!("{}  {}", c.kind.icon(), c.kind.title());
             let g = p.layout_no_wrap(text, egui::FontId::new(14.0, theme::medium_family()), Color32::WHITE);
             let r = egui::Rect::from_min_size(pos + Vec2::new(14.0, 10.0), g.size() + Vec2::new(24.0, 14.0));
-            p.rect_filled(r.translate(Vec2::new(0.0, 3.0)), 10, Color32::from_black_alpha(40));
+            p.rect_filled(r.translate(Vec2::new(0.0, 3.0)), 10, super::dark::shade(40));
             p.rect_filled(r, 10, slot_accent(c));
             p.galley(r.min + Vec2::new(12.0, 7.0), g, Color32::WHITE);
             ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
@@ -1169,7 +1178,7 @@ fn card(ui: &mut Ui, cx: &mut Ctx, st: &mut State, f: &Facts, i: usize, target: 
         .stroke(stroke)
         .corner_radius(12)
         .inner_margin(Margin { left: 16, right: 14, top: 12, bottom: 14 })
-        .shadow(egui::epaint::Shadow { offset: [0, 1], blur: 6, spread: 0, color: Color32::from_black_alpha(10) });
+        .shadow(egui::epaint::Shadow { offset: [0, 1], blur: 6, spread: 0, color: super::dark::shade(10) });
     let pad_v = 12.0 + 14.0 + 2.0;
     let r = frame.show(ui, |ui| {
         if being_dragged {
@@ -1178,7 +1187,7 @@ fn card(ui: &mut Ui, cx: &mut Ctx, st: &mut State, f: &Facts, i: usize, target: 
         ui.set_width(ui.available_width());
         // intestazione
         super::theme::split_row(ui, "home:1195", |ui| {
-            ui.set_min_height(28.0);
+            ui.set_min_height(if editing { 36.0 } else { 28.0 });
             if editing {
                 let h = ui.add(egui::Label::new(RichText::new(icon::DOTS_SIX_VERTICAL).size(20.0).color(theme::MUTED)).sense(Sense::drag())).on_hover_text("Trascina per spostare la scheda").on_hover_cursor(egui::CursorIcon::Grab);
                 h.dnd_set_drag_payload(i);
@@ -1202,10 +1211,9 @@ fn card(ui: &mut Ui, cx: &mut Ctx, st: &mut State, f: &Facts, i: usize, target: 
         ui.add_space(if slot.kind.kpi() { 2.0 } else { 8.0 });
         theme::with_section(slot.kind.section(), || body(ui, cx, st, f, &slot, accent, acts, go));
         let natural = ui.min_rect().height() + pad_v;
-        // pareggia l'altezza con le altre schede della riga
-        if target > natural + 0.5 {
-            ui.add_space(target - natural);
-        }
+        // pareggia l'altezza con le altre schede della riga (uno spazio aggiunto in fondo
+        // conterebbe anche la distanza fra gli elementi, e le schede verrebbero diverse)
+        ui.expand_to_include_y(ui.min_rect().top() + target - pad_v);
         natural
     });
     // filo colorato in alto per i riepiloghi
@@ -1274,10 +1282,8 @@ fn edit_controls(ui: &mut Ui, slot: &Slot, i: usize, accent: Color32, acts: &mut
             ui.painter().rect(r, cr, bg, Stroke::new(1.0_f32, if on { accent } else { theme::BORDER }), egui::StrokeKind::Inside);
             let fg = if on { Color32::WHITE } else if allowed { theme::INK } else { theme::CONTROL };
             ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, label, egui::FontId::new(12.0, theme::medium_family()), fg);
-            if allowed {
-                if resp.on_hover_text(tip).clicked() {
-                    acts.push(Act::Span(i, n));
-                }
+            if allowed && resp.on_hover_text(tip).clicked() {
+                acts.push(Act::Span(i, n));
             }
         }
     });
@@ -1297,7 +1303,7 @@ fn header_right(ui: &mut Ui, kind: Card, f: &Facts, st: &mut State, _accent: Col
                     st.todo_all = !st.todo_all;
                 }
             } else {
-                ui.label(RichText::new(if n == 1 { "1 attività".into() } else { format!("{} attività", n) }).size(13.0).color(MUTED));
+                ui.label(RichText::new(count(n, "attività", "attività")).size(13.0).color(MUTED));
             }
         }
         Card::Incoming => {
@@ -1349,7 +1355,7 @@ fn body(ui: &mut Ui, _cx: &mut Ctx, st: &mut State, f: &Facts, slot: &Slot, acce
             split_bar(ui, &[(f.overdue_sum, NEGATIVE, "scaduto"), (f.in30, accent, "entro 30 giorni"), (rest, theme::mix(Color32::WHITE, accent, 0.3), "più avanti")]);
         }
         Card::Overdue => {
-            let sub = if f.overdue_count == 0 { "nessuna scadenza passata".to_string() } else { format!("{} scadenze · la più vecchia da {} giorni", f.overdue_count, f.oldest_overdue_days) };
+            let sub = if f.overdue_count == 0 { "nessuna scadenza passata".to_string() } else { format!("{} · la più vecchia da {}", count(f.overdue_count, "scadenza", "scadenze"), count(f.oldest_overdue_days, "giorno", "giorni")) };
             kpi(ui, eur(f.overdue_sum), if f.overdue_sum.is_zero() { theme::INK } else { NEGATIVE }, &sub, go, Nav::Reminders)
         }
         Card::Revenue => {
@@ -1358,7 +1364,7 @@ fn body(ui: &mut Ui, _cx: &mut Ctx, st: &mut State, f: &Facts, slot: &Slot, acce
             sparkline(ui, &f.month_values, accent);
         }
         Card::Payables => {
-            let sub = if f.payables_overdue > Decimal::ZERO { format!("di cui scaduti € {}", eur(f.payables_overdue)) } else { format!("{} scadenze aperte", f.payables_count) };
+            let sub = if f.payables_overdue > Decimal::ZERO { format!("di cui scaduti € {}", eur(f.payables_overdue)) } else { count(f.payables_count, "scadenza aperta", "scadenze aperte") };
             kpi(ui, eur(f.payables), theme::INK, &sub, go, Nav::Payments(super::ledger::PayView::Out));
         }
         Card::Todo => {
@@ -1375,17 +1381,14 @@ fn body(ui: &mut Ui, _cx: &mut Ctx, st: &mut State, f: &Facts, slot: &Slot, acce
                     theme::rule(ui);
                 }
                 if todo_row(ui, t) {
-                    go.push(match &t.go {
-                        Go::Nav(n) => Go::Nav(clone_nav(n)),
-                        Go::Generate(id) => Go::Generate(*id),
-                    });
+                    go.push(t.go.clone());
                 }
             }
         }
         Card::Shortcuts => shortcuts(ui, st, acts, go),
         Card::Notes => notes(ui, st, acts),
         Card::Chart => {
-            theme::bar_chart(ui, &f.month_labels, &f.month_values, 180.0, |v| {
+            theme::bar_chart(ui, &f.month_labels, &f.month_values, f.month_values.len().checked_sub(1), 180.0, |v| {
                 if v >= 1000.0 {
                     eur(Decimal::from_f64_retain(v).unwrap_or_default().round()).trim_end_matches(",00").to_string()
                 } else {
@@ -1419,13 +1422,13 @@ fn body(ui: &mut Ui, _cx: &mut Ctx, st: &mut State, f: &Facts, slot: &Slot, acce
                         ui.add(egui::Label::new(RichText::new(format!("{}{}", short_doc(&d.doc_label), if late { " · scaduta" } else { "" })).size(12.0).color(if late { NEGATIVE } else { MUTED })).truncate());
                     });
                     }, |ui| {
-                        ui.label(theme::medium(eur(d.residual())));
+                        ui.label(theme::medium(eur(d.residual_eur())));
                     });
             }
         }
         Card::Agenda => {
             if f.agenda_late > 0 {
-                ui.label(RichText::new(format!("{}  {} attività arretrate", icon::WARNING_CIRCLE, f.agenda_late)).size(13.0).color(NEGATIVE));
+                ui.label(RichText::new(format!("{}  {}", icon::WARNING_CIRCLE, count(f.agenda_late, "attività arretrata", "attività arretrate"))).size(13.0).color(NEGATIVE));
                 ui.add_space(4.0);
             }
             if f.agenda.is_empty() {
@@ -1435,20 +1438,28 @@ fn body(ui: &mut Ui, _cx: &mut Ctx, st: &mut State, f: &Facts, slot: &Slot, acce
                 if k > 0 {
                     theme::rule(ui);
                 }
-                ui.horizontal(|ui| {
+                let row = ui.horizontal(|ui| {
                     ui.set_min_height(40.0);
+                    ui.set_width(ui.available_width());
                     date_block(ui, a.date, false);
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 0.0;
-                        ui.add(egui::Label::new(theme::medium(&a.title)).truncate());
-                        let when = if a.date == f.today { "oggi".to_string() } else { WEEKDAYS[a.date.weekday().num_days_from_monday() as usize].to_lowercase() };
-                        ui.label(RichText::new(if a.time.is_empty() { when } else { format!("{} alle {}", when, a.time) }).size(12.0).color(MUTED));
+                        ui.add(egui::Label::new(theme::medium(&a.title)).truncate().selectable(false));
+                        let when = if a.date == f.today { "oggi" } else { weekday(a.date) };
+                        ui.add(egui::Label::new(RichText::new(if a.time.is_empty() { when.to_string() } else { format!("{} alle {}", when, a.time) }).size(12.0).color(MUTED)).selectable(false));
                     });
                 });
+                let row = row.response.interact(Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Apri l'impegno");
+                if row.hovered() {
+                    ui.painter().rect_stroke(row.rect.expand2(Vec2::new(4.0, 0.0)), 6, Stroke::new(1.0_f32, theme::CONTROL), egui::StrokeKind::Inside);
+                }
+                if row.clicked() {
+                    go.push(Go::Nav(Nav::Appointment(a.clone())));
+                }
             }
             ui.add_space(4.0);
             if theme::ghost(ui, true, icon::PLUS, "Nuovo impegno").clicked() {
-                go.push(Go::Nav(Nav::Go(Screen::Extra(super::business::Extra::Agenda))));
+                go.push(Go::Nav(Nav::Appointment(openfatt_store::AgendaItem { date: f.today, ..Default::default() })));
             }
         }
         Card::EInvoices => {
@@ -1546,7 +1557,11 @@ fn split_bar(ui: &mut Ui, parts: &[(Decimal, Color32, &str)]) {
             if v.is_zero() {
                 continue;
             }
-            ui.label(RichText::new(format!("{} {}", icon::CIRCLE, label)).size(11.5).color(*c));
+            let mut key = egui::text::LayoutJob::default();
+            for (text, space, color) in [(icon::CIRCLE, 0.0, *c), (*label, 4.0, theme::MUTED)] {
+                key.append(text, space, egui::TextFormat { font_id: egui::FontId::proportional(11.5), color, ..Default::default() });
+            }
+            ui.label(key);
         }
     });
 }
@@ -1696,7 +1711,7 @@ fn note(ui: &mut Ui, n: &mut Note, size: Vec2, focus: Option<u64>, acts: &mut Ve
     let ink = theme::mix(edge, Color32::BLACK, 0.62);
     let p = ui.painter().clone();
     // ombra e foglio con l'angolo in basso a destra un po' sollevato
-    p.rect_filled(r.translate(Vec2::new(1.0, 3.0)), 6, Color32::from_black_alpha(16));
+    p.rect_filled(r.translate(Vec2::new(1.0, 3.0)), 6, super::dark::shade(16));
     p.rect_filled(r, CornerRadius { nw: 4, ne: 4, sw: 4, se: 14 }, bg);
     p.rect_filled(egui::Rect::from_min_size(r.min, Vec2::new(r.width(), 22.0)), CornerRadius { nw: 4, ne: 4, sw: 0, se: 0 }, theme::mix(bg, edge, 0.45));
     p.text(egui::pos2(r.left() + 12.0, r.top() + 11.0), egui::Align2::LEFT_CENTER, icon::PUSH_PIN, egui::FontId::proportional(13.0), ink);
@@ -1749,10 +1764,7 @@ fn recent(ui: &mut Ui, f: &Facts, go: &mut Vec<Go>) {
         return;
     }
     egui::Grid::new("recent").num_columns(5).spacing([24.0, 0.0]).min_row_height(34.0).show(ui, |ui| {
-        for h in ["Documento", "Data", "Cliente / fornitore", "Totale", "Stato"] {
-            ui.label(RichText::new(h).size(12.0).color(MUTED));
-        }
-        ui.end_row();
+        super::widgets::heads(ui, &["Documento", "Data", "Cliente / fornitore", ">Totale", "Stato"]);
         for d in f.recent.iter().take(6) {
             if ui.add(egui::Label::new(theme::medium(format!("{} {}", d.kind.label(), d.number_label))).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                 go.push(Go::Nav(Nav::OpenDocument(d.id)));
@@ -1807,6 +1819,9 @@ fn todo_row(ui: &mut Ui, t: &Todo) -> bool {
         ui.vertical(|ui| {
             ui.set_width((w - if narrow { 130.0 } else { 270.0 }).max(120.0));
             ui.spacing_mut().item_spacing.y = 1.0;
+            // le due righe a metà altezza, come l'icona e il pulsante
+            let two = ui.text_style_height(&egui::TextStyle::Body) + ui.fonts(|f| f.row_height(&egui::FontId::proportional(12.5))) + 1.0;
+            ui.add_space(((48.0 - two) / 2.0).max(0.0));
             ui.add(egui::Label::new(theme::medium(&t.title)).truncate());
             ui.add(egui::Label::new(RichText::new(&t.desc).size(12.5).color(MUTED)).truncate());
         });
@@ -1833,27 +1848,6 @@ fn first_line(s: &str) -> String {
     truncate(s.lines().next().unwrap_or(""), 80)
 }
 
-fn truncate(s: &str, n: usize) -> String {
-    if s.chars().count() <= n {
-        s.to_string()
-    } else {
-        format!("{}…", s.chars().take(n - 1).collect::<String>())
-    }
-}
-
-fn clone_nav(n: &Nav) -> Nav {
-    match n {
-        Nav::Go(s) => Nav::Go(*s),
-        Nav::OpenDocument(id) => Nav::OpenDocument(*id),
-        Nav::PecSend(id) => Nav::PecSend(*id),
-        Nav::Reminders => Nav::Reminders,
-        Nav::BankTab(t) => Nav::BankTab(*t),
-        Nav::VatTab(t) => Nav::VatTab(*t),
-        Nav::PayDue(id) => Nav::PayDue(*id),
-        _ => Nav::Go(Screen::Home),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1863,6 +1857,66 @@ mod tests {
         let st = State::default();
         let p = st.prefs();
         assert!(p.cards.is_empty() && p.shortcuts.is_none() && p.notes.is_empty());
+    }
+
+    /// Ogni scorciatoia del catalogo apre qualcosa.
+    #[test]
+    fn scorciatoie_tutte_collegate() {
+        for s in SHORTCUTS {
+            assert!(shortcut_nav(s.code).is_some(), "{}", s.code);
+        }
+        assert!(DEFAULT_SHORTCUTS.iter().all(|c| shortcut(c).is_some()));
+        assert_eq!((count(1, "scadenza", "scadenze"), and_more(1), and_more(4), and_more(0)), ("1 scadenza".into(), " e un altro".into(), " e altri 4".into(), String::new()));
+    }
+
+    /// Schede della stessa riga alte uguali; un post-it scritto si elimina solo confermando.
+    #[test]
+    fn schede_pari_e_post_it_protetti() {
+        use crate::ui::headless::Headless;
+        let s = openfatt_store::Store::open_in_memory().unwrap();
+        crate::demo::populate(&s).unwrap();
+        let mut st = State::demo(false);
+        let (mut nav, mut msgs) = (Vec::new(), crate::ui::Msgs::default());
+        let mut x = Headless::new();
+        macro_rules! draw {
+            () => {
+                &mut |c: &egui::Context| {
+                    egui::CentralPanel::default().show(c, |ui| show(ui, &mut Ctx { store: &s, msgs: &mut msgs, nav: &mut nav }, &mut st));
+                }
+            };
+        }
+        for _ in 0..4 {
+            x.settle(draw!());
+        }
+        // i riquadri delle schede: angoli da 12 e fondo bianco
+        fn frames_in(s: &egui::Shape, out: &mut Vec<egui::Rect>) {
+            match s {
+                egui::Shape::Vec(v) => v.iter().for_each(|s| frames_in(s, out)),
+                egui::Shape::Rect(r) if r.corner_radius == CornerRadius::same(12) && r.fill == theme::SURFACE && r.rect.width() > 200.0 => out.push(r.rect),
+                _ => {}
+            }
+        }
+        let mut frames: Vec<egui::Rect> = Vec::new();
+        x.shapes.iter().for_each(|s| frames_in(s, &mut frames));
+        assert!(frames.len() >= 4, "{}", frames.len());
+        for a in &frames {
+            for b in frames.iter().filter(|b| (b.top() - a.top()).abs() < 1.0) {
+                assert!((a.height() - b.height()).abs() < 1.0, "schede della stessa riga alte {} e {}", a.height(), b.height());
+            }
+        }
+        let first = st.notes[0].id;
+        apply(&mut st, Act::RemoveNote(first), NaiveDate::from_ymd_opt(2026, 12, 27).unwrap());
+        assert_eq!(st.notes.len(), 3, "prima si chiede");
+        x.settle(draw!());
+        assert!(x.shows("Eliminare questo post-it?"));
+        x.click("  Conferma", draw!());
+        x.settle(draw!());
+        assert_eq!(st.notes.len(), 2);
+        // uno vuoto se ne va subito
+        apply(&mut st, Act::AddNote, NaiveDate::from_ymd_opt(2026, 12, 27).unwrap());
+        let empty = st.notes.last().unwrap().id;
+        apply(&mut st, Act::RemoveNote(empty), NaiveDate::from_ymd_opt(2026, 12, 27).unwrap());
+        assert_eq!(st.notes.len(), 2);
     }
 
     #[test]

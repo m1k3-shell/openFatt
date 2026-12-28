@@ -34,6 +34,17 @@ pub const TIPO_DOCUMENTO: CodeTable = &[
     ("TD29", "Comunicazione per omessa o irregolare fatturazione"),
 ];
 
+/// Tipi delle fatture semplificate (formato FSM10): si ricevono, non si emettono.
+pub const TIPO_DOCUMENTO_SEMPLIFICATA: CodeTable = &[("TD07", "Fattura semplificata"), ("TD08", "Nota di credito semplificata"), ("TD09", "Nota di debito semplificata")];
+
+/// Descrizione di un tipo documento, anche delle fatture semplificate.
+pub fn document_type(code: &str) -> &'static str {
+    match describe(TIPO_DOCUMENTO, code) {
+        "" => describe(TIPO_DOCUMENTO_SEMPLIFICATA, code),
+        d => d,
+    }
+}
+
 /// Codici natura ammessi. I generici N2, N3, N6 sono scartati dal 2021 (errore 00445).
 pub const NATURA: CodeTable = &[
     ("N1", "Escluse ex art. 15"),
@@ -141,6 +152,69 @@ pub const TIPO_CASSA: CodeTable = &[
     ("TC22", "INPS"),
 ];
 
+/// Il contributo della cassa come si scrive in stampe e riepiloghi: "Contributo Inarcassa",
+/// "Rivalsa INPS".
+pub fn pension_name(kind: &str) -> String {
+    let fund = match kind {
+        "TC01" => "Cassa forense",
+        "TC02" => "Cassa commercialisti",
+        "TC03" => "Cassa geometri",
+        "TC04" => "Inarcassa",
+        "TC05" => "Cassa notariato",
+        "TC06" => "Cassa ragionieri",
+        "TC13" => "Fondo spedizionieri",
+        "TC22" => return "Rivalsa INPS".into(),
+        _ => describe(TIPO_CASSA, kind),
+    };
+    format!("Contributo {}", if fund.is_empty() { kind } else { fund })
+}
+
+/// La ritenuta, o il contributo trattenuto, come si scrive in stampe e riepiloghi.
+pub fn withholding_name(kind: &str) -> &'static str {
+    match kind {
+        "RT03" => "Contributo INPS",
+        "RT04" => "Contributo Enasarco",
+        "RT05" => "Contributo ENPAM",
+        "RT06" => "Contributo previdenziale",
+        _ => "Ritenuta d'acconto",
+    }
+}
+
+/// La cassa previdenziale dal nome con cui è scritta in un altro programma ("Contributo
+/// integrativo Inarcassa", "Cassa Geometri 5%").
+pub fn pension_from_name(name: &str) -> Option<&'static str> {
+    /// Sigle (parola intera) e inizi di parola.
+    const FUNDS: &[(&str, &[&str], &[&str])] = &[
+        ("TC01", &[], &["forens", "avvocat"]),
+        ("TC02", &["cnpadc", "cdc"], &["commercialist"]),
+        ("TC03", &["cipag"], &["geometr"]),
+        ("TC04", &[], &["inarcassa", "ingegner", "architett"]),
+        ("TC05", &[], &["notariat", "notai"]),
+        ("TC06", &["cnpr"], &["ragionier"]),
+        ("TC07", &[], &["enasarco"]),
+        ("TC08", &["enpacl"], &["consulent"]),
+        ("TC09", &["enpam"], &["medic", "odontoiatr"]),
+        ("TC10", &["enpaf"], &["farmacist"]),
+        ("TC11", &["enpav"], &["veterinar"]),
+        ("TC12", &["enpaia"], &["agrotecnic", "agrari"]),
+        ("TC13", &["fasc"], &["spedizion"]),
+        ("TC14", &["inpgi"], &["giornalist"]),
+        ("TC15", &["onaosi"], &[]),
+        ("TC16", &["casagit"], &[]),
+        ("TC17", &["eppi"], &["industrial"]),
+        ("TC18", &["epap"], &["agronom", "geolog", "chimic", "attuar"]),
+        ("TC19", &["enpab"], &["biolog"]),
+        ("TC20", &["enpapi"], &["infermier"]),
+        ("TC21", &["enpap"], &["psicolog"]),
+        ("TC22", &["inps"], &["rivals", "separat"]),
+    ];
+    let name = name.to_lowercase();
+    // "E.N.P.A.M." vale come "ENPAM"
+    let plain = name.replace('.', "");
+    let words: Vec<&str> = plain.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    FUNDS.iter().find(|(_, short, start)| words.iter().any(|w| short.contains(w) || start.iter().any(|s| w.starts_with(s)))).map(|f| f.0)
+}
+
 pub const TIPO_RITENUTA: CodeTable = &[
     ("RT01", "Ritenuta persone fisiche"),
     ("RT02", "Ritenuta persone giuridiche"),
@@ -198,6 +272,15 @@ pub const TIPO_CESSIONE_PRESTAZIONE: CodeTable = &[
 /// Codici destinatario speciali.
 pub const CODICE_DESTINATARIO_PEC_O_CASSETTO: &str = "0000000";
 pub const CODICE_DESTINATARIO_ESTERO: &str = "XXXXXXX";
+/// Operatori della Repubblica di San Marino: il file passa dal loro ufficio tributario
+/// (provvedimento AdE 248717 del 29/9/2021).
+pub const CODICE_DESTINATARIO_SAN_MARINO: &str = "2R4GTO8";
+
+/// Ritenuta d'acconto sui compensi di lavoro autonomo (art. 25 d.P.R. 600/1973), quella dei
+/// professionisti. Le causali da Q a W sono provvigioni e appalti, con altre regole.
+pub fn is_fee_withholding(kind: &str, reason: &str) -> bool {
+    matches!(kind.trim(), "RT01" | "RT02") && !matches!(reason.trim(), "Q" | "R" | "S" | "T" | "U" | "V" | "W")
+}
 
 pub const PROVINCE: &[&str] = &[
     "AG", "AL", "AN", "AO", "AP", "AQ", "AR", "AT", "AV", "BA", "BG", "BI", "BL", "BN", "BO", "BR",
@@ -215,9 +298,115 @@ pub const PAESI_UE: &[&str] = &[
     "LT", "LU", "LV", "MT", "NL", "PL", "PT", "RO", "SE", "SI", "SK",
 ];
 
+/// Paesi con cui si lavora più spesso: sigla ISO e nomi con cui si trovano scritti.
+const PAESI: &[(&str, &str)] = &[
+    ("IT", "italia|italy|ita"),
+    ("AT", "austria|österreich|aut"),
+    ("BE", "belgio|belgium|belgique|bel"),
+    ("BG", "bulgaria|bgr"),
+    ("CY", "cipro|cyprus|cyp"),
+    ("CZ", "repubblica ceca|cechia|czechia|czech republic|cze"),
+    ("DE", "germania|germany|deutschland|deu"),
+    ("DK", "danimarca|denmark|danmark|dnk"),
+    ("EE", "estonia|est"),
+    ("GR", "grecia|greece|el|grc"),
+    ("ES", "spagna|spain|españa|esp"),
+    ("FI", "finlandia|finland|fin"),
+    ("FR", "francia|france|fra"),
+    ("HR", "croazia|croatia|hrv"),
+    ("HU", "ungheria|hungary|hun"),
+    ("IE", "irlanda|ireland|irl"),
+    ("LT", "lituania|lithuania|ltu"),
+    ("LU", "lussemburgo|luxembourg|lux"),
+    ("LV", "lettonia|latvia|lva"),
+    ("MT", "malta|mlt"),
+    ("NL", "paesi bassi|olanda|netherlands|holland|nld"),
+    ("PL", "polonia|poland|polska|pol"),
+    ("PT", "portogallo|portugal|prt"),
+    ("RO", "romania|rou"),
+    ("SE", "svezia|sweden|swe"),
+    ("SI", "slovenia|svn"),
+    ("SK", "slovacchia|slovakia|svk"),
+    ("SM", "san marino|repubblica di san marino|smr"),
+    ("VA", "città del vaticano|vaticano|vat"),
+    ("CH", "svizzera|switzerland|schweiz|suisse|che"),
+    ("GB", "regno unito|gran bretagna|inghilterra|united kingdom|great britain|uk|gbr"),
+    ("MC", "monaco|principato di monaco|mco"),
+    ("AD", "andorra|and"),
+    ("LI", "liechtenstein|lie"),
+    ("NO", "norvegia|norway|nor"),
+    ("AL", "albania|alb"),
+    ("RS", "serbia|srb"),
+    ("BA", "bosnia ed erzegovina|bosnia|bih"),
+    ("ME", "montenegro|mne"),
+    ("MK", "macedonia del nord|macedonia|mkd"),
+    ("UA", "ucraina|ukraine|ukr"),
+    ("TR", "turchia|turkey|türkiye|tur"),
+    ("US", "stati uniti|stati uniti d'america|united states|usa"),
+    ("CA", "canada|can"),
+    ("CN", "cina|china|chn"),
+    ("JP", "giappone|japan|jpn"),
+    ("IN", "india|ind"),
+    ("BR", "brasile|brazil|bra"),
+    ("AU", "australia|aus"),
+    ("IL", "israele|israel|isr"),
+    ("TN", "tunisia|tun"),
+    ("MA", "marocco|morocco|mar"),
+    ("EG", "egitto|egypt|egy"),
+    ("AE", "emirati arabi uniti|emirati arabi|united arab emirates|are"),
+];
+
+/// Sigla ISO di un paese scritto per esteso o già come sigla ("Germania", "de" -> "DE").
+pub fn country_code(name: &str) -> Option<String> {
+    let n = name.trim().to_lowercase();
+    if n.is_empty() {
+        return None;
+    }
+    if let Some((c, _)) = PAESI.iter().find(|(c, names)| c.eq_ignore_ascii_case(&n) || names.split('|').any(|x| x == n)) {
+        return Some((*c).to_string());
+    }
+    (n.len() == 2 && n.bytes().all(|b| b.is_ascii_alphabetic())).then(|| n.to_ascii_uppercase())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn paesi_per_nome() {
+        assert_eq!(country_code(" Germania ").as_deref(), Some("DE"));
+        assert_eq!(country_code("el").as_deref(), Some("GR"));
+        assert_eq!(country_code("fr").as_deref(), Some("FR"));
+        assert_eq!(country_code("ZA").as_deref(), Some("ZA"));
+        assert_eq!(country_code("Terra di mezzo"), None);
+        assert_eq!(country_code(""), None);
+    }
+
+    #[test]
+    fn casse_previdenziali() {
+        for (name, code) in [
+            ("Contributo integrativo Inarcassa 4%", "TC04"),
+            ("CASSA GEOMETRI 5%", "TC03"),
+            ("Cassa Naz. Forense", "TC01"),
+            ("C.N.P.A.D.C.", "TC02"),
+            ("E.N.P.A.M.", "TC09"),
+            ("Enpapi", "TC20"),
+            ("enpap", "TC21"),
+            ("Rivalsa INPS L. 335/95", "TC22"),
+            ("Gestione separata", "TC22"),
+            ("Ass. Gestione separata periti agrari", "TC12"),
+        ] {
+            assert_eq!(pension_from_name(name), Some(code), "{name}");
+        }
+        assert_eq!(pension_from_name("Contributo integrativo 2%"), None);
+        assert_eq!(pension_from_name(""), None);
+        // ogni cassa ha un nome da stampare, mai la sigla del tracciato
+        for (code, _) in TIPO_CASSA {
+            assert!(!pension_name(code).contains("TC"), "{code}");
+        }
+        assert_eq!((pension_name("TC04"), pension_name("TC22"), pension_name("TC09")), ("Contributo Inarcassa".into(), "Rivalsa INPS".into(), "Contributo ENPAM".into()));
+        assert_eq!((withholding_name("RT01"), withholding_name("RT04")), ("Ritenuta d'acconto", "Contributo Enasarco"));
+    }
+
     #[test]
     fn lookups() {
         assert_eq!(describe(TIPO_DOCUMENTO, "TD04"), "Nota di credito");

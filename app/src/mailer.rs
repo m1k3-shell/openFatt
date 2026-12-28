@@ -10,6 +10,7 @@ use openfatt_core::calc;
 use openfatt_core::mailtext::{self, MailTemplates, OverdueItem};
 use openfatt_core::model::{Document, Party};
 use openfatt_pec::mail::{self, MailAttachment, MailConfig, MailMode, OutgoingMail, SmtpAccount};
+use openfatt_pec::PecError;
 use openfatt_store::{MailKind, MailLogEntry, ReminderCandidate, Store};
 
 use crate::config;
@@ -156,12 +157,15 @@ pub fn for_document(store: &Store, doc: &Document) -> Result<Compose, String> {
 }
 
 /// Sollecito di pagamento al livello indicato; con `attach_pdfs` allega le fatture scadute.
-pub fn for_reminder(store: &Store, c: &ReminderCandidate, level: u8, attach_pdfs: bool) -> Compose {
+///
+/// Con `attach_statement` allega anche l'estratto conto alla data, con il QR per pagare in un
+/// colpo solo tutto lo scaduto.
+pub fn for_reminder(store: &Store, c: &ReminderCandidate, level: u8, attach_pdfs: bool, attach_statement: bool) -> Compose {
     let company = store.company().unwrap_or_default();
     let cfg = mail_config(store);
     let tpl = templates(store);
     let today = chrono::Local::now().date_naive();
-    let items: Vec<OverdueItem> = c.dues.iter().map(|d| OverdueItem { doc_label: d.doc_label.clone(), due: d.date, residual: d.residual() }).collect();
+    let items: Vec<OverdueItem> = c.dues.iter().map(|d| OverdueItem { doc_label: d.doc_label.clone(), due: d.date, residual: d.residual_eur() }).collect();
     let mut vars = mailtext::common_vars(&company, &c.party_name, &cfg.signature, today);
     vars.extend(mailtext::reminder_vars(&items, &company, today));
     let t = tpl.reminder(level);
@@ -170,6 +174,18 @@ pub fn for_reminder(store: &Store, c: &ReminderCandidate, level: u8, attach_pdfs
     let use_pec = level >= 3 && pec_ready && !c.pec.is_empty() && cfg.mode != MailMode::MailClient;
     let (to, mut note) = if use_pec { (c.pec.clone(), "Ultimo avviso inviato via PEC all'indirizzo PEC del cliente: vale come prova di invio e consegna.".to_string()) } else { recipient(&c.email, &c.pec) };
     let mut attachments = Vec::new();
+    if let (true, Some(id)) = (attach_statement, c.party_id) {
+        let o = crate::statements::Options { customer: true, from: None, to: today, interest: false, qr: true };
+        let made = match store.party(id) {
+            Ok(Some(p)) => crate::statements::pdf(store, &p, &o).map(|b| MailAttachment::pdf(crate::statements::file_name(&p, &o, "pdf"), b)),
+            Ok(None) => Err("cliente non trovato".to_string()),
+            Err(e) => Err(e.to_string()),
+        };
+        match made {
+            Ok(a) => attachments.push(a),
+            Err(e) => note = format!("{} Estratto conto non allegato: {}", note, e).trim().to_string(),
+        }
+    }
     if attach_pdfs {
         let mut seen = std::collections::BTreeSet::new();
         for d in &c.dues {
@@ -222,6 +238,22 @@ pub fn for_communication(store: &Store, p: &Party, subject: &str, body: &str) ->
     }
 }
 
+/// Estratto conto di un cliente o fornitore, con il PDF allegato.
+pub fn for_statement(store: &Store, p: &Party, o: &crate::statements::Options) -> Result<Compose, String> {
+    let company = store.company().map_err(|e| e.to_string())?;
+    let st = store.statement(p.id, o.customer, o.from, o.to).map_err(|e| e.to_string())?;
+    let t = templates(store).statement;
+    let mut c = for_communication(store, p, "", "");
+    let mut vars = mailtext::common_vars(&company, &p.display_name(), &mail_config(store).signature, chrono::Local::now().date_naive());
+    // al fornitore non si chiede di pagare: si confrontano i conti
+    let overdue = if o.customer { st.overdue() } else { rust_decimal::Decimal::ZERO };
+    vars.extend(mailtext::statement_vars(&crate::statements::period(o), st.closing, overdue, &company));
+    c.subject = mailtext::render(&t.subject, &vars);
+    c.body = mailtext::render(&t.body, &vars);
+    c.attachments = vec![MailAttachment::pdf(crate::statements::file_name(p, o, "pdf"), crate::statements::pdf(store, p, o)?)];
+    Ok(c)
+}
+
 /// Email allo studio con lo ZIP delle fatture elettroniche e dei registri del periodo.
 pub fn for_accountant(store: &Store, from: chrono::NaiveDate, to: chrono::NaiveDate, pkg: &openfatt_store::AccountantPackage) -> Compose {
     let company = store.company().unwrap_or_default();
@@ -229,14 +261,17 @@ pub fn for_accountant(store: &Store, from: chrono::NaiveDate, to: chrono::NaiveD
     let address = store.chart_of_accounts().map(|c| c.accountant_email).unwrap_or_default();
     let period = format!("dal {} al {}", from.format("%d/%m/%Y"), to.format("%d/%m/%Y"));
     let mut body = format!(
-        "Buongiorno,\n\nin allegato le fatture elettroniche di {} {}: {} emesse e {} ricevute, con l'elenco, la prima nota e i registri IVA del periodo.\n",
+        "Buongiorno,\n\nin allegato le fatture elettroniche di {} {}: {} e {}, con l'elenco, la prima nota e i registri IVA del periodo.\n",
         company.display_name(),
         period,
-        pkg.issued,
-        pkg.received
+        openfatt_core::count(pkg.issued, "emessa", "emesse"),
+        openfatt_core::count(pkg.received, "ricevuta", "ricevute")
     );
     if !pkg.left_out.is_empty() {
-        body.push_str(&format!("\n{} fatture emesse del periodo non hanno ancora un esito valido dello SdI nel periodo: arriveranno con il pacchetto del periodo in cui arriva l'esito (sono elencate in LEGGIMI.txt).\n", pkg.left_out.len()));
+        body.push_str(&match pkg.left_out.len() {
+            1 => "\nUna fattura emessa del periodo non ha ancora un esito valido dello SdI: arriverà con il pacchetto del periodo in cui arriva l'esito (è indicata in LEGGIMI.txt).\n".to_string(),
+            n => format!("\n{} fatture emesse del periodo non hanno ancora un esito valido dello SdI: arriveranno con il pacchetto del periodo in cui arriva l'esito (sono elencate in LEGGIMI.txt).\n", n),
+        });
     }
     body.push_str(&format!("\nCordiali saluti\n{}", if cfg.signature.trim().is_empty() { company.display_name() } else { cfg.signature.clone() }));
     let mb = pkg.zip.len() as f64 / 1_048_576.0;
@@ -273,32 +308,55 @@ pub fn account_for(store: &Store, via_pec: bool) -> Result<(SmtpAccount, Option<
     Ok((acc, pw))
 }
 
+#[cfg_attr(test, allow(dead_code))]
 pub struct Job {
     pub acc: SmtpAccount,
     pub password: String,
     pub reply_to: String,
     pub bcc_self: bool,
     pub mail: OutgoingMail,
-    pub log: MailLogEntry,
+    /// Il messaggio com'era nella finestra: se non parte, ci torna.
+    pub compose: Compose,
+    /// A quale uso della finestra appartiene (vedi `Composer::clear`).
+    pub round: u32,
 }
 
 pub enum MailJobResult {
-    /// Esito di un messaggio.
-    Done { log: MailLogEntry, result: Result<String, String> },
+    /// Esito di un messaggio. `address`: casella da cui è partito.
+    Done { compose: Box<Compose>, round: u32, address: String, password: String, result: Result<String, PecError> },
     /// Tutti i messaggi del lavoro sono stati elaborati.
     Finished,
     Tested(Result<String, String>),
 }
 
 pub fn spawn(jobs: Vec<Job>, tx: Sender<MailJobResult>) {
+    // nelle prove risponde un server finto: nessun messaggio può partire davvero
+    #[cfg(test)]
+    spawn_with(jobs, tx, tests::fake_server);
+    #[cfg(not(test))]
+    spawn_with(jobs, tx, |j| mail::send(&j.acc, &j.password, &j.reply_to, j.bcc_self, &j.mail));
+}
+
+/// Come [`spawn`], con la funzione che spedisce il messaggio.
+pub fn spawn_with(jobs: Vec<Job>, tx: Sender<MailJobResult>, send: impl Fn(&Job) -> Result<String, PecError> + Send + 'static) {
     std::thread::spawn(move || {
+        let mut refused: Option<(String, String)> = None;
         for (i, j) in jobs.into_iter().enumerate() {
-            if i > 0 {
-                // pausa breve tra i messaggi: alcuni server limitano gli invii ravvicinati
-                std::thread::sleep(std::time::Duration::from_millis(800));
+            let result = match &refused {
+                // con la password sbagliata non si insiste: il gestore bloccherebbe la casella
+                Some((address, why)) if *address == j.acc.address => Err(PecError::Auth(why.clone())),
+                _ => {
+                    if i > 0 && !cfg!(test) {
+                        // pausa breve tra i messaggi: alcuni server limitano gli invii ravvicinati
+                        std::thread::sleep(std::time::Duration::from_millis(800));
+                    }
+                    crate::recovery::guarded(|| Ok(send(&j))).unwrap_or_else(|e| Err(PecError::Uncertain(e)))
+                }
+            };
+            if let Err(PecError::Auth(why)) = &result {
+                refused = Some((j.acc.address.clone(), why.clone()));
             }
-            let r = mail::send(&j.acc, &j.password, &j.reply_to, j.bcc_self, &j.mail).map_err(|e| e.to_string());
-            let _ = tx.send(MailJobResult::Done { log: j.log, result: r });
+            let _ = tx.send(MailJobResult::Done { compose: Box::new(j.compose), round: j.round, address: j.acc.address, password: j.password, result });
         }
         let _ = tx.send(MailJobResult::Finished);
     });
@@ -306,7 +364,8 @@ pub fn spawn(jobs: Vec<Job>, tx: Sender<MailJobResult>) {
 
 pub fn spawn_test(acc: SmtpAccount, password: String, tx: Sender<MailJobResult>) {
     std::thread::spawn(move || {
-        let _ = tx.send(MailJobResult::Tested(mail::test_smtp(&acc, &password).map_err(|e| e.to_string())));
+        let r = crate::recovery::guarded(|| mail::test_smtp(&acc, &password).map_err(|e| e.to_string()));
+        let _ = tx.send(MailJobResult::Tested(r));
     });
 }
 
@@ -323,6 +382,49 @@ pub fn open_in_client(store: &Store, c: &Compose) -> Result<(), String> {
 mod tests {
     use super::*;
     use openfatt_core::model::DocKind;
+
+    /// Accetta solo la password "giusta"; con alcuni destinatari qualcosa va storto.
+    pub fn fake_server(j: &Job) -> Result<String, PecError> {
+        let to = j.mail.to.join(",");
+        match () {
+            _ if j.password != "giusta" => Err(PecError::Auth("535 5.7.8 password errata".into())),
+            _ if to.contains("rifiutato") => Err(PecError::Smtp("550 casella inesistente".into())),
+            _ if to.contains("interrotto") => Err(PecError::Uncertain("tempo scaduto".into())),
+            _ => Ok(format!("inviata a {}", to)),
+        }
+    }
+
+    /// Con la password sbagliata si fa un tentativo solo, anche con molti messaggi in coda
+    /// (i gestori bloccano la casella dopo pochi errori); un'altra casella va avanti.
+    #[test]
+    fn password_sbagliata_un_solo_tentativo() {
+        let s = Store::open_in_memory().unwrap();
+        crate::demo::populate(&s).unwrap();
+        let p = s.parties(&Default::default()).unwrap().remove(0);
+        let job = |address: &str, to: &str| {
+            let mut compose = for_communication(&s, &p, "Prova", "Testo");
+            compose.to = to.into();
+            Job { acc: SmtpAccount { from_name: String::new(), address: address.into(), username: String::new(), host: "smtp.x.it".into(), port: 465, tls: openfatt_pec::TlsMode::Implicit }, password: if address == "a@x.it" { "vecchia" } else { "giusta" }.into(), reply_to: String::new(), bcc_self: false, mail: compose.outgoing().unwrap(), compose, round: 0 }
+        };
+        let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let n = asked.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        spawn_with(vec![job("a@x.it", "1@y.it"), job("a@x.it", "2@y.it"), job("b@x.it", "3@y.it")], tx, move |j| {
+            n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if j.mail.to[0].starts_with('3') {
+                panic!("errore del programma durante l'invio");
+            }
+            fake_server(j)
+        });
+        let got: Vec<String> = rx.iter().map(|r| match r {
+            MailJobResult::Done { compose, result: Err(PecError::Auth(_)), .. } => format!("{} password", compose.to),
+            MailJobResult::Done { compose, result: Err(PecError::Uncertain(_)), .. } => format!("{} incerta", compose.to),
+            MailJobResult::Finished => "fine".into(),
+            _ => "altro".into(),
+        }).collect();
+        assert_eq!(got, ["1@y.it password", "2@y.it password", "3@y.it incerta", "fine"]);
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
 
     #[test]
     fn documento_e_sollecito_dall_archivio_dimostrativo() {
@@ -346,16 +448,27 @@ mod tests {
         // nei dati dimostrativi: Rossi (con email) e Bianchi (senza indirizzo)
         assert_eq!(list.len(), 2, "{:?}", list.iter().map(|c| &c.party_name).collect::<Vec<_>>());
         let no_addr = list.iter().find(|c| c.email.is_empty()).unwrap();
-        assert!(for_reminder(&s, no_addr, 1, false).note.contains("né email né PEC"));
+        assert!(for_reminder(&s, no_addr, 1, false, false).note.contains("né email né PEC"));
         {
             let cand = list.iter().find(|c| !c.email.is_empty()).unwrap();
-            let r = for_reminder(&s, cand, 3, true);
+            let r = for_reminder(&s, cand, 3, true, true);
             assert_eq!(r.to, "acquisti@rossi.example");
             assert!(!r.via_pec);
             assert_eq!(r.level, 3);
             assert!(r.body.contains("Totale scaduto"));
             assert!(!r.attachments.is_empty());
+            assert!(r.attachments[0].name.starts_with("Estratto conto Rossi"), "{}", r.attachments[0].name);
             assert!(!r.body.contains('{'), "{}", r.body);
+            // estratto conto da solo: periodo, saldo e invito a pagare lo scaduto
+            let p = s.party(cand.party_id.unwrap()).unwrap().unwrap();
+            let o = crate::statements::Options { customer: true, from: None, to: today, interest: false, qr: true };
+            let e = for_statement(&s, &p, &o).unwrap();
+            assert_eq!(e.to, "acquisti@rossi.example");
+            assert!(e.subject.starts_with("Estratto conto al "), "{}", e.subject);
+            assert!(e.body.contains(", di cui scaduto € ") && e.body.contains("provvedere al pagamento"), "{}", e.body);
+            assert!(!e.body.contains('{') && e.attachments[0].data.starts_with(b"%PDF"));
+            let as_supplier = for_statement(&s, &p, &crate::statements::Options { customer: false, ..o }).unwrap();
+            assert!(!as_supplier.body.contains("provvedere"), "{}", as_supplier.body);
         }
     }
 }

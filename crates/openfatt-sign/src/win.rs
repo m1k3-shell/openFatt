@@ -140,7 +140,7 @@ fn find_by_thumbprint(store: &Store, tp: &str) -> Result<Cert> {
     let blob = CRYPT_INTEGER_BLOB { cbData: hash.len() as u32, pbData: hash.as_mut_ptr() };
     let c = unsafe { CertFindCertificateInStore(store.0, ENCODING, 0, CERT_FIND_SHA1_HASH, &blob as *const _ as *const c_void, null()) };
     if c.is_null() {
-        return Err(SignError("Certificato non trovato: collegare la smart card/il token o sceglierlo di nuovo nelle impostazioni".into()));
+        return Err(SignError("Certificato non trovato: collegare la smart card/il token o sceglierlo di nuovo in Opzioni > Firma digitale".into()));
     }
     Ok(Cert(c))
 }

@@ -166,9 +166,12 @@ impl Store {
     // ------------------------------------------------------------------
 
     pub fn cards(&self, kind: Option<CardKind>, search: &str) -> Result<Vec<Card>> {
-        let like = format!("%{}%", search.trim());
-        let mut st = self.conn().prepare("SELECT id, code, data FROM cards WHERE (?1 = '' OR kind = ?1) AND (?2 = '%%' OR code LIKE ?2 OR data LIKE ?2) ORDER BY id DESC")?;
-        let rows = st.query_map(params![kind.map(|k| k.code()).unwrap_or(""), like], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?;
+        let mut st = self.conn().prepare(
+            "SELECT c.id, c.code, c.data FROM cards c WHERE (?1 = '' OR c.kind = ?1)
+             AND (?2 = '' OR trova_dati(?2, 'K', c.data, c.code, (SELECT p.name FROM parties p WHERE p.id = json_extract(c.data, '$.party_id'))))
+             ORDER BY c.id DESC",
+        )?;
+        let rows = st.query_map(params![kind.map(|k| k.code()).unwrap_or(""), search.trim()], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?;
         let mut out = Vec::new();
         for row in rows {
             let (id, code, data) = row?;
@@ -240,7 +243,7 @@ impl Store {
         }
         let (p, a) = self.card_balance(card_id)?;
         if p + points < Decimal::ZERO {
-            return Err(StoreError::Invalid(format!("Punti insufficienti: disponibili {}", p.normalize())));
+            return Err(StoreError::Invalid(format!("Punti insufficienti: disponibili {}", openfatt_core::money::fmt_it_trim(p, 0, 2))));
         }
         if a + amount < Decimal::ZERO {
             return Err(StoreError::Invalid(format!("Credito insufficiente: disponibili € {}", openfatt_core::money::fmt_it(a, 2))));
@@ -250,7 +253,15 @@ impl Store {
             params![card_id, date_to_sql(date), dec_to_sql(points), dec_to_sql(amount), document_id, note],
         )?;
         let id = self.conn().last_insert_rowid();
-        self.audit("card", card_id, "move", &format!("punti {} importo {} {}", points, amount, note))?;
+        let what: Vec<String> = [
+            (!points.is_zero()).then(|| format!("{} punti", openfatt_core::money::fmt_it_trim(points, 0, 2))),
+            (!amount.is_zero()).then(|| crate::euro(amount)),
+            (!note.trim().is_empty()).then(|| note.trim().to_string()),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        self.audit("card", card_id, "move", &format!("{}: {}", card.code, what.join(", ")))?;
         Ok(id)
     }
 

@@ -12,6 +12,7 @@ pub mod naming;
 pub mod notify;
 pub mod p7m;
 pub mod parse;
+pub mod simplified;
 pub mod text;
 pub mod to_domain;
 pub mod validate;

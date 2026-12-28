@@ -77,6 +77,10 @@ pub fn provider_presets() -> Vec<(&'static str, &'static str, u16, &'static str,
 pub enum PecError {
     Config(String),
     Smtp(String),
+    /// Collegamento caduto mentre il messaggio partiva: può essere arrivato oppure no
+    Uncertain(String),
+    /// Nome utente o password rifiutati dal server
+    Auth(String),
     Imap(String),
     Message(String),
 }
@@ -86,6 +90,8 @@ impl std::fmt::Display for PecError {
         match self {
             PecError::Config(s) => write!(f, "Configurazione PEC: {}", s),
             PecError::Smtp(s) => write!(f, "Invio PEC non riuscito: {}", s),
+            PecError::Uncertain(s) => write!(f, "Il collegamento è caduto durante l'invio: {}", s),
+            PecError::Auth(s) => write!(f, "Il server non accetta il nome utente o la password della casella: {}", s),
             PecError::Imap(s) => write!(f, "Lettura casella PEC non riuscita: {}", s),
             PecError::Message(s) => write!(f, "Messaggio non valido: {}", s),
         }
@@ -127,7 +133,7 @@ pub fn build_invoice_message(cfg: &PecConfig, file_name: &str, content: &[u8]) -
     lettre::Message::builder()
         .from(from)
         .to(to)
-        .subject(format!("Invio file {}", file_name))
+        .subject(format!("{}{}", SUBJECT, file_name))
         .multipart(
             MultiPart::mixed()
                 .singlepart(SinglePart::plain(format!("Trasmissione al Sistema di Interscambio del file {}.", file_name)))
@@ -152,8 +158,25 @@ pub fn send_invoice(cfg: &PecConfig, password: &str, file_name: &str, content: &
         .credentials(Credentials::new(cfg.user().to_string(), password.to_string()))
         .timeout(Some(std::time::Duration::from_secs(60)))
         .build();
-    mailer.send(&msg).map_err(|e| PecError::Smtp(e.to_string()))?;
+    // prima il collegamento e l'accesso: se non riescono, di sicuro non è partito niente
+    if !mailer.test_connection().map_err(smtp_error)? {
+        return Err(PecError::Smtp("il server SMTP non risponde".into()));
+    }
+    mailer.send(&msg).map_err(|e| if refused(&e) { smtp_error(e) } else { PecError::Uncertain(e.to_string()) })?;
     Ok(format!("PEC inviata da {} a {}", cfg.address, cfg.sdi_address))
+}
+
+/// Il server ha rifiutato il messaggio (o il messaggio era sbagliato): non è partito.
+fn refused(e: &lettre::transport::smtp::Error) -> bool {
+    e.is_permanent() || e.is_transient() || e.is_client()
+}
+
+/// Errore del server SMTP, riconoscendo la password sbagliata.
+fn smtp_error(e: lettre::transport::smtp::Error) -> PecError {
+    match e.status().map(u16::from) {
+        Some(530 | 534 | 535) => PecError::Auth(e.to_string()),
+        _ => PecError::Smtp(e.to_string()),
+    }
 }
 
 /// Verifica le credenziali collegandosi ai server SMTP e IMAP.
@@ -167,21 +190,51 @@ pub fn test_connection(cfg: &PecConfig, password: &str) -> Result<String, PecErr
     }
     .map_err(|e| PecError::Smtp(e.to_string()))?;
     let mailer = builder.port(cfg.smtp_port).credentials(Credentials::new(cfg.user().to_string(), password.to_string())).build();
-    let ok = mailer.test_connection().map_err(|e| PecError::Smtp(e.to_string()))?;
+    let ok = mailer.test_connection().map_err(smtp_error)?;
     if !ok {
         return Err(PecError::Smtp("il server SMTP non risponde".into()));
     }
     let mut session = imap_session(cfg, password)?;
     let mbox = session.select(&cfg.imap_folder).map_err(|e| PecError::Imap(e.to_string()))?;
     let _ = session.logout();
-    Ok(format!("Connessione riuscita: SMTP ok, IMAP ok ({} messaggi in {})", mbox.exists, cfg.imap_folder))
+    Ok(format!("Connessione riuscita: SMTP ok, IMAP ok ({} in {})", if mbox.exists == 1 { "1 messaggio".to_string() } else { format!("{} messaggi", mbox.exists) }, cfg.imap_folder))
 }
+
+/// Attesa massima per collegarsi alla casella e per ogni risposta del server.
+const CONNECT: std::time::Duration = std::time::Duration::from_secs(20);
+const ANSWER: std::time::Duration = std::time::Duration::from_secs(60);
 
 fn imap_session(cfg: &PecConfig, password: &str) -> Result<imap::Session<native_tls::TlsStream<std::net::TcpStream>>, PecError> {
     let tls = native_tls::TlsConnector::builder().build().map_err(|e| PecError::Imap(e.to_string()))?;
     let host = cfg.imap_host.trim();
-    let client = imap::connect((host, cfg.imap_port), host, &tls).map_err(|e| PecError::Imap(e.to_string()))?;
-    client.login(cfg.user(), password).map_err(|(e, _)| PecError::Imap(format!("accesso negato: {}", e)))
+    // con un limite di tempo: un server che non risponde lascerebbe la lettura appesa per sempre
+    let addrs: Vec<std::net::SocketAddr> = std::net::ToSocketAddrs::to_socket_addrs(&(host, cfg.imap_port)).map_err(|e| PecError::Imap(format!("server {} non trovato: {}", host, e)))?.collect();
+    let mut last = format!("server {} non trovato", host);
+    let mut stream = None;
+    for a in &addrs {
+        match std::net::TcpStream::connect_timeout(a, CONNECT) {
+            Ok(s) => {
+                stream = Some(s);
+                break;
+            }
+            Err(e) => last = e.to_string(),
+        }
+    }
+    let stream = stream.ok_or(PecError::Imap(last))?;
+    let io = |e: std::io::Error| PecError::Imap(e.to_string());
+    stream.set_read_timeout(Some(ANSWER)).map_err(io)?;
+    stream.set_write_timeout(Some(ANSWER)).map_err(io)?;
+    let secure = tls.connect(host, stream).map_err(|e| PecError::Imap(e.to_string()))?;
+    let mut client = imap::Client::new(secure);
+    client.read_greeting().map_err(|e| PecError::Imap(e.to_string()))?;
+    imap_login(client, cfg.user(), password)
+}
+
+fn imap_login<S: std::io::Read + std::io::Write>(client: imap::Client<S>, user: &str, password: &str) -> Result<imap::Session<S>, PecError> {
+    client.login(user, password).map_err(|(e, _)| match e {
+        imap::Error::No(s) => PecError::Auth(s),
+        e => PecError::Imap(format!("accesso non riuscito: {}", e)),
+    })
 }
 
 /// Un file rilevante estratto da un messaggio PEC.
@@ -208,7 +261,43 @@ pub struct InboundMessage {
     /// Mittente certificato dal gestore PEC (daticert.xml, o "Per conto di:" della busta):
     /// lo scrive il gestore, non chi spedisce. Vuoto se il messaggio non è posta certificata.
     pub certified_from: String,
+    /// Ricevuta del gestore per un nostro invio.
+    pub receipt: Option<Receipt>,
+    /// Quando è arrivato il messaggio (data della busta del gestore, ora locale).
+    pub date: Option<chrono::NaiveDateTime>,
 }
+
+/// Che cosa dice una ricevuta del gestore PEC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReceiptKind {
+    Accepted,
+    Delivered,
+    /// Dopo 12 ore non è ancora stata consegnata
+    Late,
+    /// Non accettata, o non consegnata
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Receipt {
+    pub kind: ReceiptKind,
+    /// Oggetto del messaggio a cui si riferisce
+    pub about: String,
+    /// Motivo, per gli esiti negativi
+    pub error: String,
+}
+
+impl Receipt {
+    /// File della fattura inviata, dall'oggetto che gli dà [`build_invoice_message`].
+    pub fn invoice_file(&self) -> Option<&str> {
+        let name = self.about.split_once(SUBJECT)?.1.trim();
+        let low = name.to_ascii_lowercase();
+        (low.ends_with(".xml") || low.ends_with(".p7m")).then_some(name)
+    }
+}
+
+/// Inizio dell'oggetto dei messaggi inviati allo SdI, prima del nome del file.
+const SUBJECT: &str = "Invio file ";
 
 impl InboundMessage {
     pub fn is_from_sdi(&self) -> bool {
@@ -314,8 +403,22 @@ pub fn classify_message(raw: &[u8]) -> Result<InboundMessage, PecError> {
     } else {
         String::new()
     };
-    let header_type = m.header_raw("X-Ricevuta").map(|s| s.trim().to_ascii_lowercase());
-    let is_receipt = matches!(header_type.as_deref(), Some("accettazione") | Some("avvenuta-consegna") | Some("non-accettazione") | Some("preavviso-errore-consegna") | Some("errore-consegna"));
+    let kind = match m.header_raw("X-Ricevuta").map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("accettazione") => Some(ReceiptKind::Accepted),
+        Some("avvenuta-consegna") => Some(ReceiptKind::Delivered),
+        Some("preavviso-errore-consegna") => Some(ReceiptKind::Late),
+        Some("non-accettazione" | "errore-consegna" | "rilevazione-virus") => Some(ReceiptKind::Failed),
+        _ => None,
+    };
+    let receipt = kind.map(|kind| {
+        // l'oggetto originale e il motivo stanno in daticert.xml; l'oggetto della ricevuta lo
+        // ripete dopo "ACCETTAZIONE:", "AVVISO DI MANCATA CONSEGNA:"...
+        let cert = m.attachments().find(|p| p.attachment_name().is_some_and(|n| n.eq_ignore_ascii_case("daticert.xml"))).map(|p| String::from_utf8_lossy(p.contents()).into_owned()).unwrap_or_default();
+        let tag = |t: &str| cert.split_once(&format!("<{}>", t)).and_then(|(_, r)| r.split_once(&format!("</{}>", t))).map(|(v, _)| v.trim().to_string()).unwrap_or_default();
+        let about = Some(tag("oggetto")).filter(|o| o.contains(SUBJECT)).unwrap_or_else(|| subject.clone());
+        Receipt { kind, about, error: tag("errore-esteso") }
+    });
+    let is_receipt = receipt.is_some() || m.header_raw("X-Ricevuta").is_some();
     let mut msg = InboundMessage {
         message_id,
         subject,
@@ -325,7 +428,12 @@ pub fn classify_message(raw: &[u8]) -> Result<InboundMessage, PecError> {
         metadata: vec![],
         is_pec_receipt: is_receipt,
         certified_from,
+        receipt,
+        date: m.date().and_then(|d| chrono::DateTime::from_timestamp(d.to_timestamp(), 0)).map(|d| d.with_timezone(&chrono::Local).naive_local()),
     };
+    // la ricevuta di consegna riporta in allegato il messaggio inviato, con la nostra fattura:
+    // non è una fattura ricevuta
+    let files = if is_receipt { Vec::new() } else { files };
     for f in files {
         let lower = f.file_name.to_ascii_lowercase();
         if !(lower.ends_with(".xml") || lower.ends_with(".p7m") || lower.ends_with(".zip")) {
@@ -347,19 +455,39 @@ fn imap_date(days_ago: u32) -> String {
     format!("{:02}-{}-{}", d.day(), M[d.month0() as usize], d.year())
 }
 
-/// Legge i messaggi recenti della casella PEC. `seen` indica i Message-ID già elaborati.
-pub fn fetch_messages(cfg: &PecConfig, password: &str, seen: &dyn Fn(&str) -> bool) -> Result<Vec<InboundMessage>, PecError> {
+/// Legge i messaggi degli ultimi `days` giorni della casella PEC (almeno quelli delle opzioni).
+/// `seen` indica i Message-ID già elaborati.
+pub fn fetch_messages(cfg: &PecConfig, password: &str, days: u32, seen: &dyn Fn(&str) -> bool) -> Result<Vec<InboundMessage>, PecError> {
     cfg.validate()?;
     let mut session = imap_session(cfg, password)?;
-    session.select(&cfg.imap_folder).map_err(|e| PecError::Imap(e.to_string()))?;
-    let uids = session.uid_search(format!("SINCE {}", imap_date(cfg.fetch_days.max(1)))).map_err(|e| PecError::Imap(e.to_string()))?;
+    let out = read_folder(&mut session, &cfg.imap_folder, cfg.fetch_days.max(days).max(1), seen)?;
+    let _ = session.logout();
+    Ok(out)
+}
+
+/// Messaggi nuovi di una cartella. Prima si leggono solo le intestazioni: i messaggi già
+/// elaborati, con i loro allegati, non si scaricano di nuovo a ogni controllo.
+fn read_folder<S: std::io::Read + std::io::Write>(session: &mut imap::Session<S>, folder: &str, days: u32, seen: &dyn Fn(&str) -> bool) -> Result<Vec<InboundMessage>, PecError> {
+    let failed = |e: imap::Error| PecError::Imap(e.to_string());
+    session.select(folder).map_err(failed)?;
+    let uids = session.uid_search(format!("SINCE {}", imap_date(days))).map_err(failed)?;
     let mut uids: Vec<u32> = uids.into_iter().collect();
     uids.sort();
-    let mut out = Vec::new();
-    for chunk in uids.chunks(20) {
-        let set: Vec<String> = chunk.iter().map(|u| u.to_string()).collect();
+    let mut known = std::collections::HashSet::new();
+    for chunk in uids.chunks(200) {
         // BODY.PEEK non modifica il flag "letto" sul server
-        let fetched = session.uid_fetch(set.join(","), "BODY.PEEK[]").map_err(|e| PecError::Imap(e.to_string()))?;
+        let heads = session.uid_fetch(uid_set(chunk), "(UID BODY.PEEK[HEADER])").map_err(failed)?;
+        for f in heads.iter() {
+            let id = f.header().and_then(|h| MessageParser::default().parse(h)).and_then(|m| m.message_id().map(str::to_string));
+            if let (Some(uid), true) = (f.uid, id.is_some_and(|i| seen(&i))) {
+                known.insert(uid);
+            }
+        }
+    }
+    uids.retain(|u| !known.contains(u));
+    let mut out = Vec::new();
+    for chunk in uids.chunks(10) {
+        let fetched = session.uid_fetch(uid_set(chunk), "BODY.PEEK[]").map_err(failed)?;
         for f in fetched.iter() {
             let Some(body) = f.body() else { continue };
             match classify_message(body) {
@@ -372,8 +500,11 @@ pub fn fetch_messages(cfg: &PecConfig, password: &str, seen: &dyn Fn(&str) -> bo
             }
         }
     }
-    let _ = session.logout();
     Ok(out)
+}
+
+fn uid_set(uids: &[u32]) -> String {
+    uids.iter().map(|u| u.to_string()).collect::<Vec<_>>().join(",")
 }
 
 #[cfg(test)]
@@ -385,6 +516,7 @@ mod tests {
             "From: \"Per conto di: sdi23@pec.fatturapa.it\" <posta-certificata@pec.aruba.it>\r\n\
 To: azienda@pec.example.it\r\n\
 Subject: POSTA CERTIFICATA: Notifica di scarto\r\n\
+Date: Tue, 10 Feb 2026 12:00:00 +0100\r\n\
 Message-ID: <opec-123@pec.aruba.it>\r\n\
 X-Trasporto: posta-certificata\r\n\
 MIME-Version: 1.0\r\n\
@@ -413,6 +545,7 @@ Content-Type: multipart/mixed; boundary=\"INNER\"\r\n\r\n\
         assert_eq!(m.original_from, "sdi23@pec.fatturapa.it");
         assert!(m.is_from_sdi());
         assert!(m.is_certified_from_sdi());
+        assert_eq!(m.date.unwrap().date().to_string(), "2026-02-10");
         assert_eq!(m.notifications.len(), 1);
         assert_eq!(m.notifications[0].file_name, "IT01234567890_00001_NS_001.xml");
         assert_eq!(m.notifications[0].content, b"<NotificaScarto/>");
@@ -456,6 +589,103 @@ Content-Type: multipart/mixed; boundary=\"I\"\r\n\r\n\
         assert_eq!(m.invoices.len(), 1);
         assert_eq!(m.invoices[0].content, vec![0u8, 1, 2]);
         assert_eq!(m.metadata.len(), 1);
+    }
+
+    fn receipt(header: &str, extra: &str, inner: &str) -> String {
+        format!(
+            "From: posta-certificata@pec.aruba.it\r\n\
+To: azienda@pec.example.it\r\n\
+Subject: CONSEGNA: Invio file IT01234567890_00001.xml\r\n\
+Message-ID: <{}@pec.aruba.it>\r\n\
+X-Ricevuta: {}\r\n\
+MIME-Version: 1.0\r\n\
+Content-Type: multipart/mixed; boundary=\"OUTER\"\r\n\r\n\
+--OUTER\r\nContent-Type: text/plain\r\n\r\nRicevuta\r\n\
+--OUTER\r\nContent-Type: application/xml; name=\"daticert.xml\"\r\nContent-Disposition: attachment; filename=\"daticert.xml\"\r\n\r\n<postacert tipo=\"{}\"><intestazione><mittente>azienda@pec.example.it</mittente><oggetto>Invio file IT01234567890_00001.xml</oggetto></intestazione><dati>{}</dati></postacert>\r\n{}\
+--OUTER--\r\n",
+            header, header, header, extra, inner
+        )
+    }
+
+    /// Le ricevute del gestore PEC per i nostri invii: quella di consegna riporta in allegato
+    /// il messaggio con la nostra fattura, che non è una fattura ricevuta.
+    #[test]
+    fn ricevute_del_gestore() {
+        let copy = "--OUTER\r\nContent-Type: message/rfc822; name=\"postacert.eml\"\r\nContent-Disposition: attachment; filename=\"postacert.eml\"\r\n\r\n\
+From: azienda@pec.example.it\r\nTo: sdi01@pec.fatturapa.it\r\nSubject: Invio file IT01234567890_00001.xml\r\nMIME-Version: 1.0\r\n\
+Content-Type: multipart/mixed; boundary=\"I\"\r\n\r\n\
+--I\r\nContent-Type: application/xml; name=\"IT01234567890_00001.xml\"\r\nContent-Disposition: attachment; filename=\"IT01234567890_00001.xml\"\r\n\r\n<x/>\r\n\
+--I--\r\n";
+        let m = classify_message(receipt("avvenuta-consegna", "", copy).as_bytes()).unwrap();
+        assert!(m.is_pec_receipt && !m.is_relevant(), "{:?}", m);
+        let r = m.receipt.unwrap();
+        assert_eq!((r.kind, r.invoice_file()), (ReceiptKind::Delivered, Some("IT01234567890_00001.xml")));
+        let kind = |h: &str, e: &str| classify_message(receipt(h, e, "").as_bytes()).unwrap().receipt.unwrap();
+        assert_eq!(kind("accettazione", "").kind, ReceiptKind::Accepted);
+        assert_eq!(kind("preavviso-errore-consegna", "").kind, ReceiptKind::Late);
+        let ko = kind("errore-consegna", "<errore-esteso>5.1.1 - casella inesistente</errore-esteso>");
+        assert_eq!((ko.kind, ko.error.as_str()), (ReceiptKind::Failed, "5.1.1 - casella inesistente"));
+        // la ricevuta di un'altra PEC non riguarda nessuna fattura
+        let other = receipt("accettazione", "", "").replace("Invio file IT01234567890_00001.xml", "Disdetta contratto");
+        assert_eq!(classify_message(other.as_bytes()).unwrap().receipt.unwrap().invoice_file(), None);
+    }
+
+    /// Server IMAP finto, senza TLS: tre messaggi, di cui il secondo già elaborato.
+    fn imap_server() -> (std::net::SocketAddr, std::thread::JoinHandle<Vec<String>>) {
+        use std::io::{BufRead, BufReader, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let h = std::thread::spawn(move || {
+            let (s, _) = l.accept().unwrap();
+            let mut w = s.try_clone().unwrap();
+            let mut log = Vec::new();
+            let mail = |uid: u32| format!("From: a@b.it\r\nSubject: Messaggio {}\r\nMessage-ID: <m{}@b.it>\r\n\r\nTesto {}\r\n", uid, uid, uid);
+            w.write_all(b"* OK pronto\r\n").unwrap();
+            for line in BufReader::new(s).lines() {
+                let Ok(line) = line else { break };
+                let (tag, cmd) = line.split_once(' ').unwrap();
+                log.push(cmd.to_string());
+                let mut done = "OK fatto";
+                if cmd.starts_with("LOGIN") && !cmd.contains("giusta") {
+                    done = "NO [AUTHENTICATIONFAILED] credenziali errate";
+                } else if cmd.starts_with("SELECT") {
+                    w.write_all(b"* 3 EXISTS\r\n* OK [UIDVALIDITY 1] ok\r\n").unwrap();
+                } else if cmd.starts_with("UID SEARCH") {
+                    w.write_all(b"* SEARCH 11 12 13\r\n").unwrap();
+                } else if let Some(rest) = cmd.strip_prefix("UID FETCH ") {
+                    let (set, what) = rest.split_once(' ').unwrap();
+                    for (i, uid) in set.split(',').map(|u| u.parse::<u32>().unwrap()).enumerate() {
+                        let m = mail(uid);
+                        let (name, body) = if what.contains("HEADER") { ("BODY[HEADER]", m.split_inclusive("\r\n\r\n").next().unwrap().to_string()) } else { ("BODY[]", m) };
+                        w.write_all(format!("* {} FETCH (UID {} {} {{{}}}\r\n{})\r\n", i + 1, uid, name, body.len(), body).as_bytes()).unwrap();
+                    }
+                }
+                w.write_all(format!("{} {}\r\n", tag, done).as_bytes()).unwrap();
+            }
+            log
+        });
+        (addr, h)
+    }
+
+    /// Dalla casella si scaricano per intero solo i messaggi nuovi, e una password sbagliata si
+    /// distingue da un server che non risponde.
+    #[test]
+    fn lettura_della_casella() {
+        let (addr, h) = imap_server();
+        let mut c = imap::Client::new(std::net::TcpStream::connect(addr).unwrap());
+        c.read_greeting().unwrap();
+        let mut s = imap_login(c, "azienda", "giusta").unwrap();
+        let got = read_folder(&mut s, "INBOX", 30, &|id| id == "m12@b.it").unwrap();
+        assert_eq!(got.iter().map(|m| m.message_id.as_str()).collect::<Vec<_>>(), ["m11@b.it", "m13@b.it"]);
+        assert_eq!(got[1].subject, "Messaggio 13");
+        drop(s);
+        let log = h.join().unwrap();
+        assert!(log.iter().any(|c| c == "UID FETCH 11,13 BODY.PEEK[]"), "{:?}", log);
+
+        let (addr, _) = imap_server();
+        let mut c = imap::Client::new(std::net::TcpStream::connect(addr).unwrap());
+        c.read_greeting().unwrap();
+        assert!(matches!(imap_login(c, "azienda", "sbagliata"), Err(PecError::Auth(_))));
     }
 
     #[test]

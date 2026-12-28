@@ -31,19 +31,19 @@ pub(crate) fn text(n: Node, name: &str) -> Option<String> {
     child(n, name).and_then(|c| c.text()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
 
-fn text_or(n: Node, name: &str) -> String {
+pub(crate) fn text_or(n: Node, name: &str) -> String {
     text(n, name).unwrap_or_default()
 }
 
-fn dec(n: Node, name: &str) -> Option<Decimal> {
+pub(crate) fn dec(n: Node, name: &str) -> Option<Decimal> {
     text(n, name).and_then(|s| Decimal::from_str(&s).ok())
 }
 
-fn dec_or(n: Node, name: &str) -> Decimal {
+pub(crate) fn dec_or(n: Node, name: &str) -> Decimal {
     dec(n, name).unwrap_or_default()
 }
 
-fn date(n: Node, name: &str) -> Option<NaiveDate> {
+pub(crate) fn date(n: Node, name: &str) -> Option<NaiveDate> {
     text(n, name).and_then(|s| NaiveDate::parse_from_str(s.get(..10).unwrap_or(&s), "%Y-%m-%d").ok())
 }
 
@@ -58,12 +58,12 @@ fn si(n: Node, name: &str) -> bool {
     text(n, name).map(|s| s.eq_ignore_ascii_case("SI")).unwrap_or(false)
 }
 
-fn id_fiscale(n: Option<Node>) -> Option<IdFiscale> {
+pub(crate) fn id_fiscale(n: Option<Node>) -> Option<IdFiscale> {
     let n = n?;
     Some(IdFiscale { paese: text_or(n, "IdPaese"), codice: text_or(n, "IdCodice") })
 }
 
-fn anagrafica(n: Option<Node>) -> Anagrafica {
+pub(crate) fn anagrafica(n: Option<Node>) -> Anagrafica {
     match n {
         None => Anagrafica::default(),
         Some(n) => Anagrafica {
@@ -76,7 +76,7 @@ fn anagrafica(n: Option<Node>) -> Anagrafica {
     }
 }
 
-fn indirizzo(n: Option<Node>) -> Indirizzo {
+pub(crate) fn indirizzo(n: Option<Node>) -> Indirizzo {
     match n {
         None => Indirizzo::default(),
         Some(n) => Indirizzo {
@@ -120,9 +120,8 @@ fn correlati(n: Node, name: &'static str) -> Vec<DatiDocumentiCorrelati> {
         .collect()
 }
 
-fn header(h: Node) -> Header {
-    let dt = child(h, "DatiTrasmissione");
-    let dati_trasmissione = match dt {
+pub(crate) fn transmission(dt: Option<Node>) -> DatiTrasmissione {
+    match dt {
         None => DatiTrasmissione::default(),
         Some(dt) => DatiTrasmissione {
             id_trasmittente: id_fiscale(child(dt, "IdTrasmittente")).unwrap_or_default(),
@@ -133,7 +132,11 @@ fn header(h: Node) -> Header {
             email: child(dt, "ContattiTrasmittente").and_then(|c| text(c, "Email")),
             pec_destinatario: text(dt, "PECDestinatario"),
         },
-    };
+    }
+}
+
+fn header(h: Node) -> Header {
+    let dati_trasmissione = transmission(child(h, "DatiTrasmissione"));
 
     let cedente = match child(h, "CedentePrestatore") {
         None => CedentePrestatore::default(),
@@ -349,7 +352,15 @@ fn body(b: Node) -> Body {
         })
         .collect();
 
-    let allegati = children(b, "Allegati")
+    let allegati = attachments(b);
+
+    let dati_veicoli = child(b, "DatiVeicoli").and_then(|v| Some((date(v, "Data")?, text_or(v, "TotalePercorso"))));
+
+    Body { dati_generali, linee, riepilogo, dati_veicoli, pagamenti, allegati }
+}
+
+pub(crate) fn attachments(b: Node) -> Vec<Allegato> {
+    children(b, "Allegati")
         .map(|a| {
             use base64::Engine;
             let raw: String = text_or(a, "Attachment").chars().filter(|c| !c.is_whitespace()).collect();
@@ -361,11 +372,7 @@ fn body(b: Node) -> Body {
                 dati: base64::engine::general_purpose::STANDARD.decode(raw.as_bytes()).unwrap_or_default(),
             }
         })
-        .collect();
-
-    let dati_veicoli = child(b, "DatiVeicoli").and_then(|v| Some((date(v, "Data")?, text_or(v, "TotalePercorso"))));
-
-    Body { dati_generali, linee, riepilogo, dati_veicoli, pagamenti, allegati }
+        .collect()
 }
 
 /// Converte i byte in testo, gestendo BOM e codifiche Latin-1/Windows-1252 dichiarate.
@@ -403,6 +410,9 @@ pub fn parse(xml: &str) -> Result<FatturaElettronica, ParseError> {
     let opts = roxmltree::ParsingOptions { allow_dtd: false, ..Default::default() };
     let doc = roxmltree::Document::parse_with_options(strip_decl(xml), opts).map_err(|e| ParseError(format!("XML non valido: {}", e)))?;
     let root = doc.root_element();
+    if root.tag_name().name() == crate::simplified::ROOT {
+        return crate::simplified::read(root);
+    }
     if root.tag_name().name() != "FatturaElettronica" {
         return Err(ParseError(format!("elemento radice '{}' non è FatturaElettronica", root.tag_name().name())));
     }

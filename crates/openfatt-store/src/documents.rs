@@ -78,7 +78,18 @@ pub struct DdtSource {
 }
 
 impl Store {
+    /// Documenti dal più recente. La ricerca capisce tipo, numero, data, importo, cliente e
+    /// contenuto delle righe: "fattura 3", "ddt rossi", "278,16", "27/12/2026".
     pub fn documents(&self, f: &DocFilter) -> Result<Vec<DocSummary>> {
+        let found = self.documents_where(f, false)?;
+        // "scrivania 160": nessun documento ha quel numero, lo si cerca anche nei testi
+        if found.is_empty() && openfatt_core::find::Query::new(&f.search).has_short_numbers() {
+            return self.documents_where(f, true);
+        }
+        Ok(found)
+    }
+
+    fn documents_where(&self, f: &DocFilter, loose: bool) -> Result<Vec<DocSummary>> {
         let mut sql = String::from(
             "SELECT d.id, d.kind, d.status, d.number, d.series, d.year, d.date, d.party_id, d.party_name, d.external_number,
                     d.total, d.net_to_pay,
@@ -120,11 +131,9 @@ impl Store {
             sql.push_str(&format!(" AND d.date <= ?{}", args.len()));
         }
         if !f.search.trim().is_empty() {
-            args.push(format!("%{}%", f.search.trim()).into());
-            let n = args.len();
-            sql.push_str(&format!(
-                " AND (d.party_name LIKE ?{n} OR CAST(d.number AS TEXT) LIKE ?{n} OR d.external_number LIKE ?{n} OR d.data LIKE ?{n})"
-            ));
+            args.push(f.search.trim().to_string().into());
+            args.push(i64::from(loose).into());
+            sql.push_str(&format!(" AND trova_doc(?{}, ?{}, d.data, d.kind, d.number, d.series, d.external_number, d.date, d.total, d.net_to_pay, d.party_name)", args.len() - 1, args.len()));
         }
         sql.push_str(" ORDER BY d.date DESC, d.number DESC, d.id DESC");
         if let Some(n) = f.limit {
@@ -166,10 +175,11 @@ impl Store {
             let row: std::result::Result<_, rusqlite::Error> = Ok(row);
             let (id, kind, status, number, series, year, date, party_id, party_name, ext, total, net, fe, legacy, order_status, expected, comment, party_city, party_province, party_vat, payment_name, agent_id) = row?;
             let kind = DocKind::from_code(&kind).unwrap_or_default();
-            let number_label = match number {
-                Some(n) if series.is_empty() => n.to_string(),
-                Some(n) => format!("{}/{}", n, series),
-                None => "(bozza)".into(),
+            let mut ext = ext.unwrap_or_default();
+            let original = if legacy == 1 && !kind.is_purchase() { std::mem::take(&mut ext) } else { String::new() };
+            let number_label = match crate::ledger::number_text(number, &series, original.trim()) {
+                n if n.is_empty() => "(bozza)".into(),
+                n => n,
             };
             out.push(DocSummary {
                 id,
@@ -182,7 +192,7 @@ impl Store {
                 date: date_from_sql(&date),
                 party_id,
                 party_name: party_name.unwrap_or_default(),
-                external_number: ext.unwrap_or_default(),
+                external_number: ext,
                 total: dec_from_sql(total),
                 net_to_pay: dec_from_sql(net),
                 fe_status: if fe.is_none() && legacy == 1 { Some("PRECEDENTE".into()) } else { fe },
@@ -252,8 +262,8 @@ impl Store {
             }
             let f = done.get(&line).copied().unwrap_or_default() + dec_from_sql(arrived);
             let e = seen.entry(doc).or_insert((false, true, Decimal::ZERO, Decimal::ZERO));
-            e.0 |= f > Decimal::ZERO;
-            e.1 &= f >= qty;
+            e.0 |= !f.is_zero();
+            e.1 &= crate::flow::left_of(qty, f).is_zero();
             e.2 += qty;
             e.3 += f;
         }
@@ -347,6 +357,9 @@ impl Store {
         if let Some(s) = fe {
             return Ok(Some(format!("fattura elettronica già trasmessa (stato {}): per correggerla emettere una nota di credito", s)));
         }
+        if self.maybe_sent(id)? {
+            return Ok(Some(crate::einvoices::MAYBE_SENT.into()));
+        }
         let paid: i64 = self.conn().query_row(
             "SELECT COUNT(*) FROM due_dates WHERE document_id = ?1 AND (paid <> '0' OR writeoff <> '0')",
             [id],
@@ -384,10 +397,11 @@ impl Store {
         let party_name = doc.party.display_name();
         let register = doc.kind.numbering_register();
         if doc.id == 0 {
+            let id = self.new_row_id("documents")?;
             self.conn().execute(
                 "INSERT INTO documents(kind, status, register, series, year, number, date, party_id, party_name, external_number,
-                 total, net_to_pay, version, data, created_at, updated_at, agent_id)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 1, ?13, ?14, ?14, ?15)",
+                 total, net_to_pay, version, data, created_at, updated_at, agent_id, id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 1, ?13, ?14, ?14, ?15, ?16)",
                 params![
                     doc.kind.code(),
                     doc.status.code(),
@@ -403,13 +417,15 @@ impl Store {
                     net,
                     data,
                     now_sql(),
-                    doc.agent_id
+                    doc.agent_id,
+                    id
                 ],
             )
             .map_err(map_unique)?;
-            doc.id = self.conn().last_insert_rowid();
+            doc.id = id;
             doc.version = 1;
         } else {
+            self.keep_version(doc.id, &data)?;
             let n = self
                 .conn()
                 .execute(
@@ -457,12 +473,9 @@ impl Store {
     pub fn save_document(&self, doc: &Document) -> Result<Document> {
         // un documento esistente non si cambia "travestendolo" da un tipo permesso: servono
         // i permessi sia del tipo nuovo sia di quello salvato
+        let old = if doc.id != 0 { self.document(doc.id).ok() } else { None };
         let mut areas = vec![crate::kind_area(doc.kind)];
-        if doc.id != 0 {
-            if let Ok(old) = self.document(doc.id) {
-                areas.push(crate::kind_area(old.kind));
-            }
-        }
+        areas.extend(old.as_ref().map(|o| crate::kind_area(o.kind)));
         let _g = self.need_all(&areas)?;
         let mut doc = doc.clone();
         if doc.id != 0 {
@@ -470,6 +483,18 @@ impl Store {
                 return Err(StoreError::Invalid(format!("Documento non modificabile: {}", reason)));
             }
         }
+        if old.as_ref().is_none_or(|o| o.date.year() != doc.date.year()) {
+            self.check_year_open(doc.date.year())?;
+        }
+        // il numero di un documento fiscale emesso vale per il suo registro, la sua serie e il
+        // suo anno: spostandolo resterebbe un buco (o due documenti con lo stesso numero)
+        let issued_before = old.as_ref().filter(|o| o.status == DocStatus::Issued && doc.status == DocStatus::Issued && (o.kind.is_fiscal() || doc.kind.is_fiscal()));
+        if let Some(o) = issued_before {
+            if o.date.year() != doc.date.year() || o.series.trim() != doc.series.trim() || o.kind.numbering_register() != doc.kind.numbering_register() {
+                return Err(StoreError::Invalid(format!("{} è già emesso: non può passare a un altro anno, serie o registro. Riportarlo in bozza, correggerlo ed emetterlo di nuovo: prenderà un numero nuovo.", o.title())));
+            }
+        }
+        let renumbered = issued_before.is_some_and(|o| o.date != doc.date || o.number != doc.number);
         if let Some(pid) = doc.party_id {
             if doc.party.id != pid {
                 if let Some(p) = self.party(pid)? {
@@ -483,8 +508,8 @@ impl Store {
         // regime dell'azienda (forfettario, IVA per cassa) anche sui documenti creati
         // dall'archivio: trasformazioni, fatturazione differita, ricorrenti, importazioni,
         // fatture ricevute. Non sui documenti importati da altri programmi.
+        let regime = self.regime();
         if doc.id == 0 && !doc.legacy_fe {
-            let regime = self.regime();
             let purchase = matches!(doc.kind, DocKind::PurchaseInvoice | DocKind::PurchaseCreditNote);
             if regime != crate::Regime::Ordinary && (doc.status == DocStatus::Draft || purchase) {
                 let status = doc.status;
@@ -493,17 +518,30 @@ impl Store {
                 doc.status = status;
             }
         }
+        if regime == crate::Regime::Flat && !doc.legacy_fe {
+            crate::fiscal::flat_lines(&mut doc, &self.vat_codes()?);
+        }
         let tx = self.begin()?;
         self.assign_line_ids(&mut doc)?;
         self.number_draft(&mut doc)?;
+        if let Some(n) = doc.number.filter(|_| renumbered) {
+            self.check_chronology(&doc, n)?;
+        }
         let totals = calc::compute(&doc).ok();
         let issued = doc.status == DocStatus::Issued;
+        if doc.id != 0 && self.content_changes(&doc)? {
+            self.drop_unsent_einvoice(doc.id)?;
+        }
         self.write_document_row(&mut doc, totals.as_ref())?;
+        if doc.kind == DocKind::DeliveryNote && old.as_ref().is_some_and(|o| o.date != doc.date) {
+            // la data della consegna decide il periodo dell'IVA della fattura che la contiene
+            self.conn().execute("UPDATE documents SET s_rev = s_rev + 1 WHERE id IN (SELECT document_id FROM doc_lines WHERE source_doc_id = ?1)", [doc.id])?;
+        }
         if issued {
-            self.apply_effects(&mut doc, totals.as_ref())?;
+            self.apply_effects(&mut doc, totals.as_ref(), old.as_ref())?;
         } else if doc.status == DocStatus::Draft {
             // anche in bozza il documento ha numero e scadenze: servono per le Ri.Ba.
-            self.write_dues(&doc, totals.as_ref())?;
+            self.write_dues(&doc, totals.as_ref(), old.as_ref())?;
         }
         self.audit("document", doc.id, "save", &doc.title())?;
         tx.commit()?;
@@ -524,9 +562,10 @@ impl Store {
         }
         let year = doc.date.year();
         if doc.id != 0 {
-            let old: Option<(i32, String, Option<i64>)> = self.conn().query_row("SELECT year, series, number FROM documents WHERE id = ?1", [doc.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
-            if let Some((y, s, n)) = old {
-                if (y != year || s != doc.series.trim()) && doc.number == n {
+            let old: Option<(i32, String, Option<i64>, String)> =
+                self.conn().query_row("SELECT year, series, number, register FROM documents WHERE id = ?1", [doc.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).optional()?;
+            if let Some((y, s, n, register)) = old {
+                if (y != year || s != doc.series.trim() || register != doc.kind.numbering_register()) && doc.number == n {
                     doc.number = None;
                 }
             }
@@ -534,6 +573,58 @@ impl Store {
         if doc.number.is_none() {
             doc.number = Some(self.next_number(doc.kind, &doc.series, year)?);
         }
+        Ok(())
+    }
+
+    fn check_year_open(&self, year: i32) -> Result<()> {
+        if self.year_is_closed(year)? {
+            return Err(StoreError::Invalid(format!("L'anno {} è chiuso: per aggiungere o emettere documenti riaprirlo da Strumenti > Operazioni di fine anno", year)));
+        }
+        Ok(())
+    }
+
+    /// Numerazione progressiva per anno con date non decrescenti. È sempre tenuta in ordine di
+    /// data: basta confrontare il numero precedente e il successivo (due letture sull'indice,
+    /// anche con molte fatture).
+    fn check_chronology(&self, doc: &Document, number: i64) -> Result<()> {
+        let near = |cmp: &str, order: &str| -> Result<Option<(i64, String)>> {
+            Ok(self
+                .conn()
+                .query_row(
+                    &format!(
+                        "SELECT number, date FROM documents WHERE register = ?1 AND series = ?2 AND year = ?3 AND id <> ?4
+                         AND status = 'EMESSO' AND number IS NOT NULL AND number {} ?5 ORDER BY number {} LIMIT 1",
+                        cmp, order
+                    ),
+                    params![doc.kind.numbering_register(), doc.series.trim(), doc.date.year(), doc.id, number],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?)
+        };
+        let d = date_to_sql(doc.date);
+        let later = near("<", "DESC")?.filter(|(_, pd)| *pd > d).or(near(">", "ASC")?.filter(|(_, nd)| *nd < d));
+        if let Some((n, d)) = later {
+            return Err(StoreError::Invalid(format!(
+                "Numerazione non cronologica: il documento n. {} ha data {}. Correggere data o numero.",
+                n,
+                date_from_sql(&d).format("%d/%m/%Y")
+            )));
+        }
+        Ok(())
+    }
+
+    /// Il file della fattura elettronica è in corso di invio, o non si sa se è partito.
+    fn maybe_sent(&self, doc_id: i64) -> Result<bool> {
+        let n: i64 = self.conn().query_row("SELECT COUNT(*) FROM einvoices WHERE document_id = ?1 AND direction = 'OUT' AND status = 'DA_INVIARE' AND unsure = 1", [doc_id], |r| r.get(0))?;
+        Ok(n > 0)
+    }
+
+    /// Fattura elettronica generata ma non ancora inviata: non corrisponde più al documento.
+    pub(crate) fn drop_unsent_einvoice(&self, doc_id: i64) -> Result<()> {
+        if self.maybe_sent(doc_id)? {
+            return Err(StoreError::Invalid(format!("Documento non modificabile: {}", crate::einvoices::MAYBE_SENT)));
+        }
+        self.conn().execute("DELETE FROM einvoices WHERE document_id = ?1 AND direction = 'OUT' AND status = 'DA_INVIARE'", [doc_id])?;
         Ok(())
     }
 
@@ -564,18 +655,17 @@ impl Store {
     }
 
     /// Rigenera le scadenze del documento secondo il pagamento scelto.
-    fn write_dues(&self, doc: &Document, totals: Option<&calc::Totals>) -> Result<()> {
+    pub(crate) fn write_dues(&self, doc: &Document, totals: Option<&calc::Totals>, old: Option<&Document>) -> Result<()> {
         if self.dues_frozen(doc.id)? {
             return Ok(());
         }
         self.conn().execute("DELETE FROM due_dates WHERE document_id = ?1", [doc.id])?;
         // fattura di una vendita al banco: già incassata alla cassa
-        if doc.party_id.is_none() || !doc.kind.has_due_dates() || doc.from_receipt_id.is_some() || self.is_recurring_template(doc.id)? {
+        if !doc.kind.has_due_dates() || doc.from_receipt_id.is_some() || doc.status == DocStatus::Draft && (doc.party_id.is_none() || self.is_recurring_template(doc.id)?) {
             return Ok(());
         }
         if let Some(totals) = totals.filter(|t| !t.net_to_pay.is_zero()) {
-            let payment = doc.payment.clone().unwrap_or_default();
-            for d in &calc::due_dates(doc.date, totals.net_to_pay, &payment) {
+            for d in &planned_dues(doc, totals.net_to_pay, old) {
                 self.conn().execute(
                     "INSERT INTO due_dates(document_id, date, amount, mp_code, paid) VALUES (?1, ?2, ?3, ?4, '0')",
                     params![doc.id, date_to_sql(d.date), dec_to_sql(d.amount), d.mp_code],
@@ -599,7 +689,7 @@ impl Store {
     }
 
     /// Scadenze e movimenti di magazzino di un documento emesso.
-    fn apply_effects(&self, doc: &mut Document, totals: Option<&calc::Totals>) -> Result<()> {
+    fn apply_effects(&self, doc: &mut Document, totals: Option<&calc::Totals>, old: Option<&Document>) -> Result<()> {
         self.clear_effects(doc.id)?;
         if doc.kind == DocKind::StockTransfer {
             return self.apply_transfer(doc);
@@ -609,19 +699,7 @@ impl Store {
             None if doc.kind.is_internal() => None,
             None => Some(calc::compute(doc).map_err(|e| StoreError::Invalid(e.0))?),
         };
-        // scadenze
-        if let Some(totals) = totals.filter(|t| doc.kind.has_due_dates() && !t.net_to_pay.is_zero() && doc.from_receipt_id.is_none()) {
-            if !self.dues_frozen(doc.id)? {
-                let payment = doc.payment.clone().unwrap_or_default();
-                let dues = calc::due_dates(doc.date, totals.net_to_pay, &payment);
-                for d in &dues {
-                    self.conn().execute(
-                        "INSERT INTO due_dates(document_id, date, amount, mp_code, paid) VALUES (?1, ?2, ?3, ?4, '0')",
-                        params![doc.id, date_to_sql(d.date), dec_to_sql(d.amount), d.mp_code],
-                    )?;
-                }
-            }
-        }
+        self.write_dues(doc, totals.as_ref(), old)?;
         // magazzino
         let warehouse = self.resolve_warehouse(&doc.warehouse)?;
         // la merce di una vendita al banco poi fatturata è già stata scaricata dallo scontrino
@@ -631,7 +709,10 @@ impl Store {
             for (pos, l) in doc.lines.iter().enumerate().filter(|(_, l)| l.kind == LineKind::Item) {
                 let Some(pid) = l.product_id else { continue };
                 let Some(product) = self.product(pid)? else { continue };
-                if !product.manage_stock {
+                // al banco il gruppo (kit) resta una riga sola: i componenti si scaricano qui
+                // (negli altri documenti sono righe a parte)
+                let kit = doc.kind == DocKind::RetailSale && product.kind == ProductKind::Kit && !product.components.is_empty();
+                if !product.manage_stock && !kit {
                     continue;
                 }
                 // una fattura che evade un DDT non scarica di nuovo la merce
@@ -671,11 +752,17 @@ impl Store {
                     serial: String::new(),
                 };
                 let reason = base.reason.clone();
-                self.post_tracked_move(&product, base, &l.serials, pos + 1)?;
+                if product.manage_stock {
+                    self.post_tracked_move(&product, base, &l.serials, pos + 1)?;
+                }
                 // produzione: si scaricano i componenti della distinta base
-                if doc.kind == DocKind::Production {
+                if doc.kind == DocKind::Production || kit {
                     for (cp, q) in self.production_components(&product, l.qty)? {
                         if !cp.manage_stock || q.is_zero() {
+                            continue;
+                        }
+                        // al banco non si sa quale pezzo del gruppo è uscito: non si blocca la vendita
+                        if kit && (cp.tracking == Tracking::Serial || !cp.variants.is_empty()) {
                             continue;
                         }
                         let m = StockMove {
@@ -721,6 +808,7 @@ impl Store {
         if doc.status == DocStatus::Issued {
             return Ok(doc);
         }
+        let before = doc.clone();
         // dati storicizzati aggiornati al momento dell'emissione
         match doc.party_id {
             Some(pid) => {
@@ -737,6 +825,10 @@ impl Store {
         if doc.lines.is_empty() {
             return Err(StoreError::Invalid("Il documento non ha righe".into()));
         }
+        // bozze salvate prima di entrare nel regime forfettario, emesse dall'elenco
+        if self.regime() == crate::Regime::Flat && !doc.legacy_fe {
+            crate::fiscal::flat_lines(&mut doc, &self.vat_codes()?);
+        }
         let totals = if doc.kind.is_internal() {
             calc::compute(&doc).ok()
         } else {
@@ -744,6 +836,7 @@ impl Store {
         };
         let year = doc.date.year();
         doc.year = year;
+        self.check_year_open(year)?;
 
         let tx = self.begin()?;
         let number = match doc.number {
@@ -751,42 +844,13 @@ impl Store {
             None => self.next_number(doc.kind, &doc.series, year)?,
         };
         if doc.kind.is_fiscal() {
-            // numerazione progressiva per anno con date non decrescenti
-            // la numerazione è sempre tenuta in ordine di data: basta confrontare il numero
-            // precedente e il successivo (due letture sull'indice, anche con molte fatture)
-            let reg = doc.kind.numbering_register();
-            let prev: Option<(i64, String)> = self
-                .conn()
-                .query_row(
-                    "SELECT number, date FROM documents WHERE register = ?1 AND series = ?2 AND year = ?3 AND id <> ?4
-                     AND status = 'EMESSO' AND number IS NOT NULL AND number < ?5 ORDER BY number DESC LIMIT 1",
-                    params![reg, doc.series.trim(), year, doc.id, number],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?;
-            let next: Option<(i64, String)> = self
-                .conn()
-                .query_row(
-                    "SELECT number, date FROM documents WHERE register = ?1 AND series = ?2 AND year = ?3 AND id <> ?4
-                     AND status = 'EMESSO' AND number IS NOT NULL AND number > ?5 ORDER BY number ASC LIMIT 1",
-                    params![reg, doc.series.trim(), year, doc.id, number],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?;
-            let d = date_to_sql(doc.date);
-            let later = prev.filter(|(_, pd)| *pd > d).or(next.filter(|(_, nd)| *nd < d));
-            if let Some((n, d)) = later {
-                return Err(StoreError::Invalid(format!(
-                    "Numerazione non cronologica: il documento n. {} ha data {}. Correggere data o numero.",
-                    n,
-                    date_from_sql(&d).format("%d/%m/%Y")
-                )));
-            }
+            self.check_chronology(&doc, number)?;
         }
         doc.number = Some(number);
         doc.status = DocStatus::Issued;
+        self.drop_unsent_einvoice(id)?;
         self.write_document_row(&mut doc, totals.as_ref())?;
-        self.apply_effects(&mut doc, totals.as_ref())?;
+        self.apply_effects(&mut doc, totals.as_ref(), Some(&before))?;
         self.audit("document", doc.id, "issue", &doc.title())?;
         tx.commit()?;
         self.document(id)
@@ -800,19 +864,31 @@ impl Store {
         }
         let used = self.children_count(id)?;
         if used > 0 {
-            return Err(StoreError::Invalid(format!("Il documento è stato evaso/trasformato in {} documenti", used)));
+            return Err(StoreError::Invalid(format!("Il documento è già stato trasformato in {}, che vanno eliminati prima", openfatt_core::count(used as usize, "altro documento", "altri documenti"))));
         }
         let mut doc = self.document(id)?;
+        let before = doc.clone();
         let tx = self.begin()?;
         self.clear_effects(id)?;
+        self.drop_unsent_einvoice(id)?;
         doc.status = DocStatus::Draft;
         // il numero resta riservato per evitare buchi nella numerazione
         let totals = calc::compute(&doc).ok();
         self.write_document_row(&mut doc, totals.as_ref())?;
-        self.write_dues(&doc, totals.as_ref())?;
+        self.write_dues(&doc, totals.as_ref(), Some(&before))?;
         self.audit("document", id, "revert", &doc.title())?;
         tx.commit()?;
         self.document(id)
+    }
+
+    /// Documenti non annullati che riprendono righe di questo.
+    fn children(&self, id: i64) -> Result<Vec<String>> {
+        let mut st = self.conn().prepare(
+            "SELECT DISTINCT d.id FROM doc_lines l JOIN documents d ON d.id = l.document_id
+             WHERE l.source_doc_id = ?1 AND d.status <> 'ANNULLATO' ORDER BY d.date, d.id",
+        )?;
+        let ids: Vec<i64> = st.query_map([id], |r| r.get(0))?.collect::<std::result::Result<_, _>>()?;
+        ids.into_iter().map(|id| self.document(id).map(|d| d.title())).collect()
     }
 
     fn children_count(&self, id: i64) -> Result<i64> {
@@ -831,8 +907,20 @@ impl Store {
             return Err(StoreError::Invalid(format!("Impossibile annullare: {}", r)));
         }
         let mut doc = self.document(id)?;
+        // merce e importi di un documento già ripreso contano lì: annullandolo la fattura di un
+        // DDT non scaricherebbe più il magazzino. Preventivi e ordini non hanno effetti propri.
+        if doc.kind.stock_effect() != 0 || doc.kind.has_due_dates() {
+            let used = self.children(id)?;
+            if !used.is_empty() {
+                return Err(StoreError::Invalid(format!("Impossibile annullare: è ripreso in {}. Annullare o eliminare prima {}", used.join(", "), if used.len() == 1 { "quel documento" } else { "quei documenti" })));
+            }
+        }
         let tx = self.begin()?;
         self.clear_effects(id)?;
+        self.drop_unsent_einvoice(id)?;
+        if doc.kind == DocKind::RetailSale {
+            self.clear_retail_effects(id)?;
+        }
         doc.status = DocStatus::Cancelled;
         let totals = calc::compute(&doc).ok();
         self.write_document_row(&mut doc, totals.as_ref())?;
@@ -841,8 +929,9 @@ impl Store {
         self.document(id)
     }
 
-    /// Elimina un documento. I documenti fiscali numerati si eliminano solo se sono
-    /// l'ultimo numero del registro e non sono stati trasmessi.
+    /// Elimina un documento (resta nel cestino, da dove si può ripristinare). I documenti
+    /// fiscali numerati si eliminano solo se sono l'ultimo numero del registro e non sono stati
+    /// trasmessi.
     pub fn delete_document(&self, id: i64) -> Result<()> {
         let _g = { let k = self.document(id)?.kind; self.need_kind(k)? };
         if let Some(r) = self.document_lock_reason(id)? {
@@ -863,10 +952,14 @@ impl Store {
             }
         }
         let tx = self.begin()?;
-        self.conn().execute("DELETE FROM einvoices WHERE document_id = ?1 AND direction = 'OUT' AND status IN ('DA_INVIARE')", [id])?;
-        self.conn().execute("UPDATE einvoices SET document_id = NULL WHERE document_id = ?1", [id])?;
+        self.drop_unsent_einvoice(id)?;
+        self.trash_document(&doc)?;
+        // la fattura ricevuta di un acquisto eliminato torna da registrare
+        self.conn().execute("UPDATE einvoices SET document_id = NULL, status = CASE WHEN direction = 'IN' AND status = 'REGISTRATA' THEN 'RICEVUTA' ELSE status END WHERE document_id = ?1", [id])?;
+        if doc.kind == DocKind::RetailSale {
+            self.clear_retail_effects(id)?;
+        }
         self.conn().execute("DELETE FROM documents WHERE id = ?1", [id])?;
-        self.drop_pinned_notes("document", id)?;
         self.audit("document", id, "delete", &doc.title())?;
         tx.commit()?;
         Ok(())
@@ -875,38 +968,19 @@ impl Store {
     /// Copia un documento in una nuova bozza.
     pub fn duplicate_document(&self, id: i64, kind: Option<DocKind>) -> Result<Document> {
         let src = self.document(id)?;
-        let mut d = src.clone();
-        d.id = 0;
-        d.version = 0;
-        d.number = None;
-        d.status = DocStatus::Draft;
-        d.kind = kind.unwrap_or(src.kind);
-        d.date = chrono::Local::now().date_naive();
-        d.due_dates.clear();
-        d.created_at = None;
-        d.external_number.clear();
-        // la copia non è la fattura di quello scontrino
-        d.from_receipt = None;
-        d.from_receipt_id = None;
-        // nemmeno l'acconto di quel preventivo
-        d.down_payment_of = None;
-        for l in d.lines.iter_mut() {
-            l.id = 0;
-            l.source_line_id = None;
-            l.source_doc_id = None;
-            l.arrived_qty = Decimal::ZERO;
-        }
-        if d.kind.has_transport() && d.transport.is_none() {
-            d.transport = Some(Transport::default());
+        let mut d = fresh_copy(&src, kind.unwrap_or(src.kind), chrono::Local::now().date_naive());
+        if d.kind != src.kind {
+            crate::propose_split(self.regime(), &mut d, &self.vat_codes()?);
         }
         self.save_document(&d)
     }
 
-    /// Quantità già evasa di una riga (somma delle righe derivate non annullate).
     /// Note ad uso interno del documento (non vanno in stampa né nella fattura
     /// elettronica): si possono cambiare anche a documento emesso, dall'elenco.
     pub fn set_internal_notes(&self, id: i64, notes: &str) -> Result<()> {
         let _g = { let k = self.document(id)?.kind; self.need_kind(k)? };
+        let new: String = self.conn().query_row("SELECT json_set(data, '$.internal_notes', ?2) FROM documents WHERE id = ?1", params![id, notes.trim()], |r| r.get(0))?;
+        self.keep_version(id, &new)?;
         let n = self.conn().execute("UPDATE documents SET data = json_set(data, '$.internal_notes', ?2) WHERE id = ?1", rusqlite::params![id, notes.trim()])?;
         if n == 0 {
             return Err(StoreError::NotFound(format!("documento {}", id)));
@@ -915,6 +989,7 @@ impl Store {
         Ok(())
     }
 
+    /// Quantità già evasa di una riga (somma delle righe derivate non annullate).
     pub fn fulfilled_qty(&self, line_id: i64) -> Result<Decimal> {
         let mut st = self.conn().prepare(
             "SELECT l.qty FROM doc_lines l JOIN documents d ON d.id = l.document_id WHERE l.source_line_id = ?1 AND d.status <> 'ANNULLATO'",
@@ -948,12 +1023,8 @@ impl Store {
         let mut all = true;
         for l in doc.lines.iter().filter(|l| l.kind == LineKind::Item && !l.qty.is_zero()) {
             let f = self.fulfilled_qty(l.id)? + l.arrived_qty;
-            if f > Decimal::ZERO {
-                any = true;
-            }
-            if f < l.qty {
-                all = false;
-            }
+            any |= !f.is_zero();
+            all &= crate::flow::left_of(l.qty, f).is_zero();
         }
         Ok((any && all, any && !all))
     }
@@ -961,6 +1032,11 @@ impl Store {
     /// Crea una nuova bozza di tipo `target` da uno o più documenti (stesso soggetto),
     /// riportando le quantità residue e i collegamenti riga per riga.
     pub fn transform(&self, source_ids: &[i64], target: DocKind) -> Result<Document> {
+        self.transform_on(source_ids, target, chrono::Local::now().date_naive())
+    }
+
+    /// Come [`Store::transform`], con la data del documento nuovo.
+    pub(crate) fn transform_on(&self, source_ids: &[i64], target: DocKind, date: NaiveDate) -> Result<Document> {
         if source_ids.is_empty() {
             return Err(StoreError::Invalid("Nessun documento selezionato".into()));
         }
@@ -977,17 +1053,47 @@ impl Store {
             if s.party_id != first.party_id {
                 return Err(StoreError::Invalid("I documenti selezionati devono avere lo stesso cliente/fornitore".into()));
             }
+            if s.currency_code() != first.currency_code() {
+                return Err(StoreError::Invalid(format!("I documenti selezionati devono essere nella stessa valuta: {} è in {}, {} in {}", first.title(), first.currency_code(), s.title(), s.currency_code())));
+            }
             if s.kind == DocKind::DeliveryNote && s.status != DocStatus::Issued {
                 return Err(StoreError::Invalid(format!("{} deve essere emesso prima della fatturazione", s.title())));
             }
         }
         let mut d = Document::new(target);
+        d.date = date;
         d.party_id = first.party_id;
-        d.party = first.party.clone();
+        // l'anagrafica di adesso: dal preventivo possono essere cambiati indirizzo, codice SdI...
+        d.party = first.party_id.map(|id| self.party(id)).transpose()?.flatten().unwrap_or_else(|| first.party.clone());
         d.payment_id = first.payment_id;
         d.payment = first.payment.clone();
         d.prices_include_vat = first.prices_include_vat;
-        d.discount = first.discount.clone();
+        // la valuta con il cambio più recente (i documenti sono in ordine di data)
+        d.currency = first.currency.clone();
+        d.exchange_rate = sources.last().map(|s| s.exchange_rate).unwrap_or(first.exchange_rate);
+        // quello che è uguale in tutti i documenti di partenza; se cambia da uno all'altro si
+        // lascia vuoto (una fattura di DDT consegnati in posti diversi non ha una destinazione)
+        let common = |f: fn(&Document) -> &str| {
+            let v = f(&first).trim();
+            if sources.iter().all(|s| f(s).trim() == v) { v.to_string() } else { String::new() }
+        };
+        d.destination = common(|s| &s.destination);
+        d.project = common(|s| &s.project);
+        d.warehouse = common(|s| &s.warehouse);
+        d.intent_protocol = common(|s| &s.intent_protocol);
+        if target.is_sale() && target.is_fiscal() && !target.is_credit() {
+            // ordini e DDT non la portano, e quella di un documento vecchio può essere scaduta
+            d.intent_protocol = d.party.intent_on(d.date, &d.intent_protocol);
+        }
+        d.price_list_id = first.price_list_id.filter(|id| sources.iter().all(|s| s.price_list_id == Some(*id)));
+        if d.destination.is_empty() && target.has_transport() {
+            // come scegliendo il cliente: la sua sede con "destinazione proposta"
+            d.destination = d.party.sites.iter().find(|s| s.default_destination).map(|s| s.destination_text()).unwrap_or_default();
+        }
+        if let Some(s) = sources.iter().find(|s| s.agent_id.is_some()) {
+            d.agent_id = s.agent_id;
+            d.commission_rate = s.commission_rate;
+        }
         d.pension_fund = first.pension_fund.clone();
         d.withholdings = first.withholdings.clone();
         d.stamp = first.stamp.clone();
@@ -1002,9 +1108,6 @@ impl Store {
         // nota di credito: storno di ogni fattura, citata in testa alle sue righe e nei
         // riferimenti (DatiFattureCollegate)
         if credit {
-            d.prices_include_vat = first.prices_include_vat;
-            d.currency = first.currency.clone();
-            d.exchange_rate = first.exchange_rate;
             for s in &sources {
                 self.append_credit_source(&mut d, s, None)?;
             }
@@ -1030,6 +1133,9 @@ impl Store {
         self.deduct_linked_down_payments(&mut d, &origins)?;
         if target == DocKind::SelfInvoice {
             self.prepare_self_invoice(&mut d, &sources)?;
+        } else {
+            // DDT, ordini e preventivi non portano la scissione: la fattura alla PA la vuole
+            crate::propose_split(self.regime(), &mut d, &self.vat_codes()?);
         }
         self.save_document(&d)
     }
@@ -1039,6 +1145,7 @@ impl Store {
     fn prepare_self_invoice(&self, d: &mut Document, sources: &[Document]) -> Result<()> {
         let country = d.party.country.trim().to_uppercase();
         let items: Vec<&DocLine> = d.lines.iter().filter(|l| l.kind == LineKind::Item).collect();
+        let with_vat = items.iter().any(|l| !l.vat.rate.is_zero());
         let mut goods = false;
         for l in items {
             if let Some(p) = l.product_id {
@@ -1047,7 +1154,9 @@ impl Store {
         }
         d.fe_type = match country.as_str() {
             "" | "IT" => "TD16",
-            "SM" => "TD28",
+            // da San Marino il TD28 è per le fatture di carta con l'IVA addebitata; senza IVA
+            // si integra come per gli altri paesi fuori dall'Unione
+            "SM" if with_vat => "TD28",
             c if openfatt_core::codes::PAESI_UE.contains(&c) => {
                 if goods {
                     "TD18"
@@ -1070,13 +1179,15 @@ impl Store {
         d.pension_fund = None;
         d.stamp = Stamp::default();
         d.vat_liability = "I".into();
+        d.destination.clear();
+        d.intent_protocol.clear();
         d.related = sources
             .iter()
             .map(|s| RelatedDoc { kind: "FATTURA".into(), number: if s.external_number.trim().is_empty() { s.number_label() } else { s.external_number.trim().to_string() }, date: Some(s.date), ..Default::default() })
             .collect();
         d.causale = sources
             .iter()
-            .map(|s| format!("Integrazione fattura n. {} del {} di {}", if s.external_number.trim().is_empty() { s.number_label() } else { s.external_number.trim().to_string() }, s.date.format("%d/%m/%Y"), s.party.display_name()))
+            .map(|s| format!("{} n. {} del {} di {}", if d.fe_type == "TD28" { "Fattura con IVA" } else { "Integrazione fattura" }, if s.external_number.trim().is_empty() { s.number_label() } else { s.external_number.trim().to_string() }, s.date.format("%d/%m/%Y"), s.party.display_name()))
             .collect::<Vec<_>>()
             .join("; ");
         // le righe arrivano senza IVA (reverse charge): si propone l'aliquota ordinaria
@@ -1128,7 +1239,7 @@ impl Store {
         let totals = calc::compute(&doc).ok();
         self.write_document_row(&mut doc, totals.as_ref())?;
         if doc.status == DocStatus::Issued {
-            self.apply_effects(&mut doc, totals.as_ref())?;
+            self.apply_effects(&mut doc, totals.as_ref(), None)?;
             if !dues.is_empty() {
                 self.conn().execute("DELETE FROM due_dates WHERE document_id = ?1", [doc.id])?;
                 for d in &dues {
@@ -1175,11 +1286,11 @@ impl Store {
             }
             if product.tracking == openfatt_core::model::Tracking::None && self.stock_in(pid, &from)? < l.qty {
                 return Err(StoreError::Invalid(format!(
-                    "Riga {}: nel magazzino {} di {} ci sono solo {} pezzi",
+                    "Riga {}: nel magazzino {} la giacenza di {} è di {}",
                     pos + 1,
                     from,
                     product.code,
-                    self.stock_in(pid, &from)?.normalize()
+                    openfatt_core::money::fmt_it_trim(self.stock_in(pid, &from)?, 0, 3)
                 )));
             }
             let base = StockMove {
@@ -1210,6 +1321,85 @@ impl Store {
         }
         Ok(())
     }
+}
+
+/// Scadenze di un documento che si salva. Quelle che aveva (indicate dal fornitore nella sua
+/// fattura, o spostate a mano) restano finché non cambiano data, netto o condizione di
+/// pagamento. Senza una condizione, un importo corretto si ripartisce sulle stesse date.
+fn planned_dues(doc: &Document, net: Decimal, old: Option<&Document>) -> Vec<DueDate> {
+    let fresh = || calc::due_dates(doc.date, net, &doc.payment.clone().unwrap_or_default());
+    let Some(o) = old.filter(|o| !o.due_dates.is_empty() && o.date == doc.date && o.payment == doc.payment && o.kind.is_credit() == doc.kind.is_credit()) else { return fresh() };
+    let Ok(before) = calc::compute(o).map(|t| t.net_to_pay) else { return fresh() };
+    if before == net {
+        // bozza di una versione precedente, con il "fine mese" contato a giorni: si rifà
+        let same = |list: &[DueDate]| list.len() == o.due_dates.len() && list.iter().zip(&o.due_dates).all(|(a, b)| a.date == b.date && a.amount == b.amount);
+        let old_rule = o.status == DocStatus::Draft && same(&calc::due_dates_by_days(o.date, before, &o.payment.clone().unwrap_or_default()));
+        return if old_rule { fresh() } else { o.due_dates.clone() };
+    }
+    let sum: Decimal = o.due_dates.iter().map(|d| d.amount).sum();
+    if doc.payment.is_some() || o.due_dates.len() < 2 && o.due_dates[0].date == doc.date || sum.is_zero() || (before > Decimal::ZERO) != (net > Decimal::ZERO) {
+        return fresh();
+    }
+    let mut dues = o.due_dates.clone();
+    let last = dues.len() - 1;
+    let mut left = net;
+    for (i, d) in dues.iter_mut().enumerate() {
+        d.amount = if i == last { left } else { openfatt_core::money::round2(d.amount * net / sum) };
+        left -= d.amount;
+    }
+    dues
+}
+
+/// Copia di un documento da salvare come nuovo: senza numero, stato e scadenze e senza quello
+/// che riguarda solo l'originale (scontrino, acconto, ordine del negozio online, spedizione,
+/// evasione, numeri di serie).
+pub(crate) fn fresh_copy(src: &Document, kind: DocKind, date: NaiveDate) -> Document {
+    let mut d = src.clone();
+    d.id = 0;
+    d.version = 0;
+    d.number = None;
+    d.status = DocStatus::Draft;
+    d.kind = kind;
+    d.date = date;
+    d.year = date.year();
+    d.due_dates.clear();
+    d.created_at = None;
+    d.updated_at = None;
+    d.external_number.clear();
+    // né la fattura del fornitore: riepilogo IVA e data di registrazione erano di quella
+    d.declared_vat.clear();
+    d.registered = None;
+    // la copia non è la fattura di quello scontrino
+    d.from_receipt = None;
+    d.from_receipt_id = None;
+    // nemmeno l'acconto di quel preventivo
+    d.down_payment_of = None;
+    // la fattura elettronica di un documento importato l'ha fatta l'altro programma, questa no
+    d.legacy_fe = false;
+    d.exact_gross = true;
+    d.shop_order.clear();
+    d.retail = None;
+    d.order_status = Document::new(kind).order_status;
+    d.expected_date = None;
+    // senza più i DDT da cui veniva non è una fattura differita
+    if kind != src.kind || matches!(d.fe_type.trim(), "TD24" | "TD25") {
+        d.fe_type.clear();
+    }
+    if kind.has_transport() {
+        let t = d.transport.get_or_insert_with(Transport::default);
+        t.start = None;
+        t.tracking.clear();
+    }
+    for l in d.lines.iter_mut() {
+        l.id = 0;
+        l.source_line_id = None;
+        l.source_doc_id = None;
+        l.arrived_qty = Decimal::ZERO;
+        l.not_incoming = false;
+        // un numero di serie è di un solo pezzo
+        l.serials.clear();
+    }
+    d
 }
 
 fn map_unique(e: rusqlite::Error) -> StoreError {

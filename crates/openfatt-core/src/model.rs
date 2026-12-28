@@ -210,7 +210,23 @@ pub struct Party {
     /// Cliente bloccato (insolvente): niente nuovi documenti di vendita senza conferma.
     pub blocked: bool,
     pub block_reason: String,
+    /// Ultimo controllo della partita IVA nel VIES (clienti e fornitori di altri paesi europei).
+    pub vies: Option<ViesCheck>,
     pub version: i64,
+}
+
+/// Risposta del VIES su una partita IVA europea.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct ViesCheck {
+    /// Partita IVA controllata, con la sigla del paese: se cambia il controllo non vale più.
+    pub number: String,
+    pub at: Option<NaiveDateTime>,
+    pub valid: bool,
+    pub name: String,
+    pub address: String,
+    /// Numero della consultazione, che prova il controllo.
+    pub receipt: String,
 }
 
 /// Tipo di sede di un cliente o fornitore.
@@ -355,12 +371,27 @@ impl Default for Party {
             credit_limit: None,
             blocked: false,
             block_reason: String::new(),
+            vies: None,
             version: 0,
         }
     }
 }
 
+impl IntentDeclaration {
+    /// Vale per un'operazione fatta in questa data?
+    pub fn covers(&self, date: NaiveDate) -> bool {
+        self.from.is_none_or(|f| f <= date) && self.to.is_none_or(|t| t >= date) && (self.year == 0 || self.year == chrono::Datelike::year(&date))
+    }
+}
+
 impl Party {
+    /// Dichiarazione d'intento da usare in un documento di questa data: quella già indicata se
+    /// vale ancora, altrimenti la prima che vale. Vuoto se non ce n'è.
+    pub fn intent_on(&self, date: NaiveDate, wanted: &str) -> String {
+        let valid = || self.intents.iter().filter(|i| i.covers(date));
+        valid().find(|i| i.protocol == wanted).or_else(|| valid().next()).map(|i| i.protocol.clone()).unwrap_or_default()
+    }
+
     pub fn display_name(&self) -> String {
         if !self.name.trim().is_empty() {
             self.name.trim().to_string()
@@ -656,7 +687,7 @@ pub fn ean13_check_digit(first12: &str) -> Option<u32> {
 
 /// Verifica un codice EAN-13 completo.
 pub fn ean13_valid(code: &str) -> bool {
-    code.len() == 13 && ean13_check_digit(&code[..12]).map(|c| code.as_bytes()[12] == b'0' + c as u8).unwrap_or(false)
+    code.len() == 13 && code.get(..12).and_then(ean13_check_digit).is_some_and(|c| code.as_bytes()[12] == b'0' + c as u8)
 }
 
 impl Default for Product {
@@ -830,6 +861,11 @@ impl DocKind {
         }
     }
 
+    /// Il nome è femminile: "Nuova fattura" ma "Nuovo preventivo", "emessa" ma "emesso".
+    pub fn feminine(self) -> bool {
+        !matches!(self, DocKind::Quote | DocKind::CustomerOrder | DocKind::DeliveryNote | DocKind::SupplierQuote | DocKind::SupplierOrder | DocKind::GoodsReceipt | DocKind::StockTransfer)
+    }
+
     pub fn plural(self) -> &'static str {
         match self {
             DocKind::Quote => "Preventivi",
@@ -947,10 +983,11 @@ impl DocKind {
     /// Documenti che si possono generare da questo (trasformazione / evasione).
     pub fn transform_targets(self) -> &'static [DocKind] {
         match self {
-            DocKind::Quote => &[DocKind::CustomerOrder, DocKind::DeliveryNote, DocKind::Invoice, DocKind::AccompanyingInvoice, DocKind::Proforma],
+            DocKind::Quote => &[DocKind::CustomerOrder, DocKind::DeliveryNote, DocKind::Invoice, DocKind::AccompanyingInvoice, DocKind::Proforma, DocKind::Fee],
             DocKind::CustomerOrder => &[DocKind::DeliveryNote, DocKind::Invoice, DocKind::AccompanyingInvoice, DocKind::Proforma],
             DocKind::DeliveryNote => &[DocKind::Invoice],
-            DocKind::Proforma => &[DocKind::Invoice],
+            // il professionista manda l'avviso (proforma) ed emette la parcella quando è pagato
+            DocKind::Proforma => &[DocKind::Invoice, DocKind::Fee],
             DocKind::Invoice | DocKind::AccompanyingInvoice | DocKind::Fee | DocKind::DebitNote => &[DocKind::CreditNote],
             DocKind::DownPaymentInvoice => &[DocKind::Invoice, DocKind::CreditNote],
             DocKind::SupplierQuote => &[DocKind::SupplierOrder, DocKind::GoodsReceipt, DocKind::PurchaseInvoice],
@@ -1104,6 +1141,32 @@ pub struct DocLine {
 }
 
 impl DocLine {
+    /// Prezzo che resta com'è cambiando quantità, cliente o listino del documento: deciso a
+    /// mano, ripreso da un preventivo, un ordine o un DDT, o che non viene dai listini.
+    pub fn keeps_price(&self) -> bool {
+        self.source_doc_id.is_some() || crate::pricing::agreed(&self.price_note) || self.never_from_lists()
+    }
+
+    /// Prezzo che non può venire da un listino (componente di un gruppo, etichetta, omaggio).
+    pub fn never_from_lists(&self) -> bool {
+        crate::pricing::never_from_lists(&self.price_note)
+    }
+
+    /// Il prezzo della riga è stato scritto a mano: da qui in poi resta quello.
+    pub fn price_by_hand(&mut self) {
+        if self.product_id.is_some() && !crate::pricing::is_component(&self.price_note) {
+            self.price_note = crate::pricing::PRICE_BY_HAND.into();
+        }
+    }
+
+    /// Lo sconto della riga è stato scritto a mano (un prezzo già a mano resta segnato così).
+    pub fn discount_by_hand(&mut self) {
+        let known = crate::pricing::agreed(&self.price_note) || (self.never_from_lists() && self.price_note != crate::pricing::FREE_GOODS);
+        if self.product_id.is_some() && !known {
+            self.price_note = crate::pricing::DISCOUNT_BY_HAND.into();
+        }
+    }
+
     /// Variante, lotto e numeri di serie in forma leggibile (per stampe e fattura elettronica).
     pub fn tracking_note(&self) -> String {
         let mut parts = Vec::new();
@@ -1477,11 +1540,28 @@ pub struct RetailInfo {
     pub z_number: String,
     pub receipt_number: String,
     pub rt_message: String,
+    /// Vendita mandata al registratore senza riceverne l'esito: il documento commerciale può
+    /// essere uscito lo stesso (vale con `rt_status` da emettere o errore).
+    pub rt_uncertain: bool,
     /// Vendita di reso: estremi del documento commerciale originale
     pub refund_of: Option<RetailRef>,
 }
 
 impl RetailInfo {
+    /// Non si sa se il documento commerciale è uscito: prima di ripetere l'invio si guarda.
+    pub fn unconfirmed(&self) -> bool {
+        self.rt_uncertain && matches!(self.rt_status, RtStatus::Pending | RtStatus::Failed)
+    }
+
+    /// Stato del documento commerciale, a parole.
+    pub fn rt_label(&self) -> &'static str {
+        if self.unconfirmed() {
+            "Esito incerto"
+        } else {
+            self.rt_status.label()
+        }
+    }
+
     pub fn paid(&self) -> Decimal {
         self.payments.iter().map(|p| p.amount).sum()
     }
@@ -1492,6 +1572,16 @@ impl RetailInfo {
             format!("{}-{}", self.z_number, self.receipt_number)
         }
     }
+}
+
+/// Riga del riepilogo IVA di una fattura ricevuta, come l'ha dichiarata il fornitore.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct DeclaredVat {
+    pub rate: Decimal,
+    pub natura: Option<String>,
+    pub taxable: Decimal,
+    pub tax: Decimal,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -1505,7 +1595,8 @@ pub struct Document {
     /// Numero progressivo, assegnato all'emissione.
     pub number: Option<i64>,
     pub date: NaiveDate,
-    /// Numero del documento del fornitore (documenti di acquisto).
+    /// Numero del documento del fornitore (documenti di acquisto); per le fatture emesse con un
+    /// altro programma, il numero com'è scritto sulla fattura.
     pub external_number: String,
     pub party_id: Option<Id>,
     /// Copia dei dati del soggetto al momento dell'emissione.
@@ -1563,6 +1654,19 @@ pub struct Document {
     /// Commessa interna (lavoro, cantiere, progetto): raggruppa ricavi e costi nelle
     /// statistiche. Non va in fattura (per la PA c'è il codice commessa dei riferimenti).
     pub project: String,
+    /// Fattura ricevuta, o emessa con un altro programma: riepilogo IVA scritto nella fattura.
+    /// Vale al posto di quello ricalcolato dalle righe finché la differenza è un arrotondamento.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub declared_vat: Vec<DeclaredVat>,
+    /// Acquisti: data di registrazione IVA scelta a mano (vuota = quella di ricezione della
+    /// fattura elettronica o, senza, quella del documento).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub registered: Option<NaiveDate>,
+    /// Prezzi ivati: il totale è quello dei prezzi esposti e l'imposta è quello che resta tolto
+    /// l'imponibile (3 x 9,99 = 29,97). I documenti registrati prima di questa regola non ce
+    /// l'hanno e conservano il totale di allora, che poteva differire di un centesimo.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub exact_gross: bool,
     pub created_at: Option<NaiveDateTime>,
     pub updated_at: Option<NaiveDateTime>,
     pub version: i64,
@@ -1616,6 +1720,9 @@ impl Default for Document {
             from_receipt_id: None,
             down_payment_of: None,
             project: String::new(),
+            declared_vat: Vec::new(),
+            registered: None,
+            exact_gross: false,
             created_at: None,
             updated_at: None,
             version: 0,
@@ -1635,8 +1742,15 @@ impl Document {
         self.kind == DocKind::SelfInvoice && self.fe_type.trim() == "TD01"
     }
 
+    /// Scissione dei pagamenti esclusa: non vale per i compensi con ritenuta dell'art. 25 del
+    /// d.P.R. 600/1973 (art. 17-ter, comma 1-sexies, d.P.R. 633/1972), cioè per i
+    /// professionisti. Le provvigioni (causali da Q a V, art. 25-bis) restano in scissione.
+    pub fn split_excluded(&self) -> bool {
+        self.withholdings.iter().any(|w| crate::codes::is_fee_withholding(&w.kind, &w.payment_reason))
+    }
+
     pub fn new(kind: DocKind) -> Self {
-        let mut d = Document { kind, ..Default::default() };
+        let mut d = Document { kind, exact_gross: true, ..Default::default() };
         if kind.has_transport() {
             d.transport = Some(Transport::default());
         }
@@ -1646,8 +1760,12 @@ impl Document {
         d
     }
 
-    /// Numero visualizzato: "12/A" o "12".
+    /// Numero visualizzato: "12/A" o "12". Per le fatture emesse con un altro programma è quello
+    /// scritto sulla fattura, che può avere un'altra forma ("FPR 12/26").
     pub fn number_label(&self) -> String {
+        if self.legacy_fe && !self.kind.is_purchase() && !self.external_number.trim().is_empty() {
+            return self.external_number.trim().to_string();
+        }
         match self.number {
             Some(n) if self.series.trim().is_empty() => n.to_string(),
             Some(n) => format!("{}/{}", n, self.series.trim()),
@@ -1665,6 +1783,14 @@ impl Document {
 
     pub fn title(&self) -> String {
         format!("{} n. {} del {}", self.kind.label(), self.number_label(), self.date.format("%d/%m/%Y"))
+    }
+
+    /// Tipo e numero ("Fattura 12"); finché il numero non c'è, "Fattura (nuova)".
+    pub fn short_title(&self) -> String {
+        match self.number {
+            Some(_) => format!("{} {}", self.kind.label(), self.number_label()),
+            None => format!("{} ({})", self.kind.label(), if self.kind.feminine() { "nuova" } else { "nuovo" }),
+        }
     }
 
     /// Codice della valuta del documento (EUR se non indicata).

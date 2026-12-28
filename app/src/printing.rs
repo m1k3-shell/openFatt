@@ -3,11 +3,11 @@
 use std::collections::BTreeMap;
 
 use openfatt_core::calc;
-use openfatt_core::model::{DocKind, Document, LineKind, Party, Product};
+use openfatt_core::model::{Company, DocKind, DocStatus, Document, LineKind, Party, Product};
 use openfatt_core::money::fmt_eur;
 use openfatt_pdf::labels::LabelContent;
 use openfatt_pdf::freeform::{self, FreeLayout};
-use openfatt_pdf::{Image, PrintDoc, PrintStyle, Template};
+use openfatt_pdf::{Image, PayQr, PrintDoc, PrintStyle, Template};
 use openfatt_store::Store;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -63,6 +63,9 @@ pub struct PrintSettings {
     pub show_discount: bool,
     pub show_vat: bool,
     pub page_numbers: bool,
+    /// Codice QR per pagare con bonifico su fatture e proforma da incassare. Spento negli
+    /// archivi nati prima di questa funzione, acceso in quelli nuovi.
+    pub pay_qr: bool,
     /// Per tipo di documento (codice del tipo).
     pub kinds: BTreeMap<String, KindPrint>,
     pub label_format: String,
@@ -80,6 +83,7 @@ impl Default for PrintSettings {
             show_discount: true,
             show_vat: true,
             page_numbers: true,
+            pay_qr: false,
             kinds: BTreeMap::new(),
             label_format: "a4-3x8".into(),
             label_border: false,
@@ -90,6 +94,11 @@ impl Default for PrintSettings {
 
 pub fn settings(store: &Store) -> PrintSettings {
     store.get_setting("print").unwrap_or_default()
+}
+
+/// Scelte di stampa degli archivi creati da qui in avanti.
+pub fn set_up_new_archive(store: &Store) {
+    let _ = store.set_setting("print", &PrintSettings { pay_qr: true, ..settings(store) });
 }
 
 pub fn parse_hex(s: &str) -> Option<(u8, u8, u8)> {
@@ -120,12 +129,45 @@ pub fn style(store: &Store, s: &PrintSettings) -> PrintStyle {
     }
 }
 
+/// QR per pagare l'azienda con un bonifico già compilato; None se manca l'IBAN o l'importo non
+/// si può bonificare. `detail` è la riga che dice cosa si paga.
+pub fn transfer_qr(c: &Company, amount: Decimal, text: &str, detail: String) -> Option<PayQr> {
+    let t = openfatt_bank::epc::Transfer { name: c.display_name(), iban: c.iban.clone(), bic: c.bic.clone(), amount, text: text.to_string() };
+    let payload = openfatt_bank::epc::payload(&t).ok()?;
+    Some(PayQr { payload, lines: vec!["Paga con il QR".into(), "Inquadra il codice con l'app della tua banca: beneficiario, IBAN, importo e causale sono già scritti.".into(), detail] })
+}
+
+/// L'azienda ha un IBAN valido su cui ricevere i bonifici.
+pub fn can_pay_by_qr(store: &Store) -> bool {
+    store.company().is_ok_and(|c| transfer_qr(&c, Decimal::ONE, "", String::new()).is_some())
+}
+
+/// QR del bonifico di un documento da incassare: la prossima rata ancora aperta, oppure il
+/// netto a pagare delle proforma. Solo documenti emessi in euro da pagare con bonifico.
+fn document_qr(c: &Company, doc: &Document, totals: &calc::Totals) -> Option<PayQr> {
+    let transfer = |mp: &str| mp == "MP05";
+    if doc.status != DocStatus::Issued || doc.is_foreign_currency() || !doc.kind.is_sale() || doc.kind.is_credit() {
+        return None;
+    }
+    let text = format!("{} {} del {}", doc.kind.label(), doc.number_label(), doc.date.format("%d/%m/%Y"));
+    if doc.kind == DocKind::Proforma {
+        let by_transfer = doc.payment.as_ref().is_some_and(|p| transfer(&p.mp_code));
+        return if by_transfer { transfer_qr(c, totals.net_to_pay, &text, format!("Importo: € {}", fmt_eur(totals.net_to_pay))) } else { None };
+    }
+    let next = doc.due_dates.iter().filter(|d| !d.is_paid() && transfer(&d.mp_code)).min_by_key(|d| d.date)?;
+    let what = if doc.due_dates.len() > 1 { "Rata del" } else { "Scadenza" };
+    transfer_qr(c, next.residual(), &text, format!("{} {}: € {}", what, next.date.format("%d/%m/%Y"), fmt_eur(next.residual())))
+}
+
 /// Stampa del documento con il modello e le scelte dell'azienda.
 pub fn print_doc(store: &Store, doc: &Document, s: &PrintSettings, st: &PrintStyle) -> Result<PrintDoc, String> {
     let company = store.company().map_err(|e| e.to_string())?;
     let totals = calc::compute(doc).map_err(|e| e.0)?;
     let mut p = openfatt_pdf::from_document(&company, doc, &totals);
     p.style = st.clone();
+    if s.pay_qr {
+        p.pay_qr = document_qr(&company, doc, &totals);
+    }
     if let Some(k) = s.kinds.get(doc.kind.code()) {
         if !k.title.trim().is_empty() {
             p.title = k.title.trim().to_string();
@@ -412,6 +454,89 @@ mod tests {
             std::fs::write(out.join(format!("fattura-{}.pdf", t)), document_pdf(&s, &s.document(inv.id).unwrap()).unwrap()).unwrap();
         }
         std::fs::write(out.join("etichette-rotolo.pdf"), labels_pdf(&product_items(&s, &s.products("", false).unwrap().into_iter().take(3).collect::<Vec<_>>()), "roll-50x30", 0, false)).unwrap();
+    }
+
+    /// Il QR del bonifico chiede la prossima rata ancora aperta; dove non c'è un bonifico da
+    /// fare non c'è nemmeno il codice.
+    #[test]
+    fn qr_del_bonifico_sui_documenti() {
+        use openfatt_core::model::{DocLine, Installment, PaymentMethod, VatRef};
+        use rust_decimal_macros::dec;
+        let s = Store::open_in_memory().unwrap();
+        crate::demo::populate(&s).unwrap();
+        set_up_new_archive(&s);
+        let company = s.company().unwrap();
+        let today = chrono::Local::now().date_naive();
+        let party = s.parties(&openfatt_store::PartyFilter { search: "Rossi Arredamenti".into(), ..Default::default() }).unwrap().remove(0);
+        let vat = s.vat_codes().unwrap().into_iter().find(|v| v.code == "22").unwrap();
+        // due rate, 40% a 30 giorni e 60% a 60; numerazione a parte da quella dei dati dimostrativi
+        let made = |kind: DocKind, mp: &str, series: &str| {
+            let mut d = Document::new(kind);
+            d.series = series.into();
+            d.date = today;
+            d.party_id = Some(party.id);
+            d.party = party.clone();
+            let part = |days, percent| Installment { days, percent, ..Default::default() };
+            d.payment = Some(PaymentMethod { name: "30/60 giorni".into(), mp_code: mp.into(), installments: vec![part(30, dec!(40)), part(60, dec!(60))], active: true, ..Default::default() });
+            d.lines = vec![DocLine { description: "Allestimento ufficio".into(), qty: dec!(1), unit_price: dec!(1000), vat: VatRef::from_code(&vat), ..Default::default() }];
+            s.save_document(&d).unwrap()
+        };
+        let qr = |id: i64| {
+            let d = s.document(id).unwrap();
+            let ps = settings(&s);
+            print_doc(&s, &d, &ps, &style(&s, &ps)).unwrap().pay_qr
+        };
+        let pay = |id: i64, amount: Decimal| {
+            let due = s.document(id).unwrap().due_dates.into_iter().find(|x| !x.is_paid()).unwrap();
+            let allocations = vec![openfatt_store::Allocation { due_id: due.id, amount, writeoff: false }];
+            s.register_payment(&openfatt_store::NewPayment { date: today, mp_code: "MP05".into(), account: "Banca".into(), reference: String::new(), notes: String::new(), allocations }).unwrap();
+        };
+
+        let inv = made(DocKind::Invoice, "MP05", "Q").id;
+        assert!(qr(inv).is_none(), "una bozza non si paga");
+        s.issue_document(inv).unwrap();
+        let first = qr(inv).expect("fattura da pagare con bonifico");
+        let line = |p: &PayQr| p.payload.split('\n').map(|x| x.trim_end_matches('\r').to_string()).collect::<Vec<_>>();
+        let x = line(&first);
+        assert_eq!((x[0].as_str(), x[3].as_str(), x[5].as_str(), x[6].as_str(), x[7].as_str()), ("BCD", "SCT", company.display_name().as_str(), company.iban.replace(' ', "").as_str(), "EUR488.00"));
+        let what = format!("Fattura {} del {}", s.document(inv).unwrap().number_label(), today.format("%d/%m/%Y"));
+        assert_eq!(x[10], what, "causale leggibile per l'abbinamento dell'incasso");
+        assert!(first.lines[2].starts_with("Rata del") && first.lines[2].ends_with("€ 488,00"), "{:?}", first.lines);
+        // il PDF da guardare (e da rileggere con tools/verifica-qr.py)
+        let out = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../target/pdf-samples");
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(out.join("fattura-qr.pdf"), document_pdf(&s, &s.document(inv).unwrap()).unwrap()).unwrap();
+
+        // pagata in parte, poi tutta la prima rata, poi tutto
+        pay(inv, dec!(88));
+        assert_eq!(line(&qr(inv).unwrap())[7], "EUR400.00");
+        pay(inv, dec!(400));
+        assert_eq!(line(&qr(inv).unwrap())[7], "EUR732.00");
+        pay(inv, dec!(732));
+        assert!(qr(inv).is_none(), "già pagata");
+
+        // proforma: il netto a pagare; con la Ri.Ba. pensa la banca
+        let pro = made(DocKind::Proforma, "MP05", "Q").id;
+        s.issue_document(pro).unwrap();
+        assert_eq!(line(&qr(pro).unwrap())[7], "EUR1220.00");
+        let riba = made(DocKind::Invoice, "MP12", "Q").id;
+        s.issue_document(riba).unwrap();
+        assert!(qr(riba).is_none());
+        // una nota di credito non la paga il cliente
+        let mut credit = made(DocKind::CreditNote, "MP05", "Q");
+        s.credit_invoice(&mut credit, inv, None).unwrap();
+        let credit = s.save_document(&credit).unwrap().id;
+        s.issue_document(credit).unwrap();
+        assert!(qr(credit).is_none());
+        // senza IBAN, o se l'azienda non lo vuole, niente codice
+        let other = made(DocKind::Invoice, "MP05", "Q").id;
+        s.issue_document(other).unwrap();
+        assert!(qr(other).is_some());
+        s.set_setting("print", &PrintSettings { pay_qr: false, ..settings(&s) }).unwrap();
+        assert!(qr(other).is_none());
+        set_up_new_archive(&s);
+        s.set_company(&Company { iban: String::new(), ..company }).unwrap();
+        assert!(qr(other).is_none() && !can_pay_by_qr(&s));
     }
 
     #[test]

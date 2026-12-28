@@ -12,6 +12,6 @@ rust_decimal.workspace = true
 chrono.workspace = true
 roxmltree.workspace = true
 rust_xlsxwriter = "0.103"
-calamine = "0.38"
+calamine = "0.41"
 serde.workspace = true
 serde_json.workspace = true

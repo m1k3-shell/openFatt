@@ -207,7 +207,7 @@ impl Checker {
         let progress = Arc::new(AtomicU64::new(0));
         let (ctx, p) = (ctx.clone(), progress.clone());
         std::thread::spawn(move || {
-            let _ = tx.send(fetch_package(&update.version, &package, &p));
+            let _ = tx.send(crate::recovery::guarded(|| fetch_package(&update.version, &package, &p)));
             ctx.request_repaint();
         });
         self.phase = Phase::Downloading { rx, progress };
@@ -250,7 +250,7 @@ impl Checker {
                     }
                     Phase::Downloading { progress, .. } => {
                         ui.spinner();
-                        ui.label(format!("Scaricamento di openFatt {}: {:.1} MB. Puoi continuare a lavorare.", update.version, progress.load(Ordering::Relaxed) as f64 / 1_048_576.0));
+                        ui.label(format!("Scaricamento di openFatt {}: {}. Puoi continuare a lavorare.", update.version, crate::ui::widgets::file_size(progress.load(Ordering::Relaxed))));
                     }
                     Phase::Ready(..) => {
                         ui.label(format!("openFatt {} è pronto e verificato. Al riavvio l'archivio viene salvato e il programma si aggiorna.", update.version));
@@ -283,10 +283,10 @@ impl Checker {
                         }
                         Phase::Downloading { .. } => {}
                     }
-                    if !matches!(self.phase, Phase::Downloading { .. }) && ui.small_button("Più tardi").clicked() {
+                    if !matches!(self.phase, Phase::Downloading { .. }) && theme::ghost(ui, true, "", "Più tardi").clicked() {
                         action = Some(Action::Hide);
                     }
-                    if matches!(self.phase, Phase::Failed(_)) && ui.small_button("Apri la pagina").clicked() {
+                    if matches!(self.phase, Phase::Failed(_)) && theme::ghost(ui, true, "", "Apri la pagina").clicked() {
                         action = Some(Action::OpenPage);
                     }
             });

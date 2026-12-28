@@ -18,16 +18,18 @@ pub struct State {
     editing: Option<Product>,
     confirm_delete: Option<i64>,
     show_inactive: bool,
-    bulk_pct: Decimal,
-    bulk_open: bool,
+    reprice: Option<Reprice>,
+    /// Listino Metel letto, da scrivere nell'archivio appena l'avviso è sullo schermo.
+    metel: Option<openfatt_interop::metel::MetelList>,
     grid: Grid,
     multi: Option<Multi>,
     comp_search: String,
     data: super::Cache<(String, bool), Vec<Product>>,
     stock_cache: super::Cache<(), HashMap<i64, Decimal>>,
-    suppliers: super::Cache<(), Vec<openfatt_core::model::Party>>,
+    suppliers: super::Cache<(), Suppliers>,
     attachments: Option<super::linetools::Attachments>,
-    photo: Option<(i64, Option<egui::TextureHandle>)>,
+    /// Foto della scheda completa, con la versione dei dati da cui viene.
+    photo: Option<((i64, u64), Option<egui::TextureHandle>)>,
     /// Listino mostrato nell'elenco (vuoto = prezzo base) e prezzi netti o ivati
     list_sel: Option<i64>,
     ivati: bool,
@@ -58,7 +60,47 @@ struct ListRow {
 
 impl Default for State {
     fn default() -> Self {
-        State { search: String::new(), selected: None, editing: None, confirm_delete: None, show_inactive: false, bulk_pct: Decimal::ZERO, bulk_open: false, grid: Grid::new("articoli"), multi: None, comp_search: String::new(), data: Default::default(), stock_cache: Default::default(), suppliers: Default::default(), attachments: None, photo: None, list_sel: None, ivati: false, list_prices: Default::default(), price_title: (String::new(), ""), panel: None, panel_dirty: false, panel_gen: 0, panel_tab: 0, panel_rows: Vec::new(), stock_info: Default::default(), pin_notes: None, pin_seen: None, barcode: Default::default(), focus_description: false }
+        State { search: String::new(), selected: None, editing: None, confirm_delete: None, show_inactive: false, reprice: None, metel: None, grid: Grid::new("articoli"), multi: None, comp_search: String::new(), data: Default::default(), stock_cache: Default::default(), suppliers: Default::default(), attachments: None, photo: None, list_sel: None, ivati: false, list_prices: Default::default(), price_title: (String::new(), ""), panel: None, panel_dirty: false, panel_gen: 0, panel_tab: 0, panel_rows: Vec::new(), stock_info: Default::default(), pin_notes: None, pin_seen: None, barcode: Default::default(), focus_description: false }
+    }
+}
+
+/// Fornitori in ordine alfabetico e per numero di scheda.
+#[derive(Default)]
+struct Suppliers {
+    list: Vec<(i64, String)>,
+    by_id: HashMap<i64, String>,
+}
+
+impl Suppliers {
+    fn read(store: &openfatt_store::Store) -> Self {
+        let list: Vec<(i64, String)> = store.parties(&openfatt_store::PartyFilter { role: Some(PartyRole::Supplier), ..Default::default() }).unwrap_or_default().iter().map(|p| (p.id, p.display_name())).collect();
+        Suppliers { by_id: list.iter().cloned().collect(), list }
+    }
+    fn name(&self, id: Option<i64>) -> &str {
+        id.and_then(|id| self.by_id.get(&id)).map(String::as_str).unwrap_or_default()
+    }
+}
+
+/// Variazione dei prezzi degli articoli che si vedono in elenco, o di quelli selezionati.
+struct Reprice {
+    /// Articoli selezionati all'apertura della finestra: un clic sull'elenco dietro non cambia
+    /// quali si modificano.
+    selected: Vec<i64>,
+    selected_only: bool,
+    /// Il costo d'acquisto invece del prezzo di vendita.
+    cost: bool,
+    percent: Decimal,
+    round_to: Decimal,
+    /// L'arrotondamento si fa sul prezzo IVA inclusa.
+    gross: bool,
+    /// Confermata: si lavora appena l'avviso è sullo schermo.
+    go: bool,
+}
+
+impl Reprice {
+    fn new_value(&self, p: &Product, rate: Decimal) -> Decimal {
+        let from = if self.cost { p.cost } else { p.price };
+        openfatt_core::pricing::varied_price(from, self.percent, self.round_to, (self.gross && !self.cost).then_some(rate))
     }
 }
 
@@ -75,15 +117,113 @@ struct Multi {
 }
 
 impl State {
-    /// Mostra un elemento trovato con la ricerca generale.
-    pub fn focus(&mut self, id: i64, search: &str) {
+    /// Mostra un elemento trovato con la ricerca generale (se la scheda aperta si può lasciare).
+    pub fn focus(&mut self, cx: &mut Ctx, id: i64, search: &str) -> bool {
+        if !self.leave(cx) {
+            return false;
+        }
         self.search = search.to_string();
         self.selected = Some(id);
         self.editing = None;
-        self.panel = None;
-        self.panel_dirty = false;
         // aperto dalla ricerca: le note fissate si mostrano di nuovo
         self.pin_seen = None;
+        true
+    }
+
+    /// La scheda a destra contiene modifiche (una nuova ancora vuota non conta).
+    fn touched(&self) -> bool {
+        self.panel_dirty && self.panel.as_ref().is_some_and(|p| p.id != 0 || *p != blank(p) || self.panel_rows.iter().any(|r| r.dirty))
+    }
+
+    /// Salva la scheda a destra con i prezzi dei listini.
+    fn save_card(&mut self, cx: &mut Ctx) -> bool {
+        let Some(p) = self.panel.clone().filter(|_| self.touched()) else { return true };
+        let Some(saved) = save_panel(cx, &p, &mut self.panel_rows) else { return false };
+        if p.id == 0 {
+            self.selected = Some(saved.id);
+            self.grid.select_only(saved.id);
+        }
+        self.panel = Some(saved);
+        self.panel_dirty = false;
+        true
+    }
+
+    /// Chiude la scheda a destra prima di aprirne un'altra: le modifiche si salvano da sole; se
+    /// non si può, o se è un articolo nuovo con dei dati, resta aperta e si restituisce false.
+    pub fn leave(&mut self, cx: &mut Ctx) -> bool {
+        if self.touched() {
+            if self.panel.as_ref().is_some_and(|p| p.id == 0) {
+                cx.msgs.warn("Prima salva o annulla l'articolo nuovo");
+                return false;
+            }
+            if !self.save_card(cx) {
+                return false;
+            }
+        }
+        self.discard_card();
+        true
+    }
+
+    /// Apre la finestra con tutti i dati di un articolo. Quello appena scritto nella scheda a
+    /// destra si salva prima: finestra e scheda sono lo stesso articolo.
+    fn open_full(&mut self, cx: &mut Ctx, id: i64) {
+        if self.panel.as_ref().is_some_and(|p| p.id == id) && !self.save_card(cx) {
+            return;
+        }
+        self.editing = if id == 0 { self.panel.clone() } else { cx.store.product(id).ok().flatten() };
+    }
+
+    /// Articolo nuovo con i dati di un altro. I codici sono suoi e non si copiano: due articoli
+    /// con lo stesso codice a barre renderebbero incerto il lettore.
+    fn duplicate(&mut self, cx: &mut Ctx, id: i64) {
+        self.open_full(cx, id);
+        if let Some(p) = &mut self.editing {
+            p.id = 0;
+            p.version = 0;
+            p.code.clear();
+            p.barcode.clear();
+            p.variants.barcodes.clear();
+        }
+    }
+
+    fn discard_card(&mut self) {
+        self.panel = None;
+        self.panel_rows.clear();
+        self.panel_dirty = false;
+    }
+
+    /// Rinuncia alle modifiche delle schede aperte.
+    pub fn discard(&mut self) {
+        self.discard_card();
+        self.editing = None;
+    }
+
+    /// Schede con modifiche che si perderebbero chiudendo il programma o l'archivio.
+    pub fn unsaved(&self, store: &openfatt_store::Store) -> Option<String> {
+        let name = |p: &Product| if p.description.trim().is_empty() { "articolo nuovo".to_string() } else { format!("articolo {}", p.description.trim()) };
+        if let Some(p) = self.panel.as_ref().filter(|_| self.touched()) {
+            return Some(name(p));
+        }
+        let e = self.editing.as_ref()?;
+        let same = if e.id == 0 { *e == blank(e) } else { store.product(e.id).ok().flatten().is_some_and(|p| p == *e) };
+        (!same).then(|| name(e))
+    }
+
+    /// Salva le schede aperte (alla chiusura).
+    pub fn save_open(&mut self, cx: &mut Ctx) -> bool {
+        if !self.save_card(cx) {
+            return false;
+        }
+        match &self.editing {
+            Some(e) => {
+                let ok = cx.msgs.check(cx.store.save_product(e), "Articolo salvato").is_some();
+                if ok {
+                    self.editing = None;
+                }
+                ok
+            }
+            None => true,
+        }
     }
 
     /// Tornando alla schermata le note fissate ancora attive si mostrano di nuovo.
@@ -111,12 +251,17 @@ fn load_rows(cx: &Ctx, p: &Product, lists: &[openfatt_core::pricing::PriceList])
 
 fn save_panel(cx: &mut Ctx, p: &Product, rows: &mut [ListRow]) -> Option<Product> {
     let saved = cx.msgs.check(cx.store.save_product(p), "Prodotto salvato")?;
+    save_rows(cx, &saved, rows);
+    Some(saved)
+}
+
+/// Prezzi dei listini cambiati nella scheda.
+fn save_rows(cx: &mut Ctx, saved: &Product, rows: &mut [ListRow]) {
     for r in rows.iter_mut().filter(|r| r.dirty) {
-        let price = if r.overridden { r.net.map(|n| if r.list.vat_included { n * (Decimal::ONE + vat_of(cx, &saved) / Decimal::ONE_HUNDRED) } else { n }) } else { None };
+        let price = if r.overridden { r.net.map(|n| if r.list.vat_included { n * (Decimal::ONE + vat_of(cx, saved) / Decimal::ONE_HUNDRED) } else { n }) } else { None };
         cx.msgs.check(cx.store.set_price_list_item(r.list.id, saved.id, Decimal::ZERO, price), "");
         r.dirty = false;
     }
-    Some(saved)
 }
 
 fn vat_of(cx: &Ctx, p: &Product) -> Decimal {
@@ -132,17 +277,20 @@ fn combo_text(ui: &mut egui::Ui, id: &str, v: &mut String, options: &[String], w
     let mut changed = false;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 2.0;
-        changed |= ui.add(egui::TextEdit::singleline(v).desired_width(width)).changed();
+        changed |= widgets::sized(ui, egui::TextEdit::singleline(v), width).changed();
         ui.push_id(id, |ui| {
-            ui.menu_button(icon::CARET_DOWN, |ui| {
-                egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
-                    for o in options {
-                        if ui.button(o).clicked() {
-                            *v = o.clone();
-                            changed = true;
-                            ui.close_menu();
+            // senza voci già usate si aprirebbe un menu vuoto
+            ui.add_enabled_ui(!options.is_empty(), |ui| {
+                theme::menu(ui, icon::CARET_DOWN, |ui| {
+                    egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+                        for o in options {
+                            if ui.button(o).clicked() {
+                                *v = o.clone();
+                                changed = true;
+                                ui.close_menu();
+                            }
                         }
-                    }
+                    });
                 });
             });
         });
@@ -150,15 +298,27 @@ fn combo_text(ui: &mut egui::Ui, id: &str, v: &mut String, options: &[String], w
     changed
 }
 
-/// Scheda di un articolo nuovo, con il campo del codice a barre pronto per la pistola.
-fn new_article(st: &mut State, vats: &[openfatt_core::model::VatCode], barcode: String) {
-    let filled = !barcode.is_empty();
-    st.panel = Some(Product { vat_id: vats.iter().find(|v| v.code == "22").map(|v| v.id), manage_stock: true, barcode, ..Default::default() });
+/// La scheda vuota di un articolo dello stesso tipo: serve a capire se una scheda nuova
+/// contiene già dei dati.
+fn blank(p: &Product) -> Product {
+    let unit = if p.is_service { String::new() } else { Product::default().unit };
+    Product { is_service: p.is_service, manage_stock: p.manage_stock, unit, vat_id: p.vat_id, ..Default::default() }
+}
+
+/// Apre a destra la scheda di un articolo o servizio nuovo.
+fn new_card(st: &mut State, p: Product) {
+    st.panel = Some(p);
     st.panel_dirty = true;
     st.panel_tab = 0;
     st.panel_rows.clear();
     st.selected = None;
     st.grid.selected.clear();
+}
+
+/// Scheda di un articolo nuovo, con il campo del codice a barre pronto per la pistola.
+fn new_article(st: &mut State, vats: &[openfatt_core::model::VatCode], barcode: String) {
+    let filled = !barcode.is_empty();
+    new_card(st, Product { vat_id: vats.iter().find(|v| v.code == "22").map(|v| v.id), manage_stock: true, barcode, ..Default::default() });
     st.barcode.focus = !filled;
     st.focus_description = filled;
 }
@@ -199,12 +359,8 @@ fn on_search_enter(cx: &mut Ctx, st: &mut State, vats: &[openfatt_core::model::V
                     return;
                 }
                 None => {
-                    if st.panel_dirty {
-                        if let Some(p) = st.panel.clone() {
-                            if save_panel(cx, &p, &mut st.panel_rows).is_none() {
-                                return;
-                            }
-                        }
+                    if !st.leave(cx) {
+                        return;
                     }
                     new_article(st, vats, code.clone());
                     cx.msgs.ok(format!("Nessun articolo con codice {}: nuovo articolo con questo codice a barre", code));
@@ -220,23 +376,28 @@ fn on_search_enter(cx: &mut Ctx, st: &mut State, vats: &[openfatt_core::model::V
 /// quando si passa a un altro articolo.
 fn side_panel(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, vats: &[openfatt_core::model::VatCode], lists: &[openfatt_core::pricing::PriceList], base_name: &str, stock: &HashMap<i64, Decimal>) {
     let gen = cx.store.generation();
-    let wanted = st.selected;
+    // un articolo nuovo ancora vuoto lascia il posto a quello scelto; con dei dati resta
+    if st.selected.is_some() && st.panel.as_ref().is_some_and(|p| p.id == 0) && !st.leave(cx) {
+        st.selected = None;
+        st.grid.selected.clear();
+    }
     let current = st.panel.as_ref().map(|p| p.id);
     let new_unsaved = current == Some(0);
-    if !new_unsaved && (current != wanted || (st.panel_gen != gen && !st.panel_dirty)) {
-        if st.panel_dirty {
-            if let Some(p) = st.panel.clone() {
-                save_panel(cx, &p, &mut st.panel_rows);
-            }
+    if !new_unsaved && (current != st.selected || (st.panel_gen != gen && !st.panel_dirty)) {
+        if st.leave(cx) {
+            st.panel = st.selected.and_then(|id| cx.store.product(id).ok().flatten());
+            st.panel_rows = st.panel.as_ref().map(|p| load_rows(cx, p, lists)).unwrap_or_default();
+        } else if let Some(id) = current {
+            // non si può salvare: si resta sulla scheda, con i dati da correggere
+            st.selected = Some(id);
+            st.grid.select_only(id);
         }
-        st.panel = wanted.and_then(|id| cx.store.product(id).ok().flatten());
-        st.panel_rows = st.panel.as_ref().map(|p| load_rows(cx, p, lists)).unwrap_or_default();
-        st.panel_dirty = false;
     } else if new_unsaved && st.panel_rows.is_empty() {
         if let Some(p) = st.panel.clone() {
             st.panel_rows = load_rows(cx, &p, lists);
         }
     }
+    let wanted = st.selected;
     st.panel_gen = cx.store.generation();
     // note fissate: si mostrano quando si sceglie un articolo, non a ogni ricaricamento
     if !new_unsaved && wanted != st.pin_seen {
@@ -254,13 +415,19 @@ fn side_panel(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, vats: &[openfatt_
     let mut changed = false;
     let mut prices_changed = false;
     let mut save = false;
-    egui::TopBottomPanel::bottom("product_actions").frame(egui::Frame::new().inner_margin(egui::Margin { left: 0, right: 0, top: 6, bottom: 0 })).show_inside(ui, |ui| {
+    let mut cancel = false;
+    let mut full = false;
+    let mut duplicate = false;
+    theme::panel(ui, egui::TopBottomPanel::bottom("product_actions"), egui::Frame::new().inner_margin(egui::Margin { left: 0, right: 0, top: 6, bottom: 0 }), |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             // un pulsante che non ci sta va a capo intero, senza spezzare la scritta
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
             if st.panel_dirty && theme::primary(ui, icon::FLOPPY_DISK, "Salva").clicked() {
                 save = true;
+            }
+            if st.panel_dirty && theme::button(ui, icon::ARROW_COUNTER_CLOCKWISE, "Annulla").on_hover_text("Rinuncia alle modifiche di questa scheda").clicked() {
+                cancel = true;
             }
             if p.id != 0 {
                 let n = cx.store.attachments("product", p.id).map(|a| a.len()).unwrap_or(0);
@@ -271,16 +438,8 @@ fn side_panel(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, vats: &[openfatt_
                     st.pin_notes = Some(super::pinned::NotesDialog::new("product", p.id, p.description.clone()));
                 }
                 ui.end_row();
-                if theme::button(ui, icon::IMAGE, "Scheda...").on_hover_text("Foto, varianti, lotti, distinta base").clicked() {
-                    st.editing = Some(p.clone());
-                }
-                if theme::button(ui, icon::COPY, "Duplica").clicked() {
-                    let mut c = p.clone();
-                    c.id = 0;
-                    c.version = 0;
-                    c.code.clear();
-                    st.editing = Some(c);
-                }
+                full |= theme::button(ui, icon::IMAGE, "Scheda...").on_hover_text("Foto, varianti, lotti, distinta base").clicked();
+                duplicate = theme::button(ui, icon::COPY, "Duplica").on_hover_text("Articolo nuovo con gli stessi dati, da completare con i suoi codici").clicked();
                 if theme::ghost_colored(ui, true, icon::TRASH, "Elimina", theme::NEGATIVE).clicked() {
                     st.confirm_delete = Some(p.id);
                 }
@@ -299,9 +458,14 @@ fn side_panel(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, vats: &[openfatt_
         ui.set_width(ui.available_width() - 8.0);
         match st.panel_tab {
             0 => {
-                let cats = cx.store.product_categories().unwrap_or_default();
-                let mut mains: Vec<String> = cats.iter().map(|c| c.split(" > ").next().unwrap_or("").to_string()).filter(|c| !c.is_empty()).collect();
-                mains.dedup();
+                let cats = widgets::product_categories(ui.ctx(), cx.store);
+                let mut mains: Vec<String> = Vec::new();
+                for c in cats.iter().filter_map(|c| c.split(" > ").next()).filter(|c| !c.is_empty()) {
+                    // "Vini", "Vini (offerte)", "Vini > Rossi": in ordine alfabetico non sono vicini
+                    if !mains.iter().any(|m| m == c) {
+                        mains.push(c.to_string());
+                    }
+                }
                 let (mut cat, mut sub) = match p.category.split_once(" > ") {
                     Some((a, b)) => (a.to_string(), b.to_string()),
                     None => (p.category.clone(), String::new()),
@@ -309,7 +473,7 @@ fn side_panel(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, vats: &[openfatt_
                 let subs: Vec<String> = cats.iter().filter_map(|c| c.split_once(" > ")).filter(|(a, _)| *a == cat).map(|(_, b)| b.to_string()).collect();
                 egui::Grid::new("pr_main").num_columns(2).spacing([6.0, 4.0]).min_col_width(92.0).show(ui, |ui| {
                     lab(ui, "Cod. prodotto");
-                    changed |= ui.add(egui::TextEdit::singleline(&mut p.code).hint_text("automatico").desired_width(w)).changed();
+                    changed |= widgets::sized(ui, egui::TextEdit::singleline(&mut p.code).hint_text("automatico"), w).changed();
                     ui.end_row();
                     lab(ui, "Cod. a barre");
                     let r = super::barcode::field(ui, &mut p.barcode, w, &mut st.barcode);
@@ -353,7 +517,9 @@ fn side_panel(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, vats: &[openfatt_
                     let c2 = combo_text(ui, "pr_sub", &mut sub, &subs, w - 34.0);
                     ui.end_row();
                     if c1 || c2 {
-                        p.category = if sub.trim().is_empty() { cat.trim().to_string() } else { format!("{} > {}", cat.trim(), sub.trim()) };
+                        // com'è scritto, spazi compresi ("Vini rossi" passa da "Vini "): lo sistema
+                        // l'archivio salvando
+                        p.category = if sub.is_empty() { cat } else { format!("{} > {}", cat, sub) };
                         changed = true;
                     }
                     lab(ui, "U.m.");
@@ -382,7 +548,7 @@ fn side_panel(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, vats: &[openfatt_
                     ui.label(theme::bold("Prezzi").size(12.5));
                     ui.scope(|ui| {
                         ui.visuals_mut().button_frame = false;
-                        ui.menu_button(RichText::new(format!("{} {}", if st.ivati { "Ivati" } else { "Netti" }, icon::CARET_DOWN)).color(ui.visuals().hyperlink_color), |ui| {
+                        theme::menu(ui, RichText::new(format!("{} {}", if st.ivati { "Ivati" } else { "Netti" }, icon::CARET_DOWN)).color(ui.visuals().hyperlink_color), |ui| {
                             if ui.selectable_label(!st.ivati, "Netti").clicked() {
                                 st.ivati = false;
                                 ui.close_menu();
@@ -406,7 +572,7 @@ fn side_panel(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, vats: &[openfatt_
                 let back = |v: Decimal| if ivati { openfatt_core::money::round_dp(v / k, 6) } else { v };
                 egui::Grid::new("pr_prices").num_columns(4).spacing([4.0, 3.0]).min_col_width(40.0).max_col_width(112.0).show(ui, |ui| {
                     lab(ui, "Prezzo acquisto");
-                    if widgets::dec_field(ui, "pr_cost", &mut p.cost, 100.0, 4) {
+                    if widgets::money_field(ui, "pr_cost", &mut p.cost, 100.0, 4) {
                         changed = true;
                         prices_changed = true;
                     }
@@ -417,13 +583,13 @@ fn side_panel(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, vats: &[openfatt_
                     let cost = p.cost;
                     lab(ui, base_name);
                     let mut v = shown(base);
-                    if widgets::dec_field(ui, ("pr_base", ivati), &mut v, 100.0, 4) {
+                    if widgets::money_field(ui, ("pr_base", ivati), &mut v, 100.0, 4) {
                         p.price = back(v);
                         changed = true;
                         prices_changed = true;
                     }
                     let mut set_base: Option<Decimal> = None;
-                    ui.menu_button(icon::CARET_DOWN, |ui| {
+                    theme::menu(ui, icon::CARET_DOWN, |ui| {
                         for pct in [10, 20, 30, 40, 50, 80, 100] {
                             if ui.add_enabled(!cost.is_zero(), egui::Button::new(format!("Prezzo acquisto + {}%", pct))).clicked() {
                                 set_base = Some(openfatt_core::money::round2(cost * (Decimal::ONE + Decimal::from(pct) / Decimal::ONE_HUNDRED)));
@@ -443,7 +609,7 @@ fn side_panel(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, vats: &[openfatt_
                         lab(ui, &r.list.name);
                         let net = r.net.unwrap_or(base);
                         let mut v = shown(net);
-                        if widgets::dec_field(ui, ("pr_list", r.list.id, ivati), &mut v, 100.0, 4) {
+                        if widgets::money_field(ui, ("pr_list", r.list.id, ivati), &mut v, 100.0, 4) {
                             r.net = Some(back(v));
                             r.overridden = true;
                             r.dirty = true;
@@ -451,7 +617,7 @@ fn side_panel(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, vats: &[openfatt_
                         }
                         let mut set: Option<Option<Decimal>> = None;
                         ui.push_id(("pr_list_menu", i), |ui| {
-                            ui.menu_button(icon::CARET_DOWN, |ui| {
+                            theme::menu(ui, icon::CARET_DOWN, |ui| {
                                 if r.list.kind == openfatt_core::pricing::PriceListKind::Derived && ui.button("Formula del listino").clicked() {
                                     set = Some(None);
                                     ui.close_menu();
@@ -500,13 +666,13 @@ fn side_panel(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, vats: &[openfatt_
             1 => {
                 egui::Grid::new("pr_car").num_columns(2).spacing([6.0, 4.0]).min_col_width(92.0).show(ui, |ui| {
                     lab(ui, "Produttore");
-                    changed |= ui.add(egui::TextEdit::singleline(&mut p.producer).desired_width(w)).changed();
+                    changed |= widgets::sized(ui, egui::TextEdit::singleline(&mut p.producer), w).changed();
                     ui.end_row();
                     lab(ui, "Sito web");
-                    changed |= ui.add(egui::TextEdit::singleline(&mut p.url).desired_width(w)).changed();
+                    changed |= widgets::sized(ui, egui::TextEdit::singleline(&mut p.url), w).changed();
                     ui.end_row();
                     lab(ui, "Eco-contributo");
-                    changed |= widgets::dec_field(ui, "pr_eco", &mut p.eco_fee, 90.0, 4);
+                    changed |= widgets::money_field(ui, "pr_eco", &mut p.eco_fee, 90.0, 4);
                     ui.end_row();
                     lab(ui, "Stato");
                     ui.horizontal(|ui| {
@@ -519,7 +685,7 @@ fn side_panel(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, vats: &[openfatt_
             2 => {
                 egui::Grid::new("pr_dim").num_columns(4).spacing([6.0, 4.0]).min_col_width(70.0).show(ui, |ui| {
                     lab(ui, "U.m. dimens.");
-                    changed |= ui.add(egui::TextEdit::singleline(&mut p.dim_unit).desired_width(60.0).hint_text("cm")).changed();
+                    changed |= widgets::sized(ui, egui::TextEdit::singleline(&mut p.dim_unit).hint_text("cm"), 60.0).changed();
                     ui.label("");
                     ui.label("");
                     ui.end_row();
@@ -531,7 +697,7 @@ fn side_panel(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, vats: &[openfatt_
                         ui.end_row();
                     }
                     lab(ui, "U.m. peso");
-                    changed |= ui.add(egui::TextEdit::singleline(&mut p.weight_unit).desired_width(60.0).hint_text("kg")).changed();
+                    changed |= widgets::sized(ui, egui::TextEdit::singleline(&mut p.weight_unit).hint_text("kg"), 60.0).changed();
                     ui.label("");
                     ui.label("");
                     ui.end_row();
@@ -570,7 +736,7 @@ fn side_panel(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, vats: &[openfatt_
                     changed |= widgets::dec_field(ui, "pr_min", &mut p.min_stock, 90.0, 3);
                     ui.end_row();
                     lab(ui, "Ubicazione");
-                    changed |= ui.add(egui::TextEdit::singleline(&mut p.location).desired_width(150.0)).changed();
+                    changed |= widgets::sized(ui, egui::TextEdit::singleline(&mut p.location), 150.0).changed();
                     ui.end_row();
                     let qty = stock.get(&p.id).copied().unwrap_or_default();
                     lab(ui, "Valore al costo");
@@ -598,9 +764,7 @@ fn side_panel(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, vats: &[openfatt_
                     }
                 });
                 ui.add_space(6.0);
-                if theme::button(ui, icon::PENCIL_SIMPLE, "Gestisci i fornitori...").clicked() {
-                    st.editing = Some(p.clone());
-                }
+                full |= theme::button(ui, icon::PENCIL_SIMPLE, "Gestisci i fornitori...").clicked();
             }
         }
     });
@@ -610,15 +774,20 @@ fn side_panel(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, vats: &[openfatt_
     if changed {
         st.panel_dirty = true;
     }
-    if save {
-        if let Some(saved) = save_panel(cx, &p, &mut st.panel_rows) {
-            st.selected = Some(saved.id);
-            st.grid.select_only(saved.id);
-            st.panel_dirty = false;
-            p = saved;
-        }
+    if cancel {
+        // la scheda si rilegge dall'archivio (quella nuova si chiude)
+        st.discard_card();
+        return;
     }
+    let id = p.id;
     st.panel = Some(p);
+    if save {
+        st.save_card(cx);
+    } else if duplicate {
+        st.duplicate(cx, id);
+    } else if full {
+        st.open_full(cx, id);
+    }
 }
 
 /// Fornitori dell'articolo: il principale e gli altri, ciascuno con codice, prezzo e note.
@@ -629,37 +798,36 @@ fn suppliers_section(ui: &mut egui::Ui, cx: &mut Ctx, p: &mut Product) {
         let name = |store: &openfatt_store::Store, id: Option<i64>| id.and_then(|i| store.party(i).ok().flatten()).map(|x| x.display_name()).unwrap_or_default();
         let mut main_to: Option<usize> = None;
         let mut remove: Option<usize> = None;
-        egui::Grid::new("prod_suppliers").num_columns(6).spacing([8.0, 4.0]).show(ui, |ui| {
-            for h in ["Fornitore", "Cod. prod. forn.", "Prezzo fornitore", "Note fornitura", "Principale", ""] {
-                ui.label(RichText::new(h).strong());
-            }
-            ui.end_row();
-            let current = name(cx.store, p.supplier_id);
-            if let Some(s) = widgets::party_picker(ui, cx.store, "prod_supplier", &current, Some(PartyRole::Supplier), 230.0) {
-                p.supplier_id = Some(s.id);
-            }
-            ui.add(egui::TextEdit::singleline(&mut p.supplier_code).desired_width(120.0));
-            widgets::dec_field(ui, "sup_price", &mut p.supplier_price, 90.0, 4);
-            ui.add(egui::TextEdit::singleline(&mut p.supplier_notes).desired_width(180.0));
-            ui.label(RichText::new(icon::STAR).color(theme::ACCENT));
-            ui.label("");
-            ui.end_row();
-            for (i, s) in p.other_suppliers.iter_mut().enumerate() {
-                let current = name(cx.store, (s.supplier_id != 0).then_some(s.supplier_id));
-                if let Some(x) = widgets::party_picker(ui, cx.store, &format!("prod_supplier{}", i), &current, Some(PartyRole::Supplier), 230.0) {
-                    s.supplier_id = x.id;
+        egui::ScrollArea::horizontal().id_salt("prod_suppliers_x").show(ui, |ui| {
+            egui::Grid::new("prod_suppliers").num_columns(6).spacing([8.0, 4.0]).show(ui, |ui| {
+                widgets::heads(ui, &["Fornitore", "Cod. prod. forn.", ">Prezzo fornitore", "Note fornitura", "Principale", ""]);
+                let current = name(cx.store, p.supplier_id);
+                if let Some(s) = widgets::party_picker(ui, cx.store, "prod_supplier", &current, Some(PartyRole::Supplier), 230.0) {
+                    p.supplier_id = Some(s.id);
                 }
-                ui.add(egui::TextEdit::singleline(&mut s.code).desired_width(120.0));
-                widgets::dec_field(ui, ("sup_price", i), &mut s.price, 90.0, 4);
-                ui.add(egui::TextEdit::singleline(&mut s.notes).desired_width(180.0));
-                if ui.small_button("Usa come principale").clicked() {
-                    main_to = Some(i);
-                }
-                if ui.small_button(icon::TRASH).on_hover_text("Rimuovi").clicked() {
-                    remove = Some(i);
-                }
+                widgets::sized(ui, egui::TextEdit::singleline(&mut p.supplier_code), 120.0);
+                widgets::money_field(ui, "sup_price", &mut p.supplier_price, 90.0, 4);
+                widgets::sized(ui, egui::TextEdit::singleline(&mut p.supplier_notes), 180.0);
+                ui.label(RichText::new(icon::STAR).color(theme::ACCENT));
+                ui.label("");
                 ui.end_row();
-            }
+                for (i, s) in p.other_suppliers.iter_mut().enumerate() {
+                    let current = name(cx.store, (s.supplier_id != 0).then_some(s.supplier_id));
+                    if let Some(x) = widgets::party_picker(ui, cx.store, &format!("prod_supplier{}", i), &current, Some(PartyRole::Supplier), 230.0) {
+                        s.supplier_id = x.id;
+                    }
+                    widgets::sized(ui, egui::TextEdit::singleline(&mut s.code), 120.0);
+                    widgets::money_field(ui, ("sup_price", i), &mut s.price, 90.0, 4);
+                    widgets::sized(ui, egui::TextEdit::singleline(&mut s.notes), 180.0);
+                    if ui.small_button("Usa come principale").clicked() {
+                        main_to = Some(i);
+                    }
+                    if theme::row_button(ui, icon::TRASH, "Rimuovi").clicked() {
+                        remove = Some(i);
+                    }
+                    ui.end_row();
+                }
+            });
         });
         if let Some(i) = remove {
             p.other_suppliers.remove(i);
@@ -674,10 +842,147 @@ fn suppliers_section(ui: &mut egui::Ui, cx: &mut Ctx, p: &mut Product) {
             p.supplier_price = s.price;
             p.supplier_notes = s.notes;
         }
-        if ui.button(format!("{}  Aggiungi fornitore", icon::PLUS)).clicked() {
+        if theme::button(ui, icon::PLUS, "Aggiungi fornitore").clicked() {
             p.other_suppliers.push(ProductSupplier::default());
         }
     });
+}
+
+/// Variazione dei prezzi: quali articoli, quale prezzo, di quanto, con qualche esempio di come
+/// diventano. Si cambiano tutti insieme o nessuno, dopo una copia di sicurezza dell'archivio.
+fn reprice_window(ctx: &egui::Context, cx: &mut Ctx, st: &mut State, list: &[Product], vats: &[openfatt_core::model::VatCode]) {
+    const TITLE: &str = "Variazione prezzi";
+    let State { reprice, grid, .. } = st;
+    let Some(r) = reprice else { return };
+    let rate = |p: &Product| p.vat_id.and_then(|id| vats.iter().find(|v| v.id == id)).map(|v| v.rate).unwrap_or_default();
+    let chosen = r.selected.len();
+    let ids: Vec<i64> = if r.selected_only && chosen > 0 { r.selected.clone() } else { grid.visible_keys().to_vec() };
+    let how_many = widgets::count(ids.len(), "articolo", "articoli");
+    if r.go {
+        if !widgets::ready_to_work(ctx, TITLE, &format!("Copia di sicurezza dell'archivio e aggiornamento di {}.", how_many)) {
+            return;
+        }
+        let done = crate::config::copy_before(cx.store, "prima della variazione dei prezzi")
+            .map_err(|e| format!("La copia di sicurezza dell'archivio non è riuscita, non è stato cambiato niente: {}", e))
+            .and_then(|_| {
+                cx.store
+                    .update_products(&ids, |p| {
+                        let v = r.new_value(p, rate(p));
+                        if r.cost {
+                            p.cost = v;
+                        } else {
+                            p.price = v;
+                        }
+                    })
+                    .map_err(|e| e.to_string())
+            });
+        match done {
+            Ok(n) => {
+                cx.msgs.ok(if r.cost { widgets::count(n, "costo aggiornato", "costi aggiornati") } else { widgets::count(n, "prezzo aggiornato", "prezzi aggiornati") });
+                *reprice = None;
+            }
+            Err(e) => {
+                cx.msgs.err(e);
+                r.go = false;
+            }
+        }
+        return;
+    }
+    let mut close = false;
+    crate::ui::theme::window(TITLE).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+        egui::Grid::new("reprice").num_columns(2).spacing([14.0, 8.0]).show(ui, |ui| {
+            ui.label("Articoli");
+            ui.vertical(|ui| {
+                theme::choice(ui, &mut r.selected_only, false, format!("tutti quelli che si vedono in elenco ({})", grid.visible_keys().len()));
+                if chosen > 0 {
+                    theme::choice(ui, &mut r.selected_only, true, if chosen == 1 { "solo quello selezionato".to_string() } else { format!("solo i {} selezionati", chosen) });
+                }
+            });
+            ui.end_row();
+            ui.label("Da cambiare");
+            ui.horizontal(|ui| {
+                theme::choice(ui, &mut r.cost, false, "prezzo di vendita");
+                theme::choice(ui, &mut r.cost, true, "costo d'acquisto");
+            });
+            ui.end_row();
+            ui.label("Variazione %");
+            ui.horizontal(|ui| {
+                widgets::dec_field(ui, "reprice_pct", &mut r.percent, 80.0, 3);
+                ui.label(theme::muted("positiva = aumento, negativa = sconto").size(12.5));
+            });
+            ui.end_row();
+            ui.label("Arrotondamento");
+            ui.horizontal(|ui| {
+                super::pricelists::rounding_combo(ui, "reprice_round", &mut r.round_to);
+                if !r.cost && !r.round_to.is_zero() {
+                    ui.checkbox(&mut r.gross, "sul prezzo IVA inclusa");
+                }
+            });
+            ui.end_row();
+        });
+        let moves = !r.percent.is_zero() || !r.round_to.is_zero();
+        if moves {
+            // qualche articolo com'è e come diventa
+            ui.add_space(8.0);
+            let gross = !r.cost && r.gross && !r.round_to.is_zero();
+            egui::Grid::new("reprice_sample").num_columns(5).striped(true).spacing([18.0, 4.0]).show(ui, |ui| {
+                widgets::heads(ui, &["Per esempio", ">Adesso", ">Dopo", if gross { ">IVA inclusa" } else { "" }]);
+                for p in ids.iter().filter_map(|id| list.iter().find(|p| p.id == *id)).filter(|p| !if r.cost { p.cost } else { p.price }.is_zero()).take(4) {
+                    let (was, now) = (if r.cost { p.cost } else { p.price }, r.new_value(p, rate(p)));
+                    ui.label(widgets::truncate(format!("{}  {}", p.code, p.description.lines().next().unwrap_or_default()).trim(), 42));
+                    widgets::right(ui, fmt_it_trim(was, 2, 4));
+                    widgets::right(ui, theme::medium(fmt_it_trim(now, 2, 4)));
+                    widgets::right(ui, if gross { widgets::eur(openfatt_core::money::round2(now * (Decimal::ONE + rate(p) / Decimal::ONE_HUNDRED))) } else { String::new() });
+                    ui.end_row();
+                }
+            });
+        }
+        ui.add_space(6.0);
+        ui.add(egui::Label::new(theme::muted("I listini calcolati con una formula seguono da soli; i prezzi scritti a mano nei listini restano com'erano. Prima di cambiare si fa una copia di sicurezza dell'archivio.").size(12.5)).wrap());
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            let ok = moves && !ids.is_empty() && r.percent > -Decimal::ONE_HUNDRED;
+            if theme::primary_enabled(ui, ok, icon::CHECK, &format!("Applica a {}", how_many)).clicked() {
+                r.go = true;
+            }
+            if theme::button(ui, icon::X, "Annulla").clicked() {
+                close = true;
+            }
+        });
+    });
+    if close {
+        *reprice = None;
+    }
+}
+
+/// Scrive nell'archivio il listino Metel letto: con decine di migliaia di articoli la finestra
+/// resta ferma qualche secondo, e prima lo si dice.
+fn metel_import(ctx: &egui::Context, cx: &mut Ctx, st: &mut State) {
+    let Some(n) = st.metel.as_ref().map(|l| l.items.len()) else { return };
+    if !widgets::ready_to_work(ctx, "Importazione del listino Metel", &format!("Copia di sicurezza e scrittura di {} nell'archivio.", widgets::count(n, "articolo", "articoli"))) {
+        return;
+    }
+    let Some(list) = st.metel.take() else { return };
+    let supplier = cx.store.find_party_by_tax_id(&list.header.vat_number, "").ok().flatten().map(|p| p.id);
+    let done = crate::config::copy_before(cx.store, "prima dell'importazione")
+        .map_err(|e| format!("La copia di sicurezza dell'archivio non è riuscita, non è stato importato niente: {}", e))
+        .and_then(|_| cx.store.import_metel(&list, supplier, Decimal::ZERO, true).map_err(|e| format!("Importazione non riuscita (nessun articolo modificato): {}", e)));
+    match done {
+        Ok(r) => cx.msgs.info_dialog(
+            "Listino Metel importato",
+            format!(
+                "{} {}{}: {}, {} e {}.{}\n\nPrezzo di vendita = prezzo al pubblico; costo = prezzo al rivenditore (applicare gli sconti del fornitore con la variazione prezzi, sul costo d'acquisto).",
+                list.header.brand,
+                list.header.description,
+                list.header.valid_from.map(|d| format!(" (decorrenza {})", d.format("%d/%m/%Y"))).unwrap_or_default(),
+                widgets::count(r.created, "articolo nuovo", "articoli nuovi"),
+                widgets::count(r.updated, "aggiornato", "aggiornati"),
+                widgets::count(r.skipped, "saltato", "saltati"),
+                if list.warnings.is_empty() { String::new() } else { format!("\n\nAvvisi:\n{}", list.warnings.iter().take(20).cloned().collect::<Vec<_>>().join("\n")) }
+            ),
+        ),
+        Err(e) => cx.msgs.err(e),
+    }
 }
 
 pub fn show(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
@@ -687,76 +992,74 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
         let mut open = true;
         let mut save = false;
         let mut close = false;
-        crate::ui::theme::window(if p.id == 0 { "Nuovo articolo" } else { "Modifica articolo" }).open(&mut open).default_width(700.0).collapsible(false).show(ui.ctx(), |ui| {
+        crate::ui::theme::window(if p.id == 0 { "Nuovo articolo" } else { "Modifica articolo" }).open(&mut open).default_width(700.0).show(ui.ctx(), |ui| {
             egui::Grid::new("prod_form").num_columns(4).spacing([10.0, 6.0]).show(ui, |ui| {
+                let mut rows = widgets::Rows::new(ui);
                 ui.label("Codice");
-                ui.add(egui::TextEdit::singleline(&mut p.code).hint_text("automatico").desired_width(140.0));
+                widgets::sized(ui, egui::TextEdit::singleline(&mut p.code).hint_text("automatico"), 140.0);
+                rows.next(ui);
                 ui.label("Codice a barre");
-                ui.add(egui::TextEdit::singleline(&mut p.barcode).desired_width(160.0));
-                ui.end_row();
+                widgets::sized(ui, egui::TextEdit::singleline(&mut p.barcode), 160.0);
+                rows.next(ui);
                 ui.label("Descrizione");
-                ui.add(egui::TextEdit::singleline(&mut p.description).desired_width(320.0));
+                widgets::sized(ui, egui::TextEdit::singleline(&mut p.description), 320.0);
+                rows.next(ui);
                 ui.label("Categoria");
-                ui.add(egui::TextEdit::singleline(&mut p.category).desired_width(160.0));
-                ui.end_row();
+                widgets::sized(ui, egui::TextEdit::singleline(&mut p.category), 160.0);
+                rows.next(ui);
                 ui.label("Unità di misura");
-                ui.add(egui::TextEdit::singleline(&mut p.unit).desired_width(60.0));
+                widgets::sized(ui, egui::TextEdit::singleline(&mut p.unit), 60.0);
+                rows.next(ui);
                 ui.label("Aliquota IVA");
                 let mut vr = p.vat_id.and_then(|id| vats.iter().find(|v| v.id == id)).map(openfatt_core::model::VatRef::from_code).unwrap_or_default();
                 if widgets::vat_combo(ui, "prod_vat", &mut vr, &vats, 180.0) {
                     p.vat_id = vr.vat_id;
                 }
-                ui.end_row();
+                rows.next(ui);
                 ui.label("Prezzo di vendita (netto IVA)");
-                widgets::dec_field(ui, "price", &mut p.price, 110.0, 6);
-                ui.label("Costo d'acquisto");
-                widgets::dec_field(ui, "cost", &mut p.cost, 110.0, 6);
-                ui.end_row();
-                ui.label("");
-                ui.label(theme::muted("I listini si impostano nella scheda a destra"));
+                widgets::money_field(ui, "price", &mut p.price, 110.0, 6);
+                rows.next(ui);
                 if let Some(v) = p.vat_id.and_then(|id| vats.iter().find(|v| v.id == id)) {
                     ui.label("Prezzo IVA inclusa");
                     let mut gross = openfatt_core::money::round2(p.price * (Decimal::ONE + v.rate / Decimal::ONE_HUNDRED));
-                    if widgets::dec_field(ui, "gross", &mut gross, 110.0, 2) {
+                    if widgets::money_field(ui, "gross", &mut gross, 110.0, 2) {
                         p.price = openfatt_core::money::round_dp(gross / (Decimal::ONE + v.rate / Decimal::ONE_HUNDRED), 6);
                     }
-                } else {
-                    ui.label("");
-                    ui.label("");
+                    rows.next(ui);
                 }
-                ui.end_row();
+                ui.label("Costo d'acquisto");
+                widgets::money_field(ui, "cost", &mut p.cost, 110.0, 6);
+                rows.next(ui);
+                ui.label("Scorta minima");
+                widgets::dec_field(ui, "minstock", &mut p.min_stock, 80.0, 3);
+                rows.next(ui);
                 ui.label("Tipo");
                 ui.horizontal(|ui| {
                     ui.checkbox(&mut p.is_service, "Servizio");
                     ui.add_enabled(!p.is_service, egui::Checkbox::new(&mut p.manage_stock, "Gestisci magazzino"));
                 });
-                ui.label("Scorta minima");
-                widgets::dec_field(ui, "minstock", &mut p.min_stock, 80.0, 3);
-                ui.end_row();
+                rows.next(ui);
             });
+            ui.label(theme::muted("I prezzi dei listini si scrivono nella scheda a destra o nella pagina Listini."));
+            ui.add_space(4.0);
             suppliers_section(ui, cx, p);
             ui.add_enabled_ui(!p.is_service, |ui| {
                 egui::CollapsingHeader::new("Varianti, lotti e numeri di serie").default_open(!p.variants.is_empty() || p.tracking != Tracking::None).show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.label("Tracciabilità");
                         for t in [Tracking::None, Tracking::Lot, Tracking::Serial] {
-                            ui.radio_value(&mut p.tracking, t, t.label());
+                            theme::choice(ui, &mut p.tracking, t, t.label());
                         }
                     });
-                    let mut v1 = p.variants.values1.join(", ");
-                    let mut v2 = p.variants.values2.join(", ");
                     egui::Grid::new("variants").num_columns(3).show(ui, |ui| {
                         ui.label("Primo asse");
-                        ui.add(egui::TextEdit::singleline(&mut p.variants.axis1).desired_width(90.0).hint_text("Taglia"));
-                        if ui.add(egui::TextEdit::singleline(&mut v1).desired_width(320.0).hint_text("S, M, L, XL")).changed() {
-                            p.variants.values1 = v1.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect();
-                        }
+                        widgets::sized(ui, egui::TextEdit::singleline(&mut p.variants.axis1).hint_text("Taglia"), 90.0);
+                        let ink = ui.visuals().text_color();
+                        widgets::list_field(ui, "valori1", &mut p.variants.values1, &[','], 320.0, "S, M, L, XL", ink);
                         ui.end_row();
                         ui.label("Secondo asse");
-                        ui.add(egui::TextEdit::singleline(&mut p.variants.axis2).desired_width(90.0).hint_text("Colore"));
-                        if ui.add(egui::TextEdit::singleline(&mut v2).desired_width(320.0).hint_text("Rosso, Blu")).changed() {
-                            p.variants.values2 = v2.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect();
-                        }
+                        widgets::sized(ui, egui::TextEdit::singleline(&mut p.variants.axis2).hint_text("Colore"), 90.0);
+                        widgets::list_field(ui, "valori2", &mut p.variants.values2, &[','], 320.0, "Rosso, Blu", ink);
                         ui.end_row();
                     });
                     let combos = p.variants.combinations();
@@ -775,13 +1078,13 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
                                     };
                                     let b = &mut p.variants.barcodes[pos].barcode;
                                     let bad = b.len() == 13 && b.bytes().all(|x| x.is_ascii_digit()) && !openfatt_core::model::ean13_valid(b);
-                                    ui.add(egui::TextEdit::singleline(b).desired_width(160.0).text_color(if bad { widgets::RED } else { ui.visuals().text_color() }));
+                                    widgets::sized(ui, egui::TextEdit::singleline(b).text_color(if bad { widgets::RED } else { ui.visuals().text_color() }), 160.0);
                                     ui.end_row();
                                 }
                             });
                         });
-                        if ui.button("Genera codici EAN-13 interni (prefisso 2)").on_hover_text("Codici per uso interno al negozio, non validi fuori dal punto vendita").clicked() {
-                            let base = if p.id == 0 { (chrono::Local::now().timestamp() % 100_000) as i64 } else { p.id };
+                        if theme::button(ui, icon::BARCODE, "Genera codici EAN-13 interni (prefisso 2)").on_hover_text("Codici per uso interno al negozio, non validi fuori dal punto vendita").clicked() {
+                            let base = if p.id == 0 { chrono::Local::now().timestamp() % 100_000 } else { p.id };
                             for (i, c) in combos.iter().enumerate() {
                                 let first12 = format!("2{:06}{:05}", base % 1_000_000, i + 1);
                                 let check = openfatt_core::model::ean13_check_digit(&first12).unwrap_or(0);
@@ -798,7 +1101,7 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
             egui::CollapsingHeader::new("Gruppo, distinta base, confezioni e contributi").default_open(p.kind != ProductKind::Simple || !p.pack_size.is_zero() || !p.eco_fee.is_zero()).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     for k in [ProductKind::Simple, ProductKind::Kit, ProductKind::Assembled] {
-                        ui.radio_value(&mut p.kind, k, k.label());
+                        theme::choice(ui, &mut p.kind, k, k.label());
                     }
                 });
                 if p.kind != ProductKind::Simple {
@@ -808,18 +1111,17 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
                         "Il prodotto si carica a magazzino con un documento di Produzione, che scarica i componenti."
                     }).small().color(GRAY));
                     let mut remove = None;
-                    egui::Grid::new("components").striped(true).num_columns(5).spacing([10.0, 4.0]).show(ui, |ui| {
-                        for h in ["Componente", "Q.tà", "Costo", "Note", ""] {
-                            ui.label(RichText::new(h).strong());
+                    egui::Grid::new("components").num_columns(5).spacing([10.0, 4.0]).show(ui, |ui| {
+                        if !p.components.is_empty() {
+                            widgets::heads(ui, &["Componente", ">Quantità", ">Costo", "Note", ""]);
                         }
-                        ui.end_row();
                         for (i, c) in p.components.iter_mut().enumerate() {
                             let cp = cx.store.product(c.product_id).ok().flatten();
                             ui.label(cp.as_ref().map(|x| format!("{}  {}", x.code, widgets::truncate(&x.description, 34))).unwrap_or_else(|| "(eliminato)".into()));
                             widgets::dec_field(ui, ("cq", i), &mut c.qty, 70.0, 4);
-                            ui.label(cp.as_ref().map(|x| widgets::eur(x.cost * c.qty)).unwrap_or_default());
-                            ui.add(egui::TextEdit::singleline(&mut c.note).desired_width(140.0));
-                            if ui.small_button(super::theme::icon::TRASH).clicked() {
+                            widgets::right(ui, cp.as_ref().map(|x| widgets::eur(x.cost * c.qty)).unwrap_or_default());
+                            widgets::sized(ui, egui::TextEdit::singleline(&mut c.note), 140.0);
+                            if theme::row_button(ui, icon::TRASH, "Elimina").clicked() {
                                 remove = Some(i);
                             }
                             ui.end_row();
@@ -831,8 +1133,8 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
                     ui.horizontal(|ui| {
                         let mut picked = None;
                         egui::ComboBox::from_id_salt("comp_add").width(300.0).selected_text("aggiungi un componente...").show_ui(ui, |ui| {
-                            ui.add(egui::TextEdit::singleline(&mut st.comp_search).hint_text("codice o descrizione").desired_width(280.0)).request_focus();
-                            for c in cx.store.products_page(&st.comp_search, false, 40).unwrap_or_default() {
+                            widgets::sized(ui, egui::TextEdit::singleline(&mut st.comp_search).hint_text("codice o descrizione"), 280.0).request_focus();
+                            for c in widgets::found_products(ui.ctx(), cx.store, "componenti", &st.comp_search, 40).iter() {
                                 if c.id != p.id && ui.selectable_label(false, format!("{}  {}", c.code, c.description)).clicked() {
                                     picked = Some(c.id);
                                 }
@@ -858,12 +1160,12 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
                     ui.label("Pezzi per confezione");
                     widgets::dec_field(ui, "pack_size", &mut p.pack_size, 80.0, 3);
                     ui.label("Unità della confezione");
-                    ui.add(egui::TextEdit::singleline(&mut p.pack_unit).desired_width(60.0).hint_text("CF"));
+                    widgets::sized(ui, egui::TextEdit::singleline(&mut p.pack_unit).hint_text("CF"), 60.0);
                     ui.end_row();
                     ui.label("Contributo ambientale per unità");
-                    widgets::dec_field(ui, "eco_fee", &mut p.eco_fee, 80.0, 4);
+                    widgets::money_field(ui, "eco_fee", &mut p.eco_fee, 80.0, 4);
                     ui.label("Descrizione del contributo");
-                    ui.add(egui::TextEdit::singleline(&mut p.eco_label).desired_width(200.0).hint_text("Contributo RAEE"));
+                    widgets::sized(ui, egui::TextEdit::singleline(&mut p.eco_label).hint_text("Contributo RAEE"), 200.0);
                     ui.end_row();
                     ui.label("Provvigione agenti %");
                     let mut has = p.commission.is_some();
@@ -882,19 +1184,19 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
             });
             if p.id != 0 {
                 ui.horizontal(|ui| {
-                    let photo = cx.store.product_photo(p.id).ok().flatten();
-                    if let Some(bytes) = &photo {
-                        let reload = st.photo.as_ref().map(|(id, _)| *id != p.id).unwrap_or(true);
-                        if reload {
-                            let tex = load_texture(ui.ctx(), bytes);
-                            st.photo = Some((p.id, tex));
+                    // la foto si rilegge quando cambia l'archivio, non a ogni ridisegno
+                    let (photo, ver) = super::memo(ui.ctx(), "foto_articolo", cx.store.generation(), p.id, || cx.store.product_photo(p.id).ok().flatten());
+                    if let Some(bytes) = &*photo {
+                        if st.photo.as_ref().is_none_or(|(k, _)| *k != (p.id, ver)) {
+                            st.photo = Some(((p.id, ver), load_texture(ui.ctx(), bytes)));
                         }
                         if let Some((_, Some(t))) = &st.photo {
-                            ui.add(egui::Image::new(t).max_size(egui::vec2(96.0, 96.0)).corner_radius(6.0));
+                            let r = ui.add(egui::Image::new(t).max_size(egui::vec2(96.0, 96.0)).corner_radius(6.0));
+                            super::dark::keep(ui, r.rect, 6.0);
                         }
                     }
-                    ui.vertical(|ui| {
-                        if ui.button(format!("{} {}", super::theme::icon::IMAGE, if photo.is_some() { "Cambia foto..." } else { "Aggiungi foto..." })).clicked() {
+                    ui.horizontal_wrapped(|ui| {
+                        if theme::button(ui, icon::IMAGE, if photo.is_some() { "Cambia foto..." } else { "Aggiungi foto..." }).clicked() {
                             if let Some(f) = rfd::FileDialog::new().add_filter("Immagini", &["png", "jpg", "jpeg"]).pick_file() {
                                 if let Ok(data) = std::fs::read(&f) {
                                     let name = f.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
@@ -903,12 +1205,12 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
                                 }
                             }
                         }
-                        if photo.is_some() && ui.button("Rimuovi la foto").clicked() {
+                        if photo.is_some() && theme::button(ui, "", "Rimuovi la foto").clicked() {
                             cx.msgs.check(cx.store.set_product_photo(p.id, "", None), "Foto rimossa");
                             st.photo = None;
                         }
                         let n = cx.store.attachments("product", p.id).map(|a| a.len()).unwrap_or(0);
-                        if ui.button(format!("{} Allegati ({})...", super::theme::icon::PAPERCLIP, n)).on_hover_text("Schede tecniche, certificati, manuali").clicked() {
+                        if theme::button(ui, icon::PAPERCLIP, &format!("Allegati ({})...", n)).on_hover_text("Schede tecniche, certificati, manuali").clicked() {
                             st.attachments = Some(super::linetools::Attachments::new("product", p.id, p.description.clone()));
                         }
                     });
@@ -922,11 +1224,11 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
                 ui.label(RichText::new(format!("Margine sul prezzo: {}%   Ricarico: {}%", fmt_it_trim(margin, 0, 2), fmt_it_trim((p.price - p.cost) / p.cost * Decimal::ONE_HUNDRED, 0, 2))).color(GRAY));
             }
             ui.separator();
-            ui.horizontal(|ui| {
-                if ui.button("\u{E248} Salva").clicked() {
+            theme::footer(ui, |ui| {
+                if theme::primary(ui, icon::FLOPPY_DISK, "Salva").clicked() {
                     save = true;
                 }
-                if ui.button("Annulla").clicked() {
+                if theme::button(ui, icon::X, "Annulla").clicked() {
                     close = true;
                 }
             });
@@ -934,6 +1236,14 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
         if save {
             p.extra_prices.retain(|x| !x.is_zero());
             if let Some(saved) = cx.msgs.check(cx.store.save_product(p), "Articolo salvato") {
+                // la scheda a destra dello stesso articolo si rilegge (anche quella di un
+                // articolo nuovo completato qui, con i prezzi dei listini già scritti)
+                if st.panel.as_ref().is_some_and(|x| x.id == p.id) {
+                    save_rows(cx, &saved, &mut st.panel_rows);
+                    st.panel = None;
+                    st.panel_rows.clear();
+                    st.panel_dirty = false;
+                }
                 st.selected = Some(saved.id);
                 close = true;
             }
@@ -954,11 +1264,15 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
         }
     }
     if let Some(id) = st.confirm_delete {
-        match widgets::confirm(ui.ctx(), "Elimina", "Eliminare l'articolo?") {
+        let name = cx.store.product(id).ok().flatten().map(|p| format!("{} {}", p.code, p.description.lines().next().unwrap_or(""))).unwrap_or_default();
+        match widgets::confirm(ui.ctx(), "Elimina", &format!("Eliminare l'articolo «{}»?\n\n{}", name.trim(), super::history::trash_note())) {
             Some(true) => {
-                cx.msgs.check(cx.store.delete_product(id), "Articolo eliminato");
+                if cx.msgs.check(cx.store.delete_product(id), "Articolo eliminato: è nel cestino").is_some() {
+                    // anche le modifiche in sospeso della sua scheda non servono più
+                    st.discard_card();
+                    st.selected = None;
+                }
                 st.confirm_delete = None;
-                st.selected = None;
             }
             Some(false) => st.confirm_delete = None,
             None => {}
@@ -971,55 +1285,21 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
     let list_rc = st.data.get(gen, &key, || cx.store.products(&key.0, key.1).unwrap_or_default());
     let list: &Vec<Product> = &list_rc;
 
-    if st.bulk_open {
-        let mut close = false;
-        crate::ui::theme::window("Variazione prezzi").collapsible(false).show(ui.ctx(), |ui| {
-            ui.label(format!("Applica una variazione percentuale al prezzo di vendita dei {} articoli in elenco.", list.len()));
-            ui.horizontal(|ui| {
-                ui.label("Variazione %");
-                widgets::dec_field(ui, "bulkpct", &mut st.bulk_pct, 80.0, 2);
-            });
-            ui.horizontal(|ui| {
-                if ui.button("Applica").clicked() {
-                    let mut n = 0;
-                    for p in list.iter() {
-                        let mut p = p.clone();
-                        p.price = openfatt_core::money::round_dp(p.price * (Decimal::ONE + st.bulk_pct / Decimal::ONE_HUNDRED), 4);
-                        if cx.store.save_product(&p).is_ok() {
-                            n += 1;
-                        }
-                    }
-                    cx.msgs.ok(format!("Prezzi aggiornati: {}", n));
-                    close = true;
-                }
-                if ui.button("Annulla").clicked() {
-                    close = true;
-                }
-            });
-        });
-        if close {
-            st.bulk_open = false;
-        }
-    }
+    reprice_window(ui.ctx(), cx, st, list, &vats);
+    metel_import(ui.ctx(), cx, st);
 
     // elenco con colonne, ordinamento, gruppi ed esportazione
     let stock_rc = st.stock_cache.get(gen, &(), || cx.store.stock_levels().unwrap_or_default());
     let stock: &HashMap<i64, Decimal> = &stock_rc;
-    let suppliers_rc = st.suppliers.get(gen, &(), || cx.store.parties(&openfatt_store::PartyFilter { role: Some(PartyRole::Supplier), ..Default::default() }).unwrap_or_default());
-    let suppliers: Vec<openfatt_core::model::Party> = (*suppliers_rc).clone();
+    let suppliers_rc = st.suppliers.get(gen, &(), || Suppliers::read(cx.store));
+    let suppliers: &Suppliers = &suppliers_rc;
     if let Some(id) = st.selected {
         if !st.grid.selected.contains(&id) {
             st.grid.select_only(id);
         }
     }
-    let vats_c = vats.clone();
-    let vats_r = vats.clone();
-    let sup_c = suppliers.clone();
-    let stock_v = stock.clone();
-    let stock_r = stock.clone();
-    let stock_value = stock.clone();
-    let vat_label = move |id: Option<i64>| id.and_then(|id| vats_c.iter().find(|v| v.id == id)).map(|v| v.code.clone()).unwrap_or_default();
-    let vat_rate = move |id: Option<i64>| id.and_then(|id| vats_r.iter().find(|v| v.id == id)).map(|v| v.rate).unwrap_or_default();
+    let vat_label = |id: Option<i64>| id.and_then(|id| vats.iter().find(|v| v.id == id)).map(|v| v.code.clone()).unwrap_or_default();
+    let vat_rate = |id: Option<i64>| id.and_then(|id| vats.iter().find(|v| v.id == id)).map(|v| v.rate).unwrap_or_default();
     let base_name = cx.store.base_list_name();
     let lists = cx.store.price_lists().unwrap_or_default();
     if st.list_sel.is_some_and(|id| !lists.iter().any(|l| l.id == id)) {
@@ -1039,24 +1319,23 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
     });
     let prices: &HashMap<i64, Decimal> = &prices_rc;
     let ivati = st.ivati;
-    let vat_rate2 = vat_rate.clone();
     let net_of = move |p: &Product| if sel.is_some() { prices.get(&p.id).copied().unwrap_or(p.price) } else { p.price };
     let cols: Vec<Col<Product>> = vec![
         Col::text("cat", "Categoria", 210.0, |p: &Product| p.category.replace(" > ", "  »  ")).group(),
         Col::text("code", "Cod.", 90.0, |p: &Product| p.code.clone()),
         Col::text("desc", "Descrizione", 400.0, |p: &Product| p.description.clone()),
-        Col::money("price", price_title, 100.0, move |p: &Product| if ivati { (net_of(p) * (Decimal::ONE + vat_rate2(p.vat_id) / Decimal::ONE_HUNDRED)).round_dp(2) } else { net_of(p) }),
+        Col::money("price", price_title, 100.0, move |p: &Product| if ivati { (net_of(p) * (Decimal::ONE + vat_rate(p.vat_id) / Decimal::ONE_HUNDRED)).round_dp(2) } else { net_of(p) }),
         Col::text("producer", "Produttore", 130.0, |p: &Product| p.producer.clone()).group(),
         Col::text("unit", "U.M.", 50.0, |p: &Product| p.unit.clone()).hidden().group(),
         Col::money("price_vat", "Prezzo IVA incl.", 110.0, move |p: &Product| (p.price * (Decimal::ONE + vat_rate(p.vat_id) / Decimal::ONE_HUNDRED)).round_dp(2)).hidden(),
         Col::text("vat", "IVA", 55.0, move |p: &Product| vat_label(p.vat_id)).group(),
-        Col::new("stock", "Giacenza", 85.0, move |p: &Product| if p.manage_stock { Val::Num(stock_v.get(&p.id).copied().unwrap_or_default(), 3) } else { Val::Text(String::new()) })
+        Col::new("stock", "Giacenza", 85.0, move |p: &Product| if p.manage_stock { Val::Num(stock.get(&p.id).copied().unwrap_or_default(), 3) } else { Val::Text(String::new()) })
             .right()
             .render(move |ui: &mut egui::Ui, p: &Product| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.add_space(8.0);
                     if p.manage_stock {
-                        let q = stock_r.get(&p.id).copied().unwrap_or_default();
+                        let q = stock.get(&p.id).copied().unwrap_or_default();
                         let t = fmt_it_trim(q, 0, 3);
                         if !p.min_stock.is_zero() && q < p.min_stock {
                             ui.label(RichText::new(t).color(ORANGE)).on_hover_text("Sotto la scorta minima");
@@ -1070,10 +1349,10 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
             }),
         Col::money("cost", "Costo", 85.0, |p: &Product| p.cost),
         Col::new("margin", "Margine %", 80.0, move |p: &Product| if net_of(p).is_zero() || p.cost.is_zero() { Val::Text(String::new()) } else { Val::Num(((net_of(p) - p.cost) / net_of(p) * Decimal::ONE_HUNDRED).round_dp(1), 1) }).right(),
-        Col::money("value", "Valore magazzino", 120.0, move |p: &Product| if p.manage_stock { (stock_value.get(&p.id).copied().unwrap_or_default() * p.cost).round_dp(2) } else { Decimal::ZERO }).total().hidden(),
+        Col::money("value", "Valore magazzino", 120.0, move |p: &Product| if p.manage_stock { (stock.get(&p.id).copied().unwrap_or_default() * p.cost).round_dp(2) } else { Decimal::ZERO }).total().hidden(),
         Col::new("min", "Scorta min.", 80.0, |p: &Product| Val::Num(p.min_stock, 3)).right().hidden(),
         Col::text("barcode", "Codice a barre", 130.0, |p: &Product| p.barcode.clone()).hidden(),
-        Col::text("supplier", "Fornitore", 180.0, move |p: &Product| p.supplier_id.and_then(|id| sup_c.iter().find(|s| s.id == id)).map(|s| s.display_name()).unwrap_or_default()).hidden().group().opens(|p: &Product| p.supplier_id.map(super::quick::Ref::Party)),
+        Col::text("supplier", "Fornitore", 180.0, |p: &Product| suppliers.name(p.supplier_id).to_string()).hidden().group().opens(|p: &Product| p.supplier_id.map(super::quick::Ref::Party)),
         Col::text("sup_code", "Cod. fornitore", 110.0, |p: &Product| p.supplier_code.clone()).hidden(),
         Col::text("kind", "Tipo", 80.0, |p: &Product| if p.is_service { "servizio".into() } else { "articolo".into() }).hidden().group(),
         Col::new("active", "Attivo", 60.0, |p: &Product| Val::Bool(p.active)).hidden().group(),
@@ -1081,11 +1360,11 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
         Col::text("notes", "Note", 200.0, |p: &Product| p.notes.clone()).hidden(),
         Col::text("tracking", "Tracciabilità", 110.0, |p: &Product| p.tracking.label().to_string()).hidden().group(),
     ];
-    let n_voci = format!("{} voci", list.len());
+    let n_voci = widgets::count(list.len(), "voce", "voci");
     let mut search_enter = false;
     theme::title_row(ui, &[], "Prodotti", Some(theme::subline(&[(&n_voci, false)])), |ui| {
         st.grid.toolbar(ui, cx.store, cx.msgs, &cols, list, "Articoli");
-        let r = ui.add(egui::TextEdit::singleline(&mut st.search).hint_text(format!("{}  Cerca codice, descrizione, barcode", icon::MAGNIFYING_GLASS)).desired_width(230.0)).on_hover_text("Si può leggere anche il codice a barre con la pistola: Invio apre l'articolo; un codice numerico che non c'è crea un articolo nuovo con quel codice");
+        let r = widgets::sized(ui, egui::TextEdit::singleline(&mut st.search).hint_text(format!("{}  Codice, descrizione, barcode", icon::MAGNIFYING_GLASS)), 230.0).on_hover_text("Si può leggere anche il codice a barre con la pistola: Invio apre l'articolo; un codice numerico che non c'è crea un articolo nuovo con quel codice");
         search_enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !st.search.trim().is_empty();
         ui.checkbox(&mut st.show_inactive, "non attivi");
         theme::room_for(ui, 78.0);
@@ -1101,63 +1380,57 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
             }
         });
         ui.label("Listino");
-        egui::menu::menu_custom_button(ui, theme::button_widget(icon::PLUS, "Nuovo"), |ui| {
+        theme::menu_with(ui, theme::button_widget(icon::PLUS, "Nuovo"), |ui| {
             if ui.button("Articolo").clicked() {
                 ui.close_menu();
-                new_article(st, &vats, String::new());
+                if st.leave(cx) {
+                    new_article(st, &vats, String::new());
+                }
             }
             if ui.button("Servizio").clicked() {
                 ui.close_menu();
-                st.panel = Some(Product { is_service: true, manage_stock: false, unit: String::new(), vat_id: vats.iter().find(|v| v.code == "22").map(|v| v.id), ..Default::default() });
-                st.panel_dirty = true;
-                st.panel_tab = 0;
-                st.panel_rows.clear();
-                st.selected = None;
-                st.grid.selected.clear();
+                if st.leave(cx) {
+                    new_card(st, Product { is_service: true, manage_stock: false, unit: String::new(), vat_id: vats.iter().find(|v| v.code == "22").map(|v| v.id), ..Default::default() });
+                }
             }
         });
-        egui::menu::menu_custom_button(ui, theme::button_widget(icon::DOTS_THREE, "Altro"), |ui| {
+        theme::menu_with(ui, theme::button_widget(icon::DOTS_THREE, "Altro"), |ui| {
             if ui.button("Variazione prezzi...").clicked() {
                 ui.close_menu();
-                st.bulk_open = true;
+                if st.leave(cx) {
+                    let selected: Vec<i64> = st.grid.selected.iter().copied().collect();
+                    st.reprice = Some(Reprice { selected_only: selected.len() > 1, selected, cost: false, percent: Decimal::ZERO, round_to: Decimal::ZERO, gross: true, go: false });
+                }
             }
             if ui.button("Importa listino Metel...").clicked() {
                 ui.close_menu();
-            if let Some(f) = rfd::FileDialog::new().add_filter("Listino Metel", &["txt", "lsp", "dat", "*"]).pick_file() {
-                match std::fs::read(&f).map_err(|e| e.to_string()).and_then(|b| openfatt_interop::metel::parse(&openfatt_interop::metel::decode(&b))) {
-                    Ok(list) => {
-                        let supplier = cx.store.find_party_by_tax_id(&list.header.vat_number, "").ok().flatten().map(|p| p.id);
-                        if let Some(r) = cx.msgs.check(cx.store.import_metel(&list, supplier, Decimal::ZERO, true), "") {
-                            cx.msgs.info_dialog(
-                                "Listino Metel importato",
-                                format!(
-                                    "{} {} (decorrenza {}): {} articoli nuovi, {} aggiornati, {} saltati.{}\n\nPrezzo di vendita = prezzo al pubblico; costo = prezzo al rivenditore (applicare gli sconti del fornitore con la variazione prezzi o un listino).",
-                                    list.header.brand,
-                                    list.header.description,
-                                    list.header.valid_from.map(|d| d.format("%d/%m/%Y").to_string()).unwrap_or_default(),
-                                    r.created,
-                                    r.updated,
-                                    r.skipped,
-                                    if list.warnings.is_empty() { String::new() } else { format!("\n\nAvvisi:\n{}", list.warnings.iter().take(20).cloned().collect::<Vec<_>>().join("\n")) }
-                                ),
-                            );
-                        }
+                if let Some(f) = rfd::FileDialog::new().add_filter("Listino Metel", &["txt", "lsp", "dat", "*"]).pick_file() {
+                    match std::fs::read(&f).map_err(|e| e.to_string()).and_then(|b| openfatt_interop::metel::parse(&openfatt_interop::metel::decode(&b))) {
+                        Ok(list) if st.leave(cx) => st.metel = Some(list),
+                        Ok(_) => {}
+                        Err(e) => cx.msgs.err(e),
                     }
-                    Err(e) => cx.msgs.err(e),
                 }
             }
-            }
-            let (lbl, items): (String, Vec<openfatt_core::model::Product>) = match st.selected.and_then(|id| list.iter().find(|p| p.id == id)) {
-                Some(p) => ("Etichette dell'articolo...".into(), vec![p.clone()]),
-                None => (format!("Etichette ({})...", list.iter().filter(|p| !p.is_service).count()), list.iter().filter(|p| !p.is_service).cloned().collect()),
+            // le etichette dell'articolo scelto, dei selezionati o di tutti quelli che si vedono,
+            // nell'ordine dell'elenco
+            let wanted: std::collections::HashSet<i64> = match st.selected {
+                Some(id) if st.grid.selected.len() < 2 => [id].into(),
+                _ if !st.grid.selected.is_empty() => st.grid.selected.iter().copied().collect(),
+                _ => st.grid.visible_keys().iter().copied().collect(),
             };
-            if ui.button(lbl).clicked() {
+            let goods: HashMap<i64, &Product> = list.iter().filter(|p| !p.is_service && wanted.contains(&p.id)).map(|p| (p.id, p)).collect();
+            let lbl = if goods.len() == 1 { "Etichette dell'articolo...".to_string() } else { format!("Etichette ({})...", goods.len()) };
+            if ui.add_enabled(!goods.is_empty(), egui::Button::new(lbl)).clicked() {
                 ui.close_menu();
+                let items: Vec<Product> = st.grid.visible_keys().iter().filter_map(|id| goods.get(id)).map(|p| (*p).clone()).collect();
                 cx.nav.push(super::Nav::Labels(crate::printing::product_items(cx.store, &items)));
             }
             if st.grid.selected.len() > 1 && ui.button(format!("Modifica i {} selezionati...", st.grid.selected.len())).clicked() {
                 ui.close_menu();
-                st.multi = Some(Multi { manage_stock: (false, true), active: (false, true), ..Default::default() });
+                if st.leave(cx) {
+                    st.multi = Some(Multi { manage_stock: (false, true), active: (false, true), ..Default::default() });
+                }
             }
         });
     });
@@ -1166,14 +1439,25 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
         let ids: Vec<i64> = cx.store.products(&st.search, st.show_inactive).unwrap_or_default().iter().map(|p| p.id).collect();
         on_search_enter(cx, st, &vats, &ids);
     }
-    egui::SidePanel::right("product_panel").resizable(false).exact_width(452.0).frame(egui::Frame::new().fill(theme::SURFACE).inner_margin(8)).show_inside(ui, |ui| theme::contained(ui, |ui| side_panel(ui, cx, st, &vats, &lists, &base_name, &stock_rc)));
-    egui::CentralPanel::default().frame(egui::Frame::new().fill(theme::SURFACE)).show_inside(ui, |ui| {
+    let side = egui::SidePanel::right("product_panel").resizable(false).exact_width(452.0);
+    theme::panel(ui, side, egui::Frame::new().fill(theme::SURFACE).inner_margin(8), |ui| {
+        // con una finestra di modifica aperta si scrive lì: due modifiche insieme dello stesso
+        // articolo si annullerebbero
+        let free = st.editing.is_none() && st.reprice.is_none() && st.multi.is_none();
+        theme::contained(ui, |ui| ui.add_enabled_ui(free, |ui| side_panel(ui, cx, st, &vats, &lists, &base_name, stock)))
+    });
+    theme::panel(ui, egui::CentralPanel::default(), egui::Frame::new().fill(theme::SURFACE), |ui| {
         let avail = ui.available_height();
         st.grid.version = st.data.version.wrapping_mul(31).wrapping_add(st.stock_cache.version).wrapping_mul(31).wrapping_add(st.list_prices.version).wrapping_mul(2).wrapping_add(st.ivati as u64);
+        st.grid.empty = if st.search.trim().is_empty() {
+            "Ancora nessun articolo: si aggiunge con «Nuovo», o si importa un listino da «Altro»"
+        } else {
+            "Nessun risultato: prova con meno parole, o cerca anche fra i non attivi"
+        };
         let ev = st.grid.show(ui, cx.store, &cols, list, |p| p.id, avail, false, 22.0);
         st.selected = st.grid.single().or(if st.panel.as_ref().map(|p| p.id == 0).unwrap_or(false) { None } else { st.selected.filter(|id| st.grid.selected.contains(id)) });
         if let Some(id) = ev.opened {
-            st.editing = list.iter().find(|p| p.id == id).cloned();
+            st.open_full(cx, id);
         }
         // un clic sulla riga, anche già scelta, rimostra le note fissate ancora attive
         if ev.clicked.is_some() {
@@ -1185,16 +1469,16 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
     let mut close = false;
     if let Some(m) = &mut st.multi {
         let ids: Vec<i64> = st.grid.selected.iter().copied().collect();
-        let cats = cx.store.product_categories().unwrap_or_default();
-        crate::ui::theme::window(format!("Modifica {} articoli", ids.len())).collapsible(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ui.ctx(), |ui| {
-            ui.label(RichText::new("Spuntare i dati da cambiare: gli altri restano come sono. Per i prezzi usare «% Variazione prezzi».").color(GRAY));
+        let cats = widgets::product_categories(ui.ctx(), cx.store);
+        crate::ui::theme::window(format!("Modifica {}", widgets::count(ids.len(), "articolo", "articoli"))).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ui.ctx(), |ui| {
+            ui.label(RichText::new("Spuntare i dati da cambiare: gli altri restano come sono. Per i prezzi c'è Altro > Variazione prezzi.").color(GRAY));
             ui.add_space(4.0);
             egui::Grid::new("multi_prod").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
                 ui.checkbox(&mut m.category.0, "Categoria");
                 ui.horizontal(|ui| {
-                    ui.add(egui::TextEdit::singleline(&mut m.category.1).desired_width(180.0));
+                    widgets::sized(ui, egui::TextEdit::singleline(&mut m.category.1), 180.0);
                     egui::ComboBox::from_id_salt("multi_cat").width(30.0).selected_text("").show_ui(ui, |ui| {
-                        for c in &cats {
+                        for c in cats.iter() {
                             if ui.selectable_label(false, c).clicked() {
                                 m.category.1 = c.clone();
                                 m.category.0 = true;
@@ -1212,14 +1496,14 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
                 });
                 ui.end_row();
                 ui.checkbox(&mut m.unit.0, "Unità di misura");
-                ui.add(egui::TextEdit::singleline(&mut m.unit.1).desired_width(80.0));
+                widgets::sized(ui, egui::TextEdit::singleline(&mut m.unit.1), 80.0);
                 ui.end_row();
                 ui.checkbox(&mut m.supplier.0, "Fornitore abituale");
-                let text = m.supplier.1.and_then(|id| suppliers.iter().find(|s| s.id == id)).map(|s| s.display_name()).unwrap_or_else(|| "nessuno".into());
+                let text = if m.supplier.1.is_some() { suppliers.name(m.supplier.1) } else { "nessuno" };
                 egui::ComboBox::from_id_salt("multi_sup").width(240.0).selected_text(text).show_ui(ui, |ui| {
                     ui.selectable_value(&mut m.supplier.1, None, "nessuno");
-                    for s in &suppliers {
-                        ui.selectable_value(&mut m.supplier.1, Some(s.id), s.display_name());
+                    for (id, name) in &suppliers.list {
+                        ui.selectable_value(&mut m.supplier.1, Some(*id), name);
                     }
                 });
                 ui.end_row();
@@ -1228,21 +1512,21 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
                 ui.end_row();
                 ui.checkbox(&mut m.manage_stock.0, "Magazzino");
                 ui.horizontal(|ui| {
-                    ui.radio_value(&mut m.manage_stock.1, true, "gestito");
-                    ui.radio_value(&mut m.manage_stock.1, false, "non gestito");
+                    theme::choice(ui, &mut m.manage_stock.1, true, "gestito");
+                    theme::choice(ui, &mut m.manage_stock.1, false, "non gestito");
                 });
                 ui.end_row();
                 ui.checkbox(&mut m.active.0, "Stato");
                 ui.horizontal(|ui| {
-                    ui.radio_value(&mut m.active.1, true, "attivi");
-                    ui.radio_value(&mut m.active.1, false, "non attivi");
+                    theme::choice(ui, &mut m.active.1, true, "attivi");
+                    theme::choice(ui, &mut m.active.1, false, "non attivi");
                 });
                 ui.end_row();
             });
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 let any = m.category.0 || m.vat.0 || m.unit.0 || m.supplier.0 || m.min_stock.0 || m.manage_stock.0 || m.active.0;
-                if super::theme::primary_enabled(ui, any, super::theme::icon::CHECK, &format!("Applica a {} articoli", ids.len())).clicked() {
+                if super::theme::primary_enabled(ui, any, super::theme::icon::CHECK, &format!("Applica a {}", widgets::count(ids.len(), "articolo", "articoli"))).clicked() {
                     let (cat, vat, unit, sup, min, ms, act) = (m.category.clone(), m.vat, m.unit.clone(), m.supplier, m.min_stock, m.manage_stock, m.active);
                     let r = cx.store.update_products(&ids, |p| {
                         if cat.0 {
@@ -1268,7 +1552,7 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
                         }
                     });
                     if let Some(n) = cx.msgs.check(r, "") {
-                        cx.msgs.ok(format!("{} articoli aggiornati", n));
+                        cx.msgs.ok(widgets::count(n, "articolo aggiornato", "articoli aggiornati"));
                         close = true;
                     }
                 }
@@ -1385,26 +1669,224 @@ mod tests_lettore {
         let mut b = Bench::new();
         let lamp = b.store.save_product(&Product { code: "LAM01".into(), description: "Lampada".into(), barcode: EAN.into(), ..Default::default() }).unwrap();
         b.store.save_product(&Product { code: "SED01".into(), description: "Sedia".into(), ..Default::default() }).unwrap();
-        b.run("click", "Cerca codice, descrizione, barcode");
+        b.run("click", "Codice, descrizione, barcode");
         b.run("scan", EAN);
         assert_eq!(b.st.selected, Some(lamp.id));
         assert_eq!(b.panel().id, lamp.id);
         assert!(b.st.search.is_empty());
         // codice sconosciuto: articolo nuovo con il codice già scritto, pronto per la descrizione
-        b.run("click", "Cerca codice, descrizione, barcode");
+        b.run("click", "Codice, descrizione, barcode");
         b.run("scan", "96385074");
         assert_eq!((b.panel().id, b.panel().barcode.as_str()), (0, "96385074"));
         b.run("type", "Cacciavite");
         assert_eq!(b.panel().description, "Cacciavite");
         // una parola scritta a mano che trova un solo articolo lo apre
         b.st = State::default();
-        b.run("click", "Cerca codice, descrizione, barcode");
+        b.run("click", "Codice, descrizione, barcode");
         b.run("scan", "Sedia");
         assert_eq!(b.panel().code, "SED01");
         // una parola scritta male non crea un articolo
         b.st = State::default();
-        b.run("click", "Cerca codice, descrizione, barcode");
+        b.run("click", "Codice, descrizione, barcode");
         b.run("scan", "Sediaa");
         assert!(b.st.panel.is_none() && b.st.search == "Sediaa");
+    }
+}
+
+#[cfg(test)]
+mod tests_scheda {
+    use super::*;
+    use crate::ui::headless::Headless;
+    use crate::ui::{Msgs, Nav};
+    use openfatt_core::dec;
+
+    struct Bench {
+        store: openfatt_store::Store,
+        ui: Headless,
+        msgs: Msgs,
+        nav: Vec<Nav>,
+        st: State,
+    }
+
+    impl Bench {
+        fn new() -> Self {
+            let store = openfatt_store::Store::open_in_memory().unwrap();
+            crate::demo::populate(&store).unwrap();
+            Bench { store, ui: Headless::new(), msgs: Msgs::default(), nav: Vec::new(), st: State::default() }
+        }
+        fn run(&mut self, act: impl FnOnce(&mut Headless, &mut dyn FnMut(&egui::Context))) {
+            let (store, msgs, nav, st) = (&self.store, &mut self.msgs, &mut self.nav, &mut self.st);
+            let mut draw = |x: &egui::Context| {
+                egui::CentralPanel::default().show(x, |ui| show(ui, &mut Ctx { store, msgs: &mut *msgs, nav: &mut *nav }, &mut *st));
+            };
+            act(&mut self.ui, &mut draw);
+        }
+        fn settle(&mut self) {
+            self.run(|x, d| x.settle(d));
+        }
+        fn click(&mut self, what: &str) {
+            self.run(|x, d| {
+                x.click(what, d);
+                x.settle(d);
+            });
+        }
+        fn select(&mut self, code: &str) -> i64 {
+            let id = self.store.product_by_code(code).unwrap().unwrap().id;
+            self.st.selected = Some(id);
+            self.st.grid.select_only(id);
+            self.settle();
+            id
+        }
+        fn change(&mut self, f: impl FnOnce(&mut Product)) {
+            f(self.st.panel.as_mut().unwrap());
+            self.st.panel_dirty = true;
+        }
+        fn article(&self, id: i64) -> Product {
+            self.store.product(id).unwrap().unwrap()
+        }
+        fn errors(&self) -> Vec<String> {
+            self.msgs.list.iter().filter(|m| m.kind != crate::ui::MsgKind::Ok).map(|m| m.text.clone()).collect()
+        }
+    }
+
+    /// La scheda completa aperta con modifiche in sospeso nella scheda a destra: prima, salvando,
+    /// le due copie dello stesso articolo si contendevano la modifica («modificato altrove»), e
+    /// un articolo nuovo completato nella finestra restava anche nella scheda, pronto per essere
+    /// creato una seconda volta.
+    #[test]
+    fn scheda_completa_e_scheda_a_destra() {
+        let mut b = Bench::new();
+        let id = b.select("SED01");
+        b.change(|p| p.price = dec!(155));
+        b.settle();
+        b.click("Scheda...");
+        assert_eq!(b.article(id).price, dec!(155), "quello scritto nella scheda è già salvo");
+        assert_eq!(b.st.editing.as_ref().unwrap().price, dec!(155));
+        b.st.editing.as_mut().unwrap().location = "Scaffale 4".into();
+        b.click("\u{E248}  Salva");
+        let p = b.article(id);
+        assert_eq!((p.price, p.location.as_str()), (dec!(155), "Scaffale 4"));
+        assert_eq!(b.st.panel.as_ref().unwrap().location, "Scaffale 4", "la scheda si è riletta");
+        b.change(|p| p.min_stock = dec!(3));
+        assert!(b.st.leave(&mut Ctx { store: &b.store, msgs: &mut b.msgs, nav: &mut b.nav }));
+        assert_eq!(b.article(id).min_stock, dec!(3));
+        assert!(b.errors().is_empty(), "{:?}", b.errors());
+
+        // articolo nuovo cominciato nella scheda, con un prezzo di listino, e completato nella finestra
+        let list = b.store.price_lists().unwrap().into_iter().find(|l| l.name == "Rivenditori").unwrap();
+        let before = b.store.products("", true).unwrap().len();
+        b.st = with_new_article(&b.store, "");
+        b.settle();
+        b.change(|p| {
+            p.description = "Panca in rovere".into();
+            p.price = dec!(200);
+        });
+        let r = b.st.panel_rows.iter_mut().find(|r| r.list.id == list.id).unwrap();
+        (r.net, r.overridden, r.dirty) = (Some(dec!(170)), true, true);
+        b.st.panel_tab = 4;
+        b.settle();
+        b.click("Gestisci i fornitori...");
+        assert_eq!(b.st.editing.as_ref().unwrap().description, "Panca in rovere");
+        b.click("\u{E248}  Salva");
+        let found = b.store.products("Panca in rovere", true).unwrap();
+        assert_eq!((found.len(), b.store.products("", true).unwrap().len()), (1, before + 1));
+        assert_eq!(b.store.product_list_overrides(found[0].id).unwrap().get(&list.id), Some(&dec!(170)));
+        assert!(!b.st.touched() && b.st.panel.as_ref().is_some_and(|p| p.id == found[0].id), "la scheda è quella dell'articolo creato");
+        assert!(b.errors().is_empty(), "{:?}", b.errors());
+    }
+
+    /// Una copia non prende codice né codici a barre dell'originale; un articolo eliminato non
+    /// resta aperto con le sue modifiche in sospeso.
+    #[test]
+    fn duplica_ed_elimina() {
+        let mut b = Bench::new();
+        let id = b.select("SED01");
+        b.change(|p| p.barcode = "8001234567897".into());
+        b.settle();
+        b.click("Duplica");
+        let c = b.st.editing.clone().unwrap();
+        assert_eq!((c.id, c.code.as_str(), c.barcode.as_str(), c.description == b.article(id).description), (0, "", "", true));
+        assert_eq!(b.article(id).barcode, "8001234567897", "l'originale tiene quello appena letto");
+        b.click("\u{E248}  Salva");
+        assert!(b.errors().is_empty() && b.st.editing.is_none(), "{:?}", b.errors());
+        assert_ne!(b.st.selected, Some(id));
+        // la copia non è mai stata usata: si può eliminare, anche con una modifica a metà
+        let copy = b.st.selected.unwrap();
+        b.change(|p| p.price = dec!(1));
+        b.settle();
+        b.click("  Elimina");
+        b.click("  Conferma");
+        assert!(b.store.product(copy).unwrap().is_none() && b.st.panel.is_none() && b.st.selected.is_none());
+        assert!(b.errors().is_empty(), "{:?}", b.errors());
+    }
+
+    /// La variazione dei prezzi vale per gli articoli che si vedono: prima cambiava anche quelli
+    /// nascosti da un filtro. Tutti insieme o nessuno, con l'arrotondamento scelto.
+    #[test]
+    fn variazione_dei_prezzi() {
+        let mut b = Bench::new();
+        b.settle();
+        let (sedia, lampada) = (b.store.product_by_code("SED01").unwrap().unwrap(), b.store.product_by_code("LAM01").unwrap().unwrap());
+        b.st.grid.filter_by("SED01");
+        b.settle();
+        assert_eq!(b.st.grid.visible_keys(), [sedia.id]);
+        b.click("Altro");
+        b.click("Variazione prezzi...");
+        assert!(b.ui.shows("tutti quelli che si vedono in elenco (1)"));
+        // senza una variazione non c'è niente da applicare
+        b.click("Applica a 1 articolo");
+        assert!(b.st.reprice.is_some() && b.article(sedia.id).price == sedia.price);
+        let r = b.st.reprice.as_mut().unwrap();
+        (r.percent, r.round_to) = (dec!(5), dec!(1));
+        b.settle();
+        b.click("Applica a 1 articolo");
+        b.settle();
+        assert!(b.st.reprice.is_none(), "{:?}", b.errors());
+        // 149 + 5% + 22% = 190,87, arrotondato a 191,00 IVA inclusa
+        assert_eq!(openfatt_core::money::round2(b.article(sedia.id).price * dec!(1.22)), dec!(191.00));
+        assert_eq!(b.article(lampada.id).price, lampada.price, "nascosta dal filtro: non si tocca");
+        assert!(b.msgs.list.iter().any(|m| m.text == "1 prezzo aggiornato"));
+
+        // solo i selezionati: sono quelli di quando si è aperta la finestra, anche se poi si
+        // sceglie altro nell'elenco dietro
+        b.st.grid.filter_by("");
+        b.st.grid.selected = [sedia.id, lampada.id].into();
+        b.settle();
+        b.click("Altro");
+        b.click("Variazione prezzi...");
+        assert!(b.ui.shows("solo i 2 selezionati"));
+        b.st.grid.selected = b.st.grid.visible_keys().iter().copied().filter(|id| ![sedia.id, lampada.id].contains(id)).collect();
+        let others = b.st.grid.selected.len();
+        assert!(others > 2);
+        b.st.reprice.as_mut().unwrap().percent = dec!(10);
+        b.settle();
+        b.click("Applica a 2 articoli");
+        b.settle();
+        assert!(b.msgs.list.iter().any(|m| m.text == "2 prezzi aggiornati"));
+        assert_eq!(b.article(lampada.id).price, openfatt_core::money::round_dp(lampada.price * dec!(1.1), 4));
+        let lampada = b.article(lampada.id);
+
+        // tutti, sul costo; uno che non si può salvare li ferma tutti
+        b.st.grid.selected.clear();
+        b.settle();
+        b.click("Altro");
+        b.click("Variazione prezzi...");
+        let r = b.st.reprice.as_mut().unwrap();
+        (r.percent, r.cost) = (dec!(-10), true);
+        b.settle();
+        let user = openfatt_store::User { username: "capo".into(), admin: true, ..Default::default() };
+        b.store.save_user(&user, Some("una password lunga")).unwrap();
+        b.settle();
+        let n = b.st.grid.visible_keys().len();
+        b.click(&format!("Applica a {} articoli", n));
+        b.settle();
+        assert!(b.st.reprice.as_ref().is_some_and(|r| !r.go) && b.article(sedia.id).cost == sedia.cost, "chi non può scrivere non cambia niente, e la finestra resta");
+        b.store.login("capo", "una password lunga").unwrap();
+        b.settle();
+        b.click(&format!("Applica a {} articoli", n));
+        b.settle();
+        assert!(b.st.reprice.is_none());
+        assert_eq!(b.article(sedia.id).cost, openfatt_core::money::round_dp(sedia.cost * dec!(0.9), 4));
+        assert_eq!(b.article(lampada.id).price, lampada.price);
     }
 }

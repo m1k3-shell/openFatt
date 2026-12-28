@@ -31,8 +31,6 @@ pub struct Period {
     pub quarterly: bool,
 }
 
-const MONTHS: [&str; 12] = ["gennaio", "febbraio", "marzo", "aprile", "maggio", "giugno", "luglio", "agosto", "settembre", "ottobre", "novembre", "dicembre"];
-
 impl Period {
     pub fn new(year: i32, index: u32, p: Periodicity) -> Period {
         Period { year, index, quarterly: p == Periodicity::Quarterly }
@@ -53,7 +51,7 @@ impl Period {
         if self.quarterly {
             format!("{}° trimestre {}", self.index, self.year)
         } else {
-            format!("{} {}", MONTHS[(self.index - 1) as usize], self.year)
+            format!("{} {}", crate::calendar::MONTHS[(self.index - 1) as usize], self.year)
         }
     }
     pub fn prev(self) -> Option<Period> {
@@ -76,8 +74,14 @@ impl Period {
         const Q: [&str; 4] = ["6031", "6032", "6033", "6099"];
         if self.quarterly { Q[(self.index - 1) as usize] } else { M[(self.index - 1) as usize] }
     }
-    /// Scadenza del versamento (senza slittamenti per festivi: si sposta al primo giorno
-    /// lavorativo se cade di sabato o domenica). Il 4° trimestre si versa con la dichiarazione annuale.
+    /// Periodo a cui si riferisce un codice tributo: mesi 6001-6012, trimestri 6031-6033 e
+    /// saldo annuale 6099 (il quarto trimestre di chi liquida ogni trimestre).
+    pub fn from_f24(code: &str, year: i32) -> Option<Period> {
+        let find = |quarterly: bool, n: u32| (1..=n).map(|index| Period { year, index, quarterly }).find(|p| p.f24_code() == code.trim());
+        find(false, 12).or_else(|| find(true, 4))
+    }
+    /// Scadenza del versamento, spostata al primo giorno lavorativo se cade di sabato o in un
+    /// festivo e al 20 in agosto. Il 4° trimestre si versa con la dichiarazione annuale.
     pub fn payment_due(self) -> NaiveDate {
         let d = if self.quarterly {
             match self.index {
@@ -92,7 +96,7 @@ impl Period {
             NaiveDate::from_ymd_opt(self.year, self.index + 1, 16)
         }
         .unwrap();
-        weekday_forward(d)
+        crate::calendar::payment_day(d)
     }
     /// Scadenza della Comunicazione del trimestre a cui appartiene il periodo.
     pub fn lipe_due(self) -> NaiveDate {
@@ -104,15 +108,8 @@ impl Period {
             _ => NaiveDate::from_ymd_opt(self.year + 1, 3, 1).map(|d| d.pred_opt().unwrap()),
         }
         .unwrap();
-        weekday_forward(d)
+        crate::calendar::working_day(d)
     }
-}
-
-fn weekday_forward(mut d: NaiveDate) -> NaiveDate {
-    while matches!(d.weekday(), chrono::Weekday::Sat | chrono::Weekday::Sun) {
-        d = d.succ_opt().unwrap();
-    }
-    d
 }
 
 /// Soglia sotto la quale il debito non si versa e passa al periodo successivo:
@@ -152,7 +149,7 @@ impl RateAmount {
     pub fn label(&self) -> String {
         match &self.natura {
             Some(n) => n.clone(),
-            None => format!("{}%", self.rate.normalize()),
+            None => format!("{}%", crate::money::fmt_it_trim(self.rate, 0, 2)),
         }
     }
 }
@@ -163,6 +160,8 @@ pub struct RegisterRow {
     /// Data di registrazione (vendite: data del documento; acquisti: data di ricezione).
     pub date: NaiveDate,
     pub doc_date: NaiveDate,
+    /// Acquisti: la data di registrazione è stata scelta a mano.
+    pub chosen_date: bool,
     /// Numero (vendite) o protocollo (acquisti).
     pub number: String,
     /// Numero del fornitore (acquisti).
@@ -177,9 +176,19 @@ pub struct RegisterRow {
     /// Autofattura per integrazione (reverse charge): l'IVA è anche detratta. Nel registro
     /// acquisti compare come copia, esclusa dai totali (è già conteggiata dalle vendite).
     pub reverse_charge: bool,
+    /// Autofattura per integrazione: le fatture d'acquisto registrate che integra. Il loro
+    /// imponibile è già fra gli acquisti e non si conta una seconda volta.
+    pub integrates: Vec<i64>,
+    /// Fattura differita dei primi giorni del mese per consegne del mese prima: l'ultima
+    /// consegna. L'imposta va nella liquidazione di quel mese (art. 23, comma 1).
+    pub delivered: Option<NaiveDate>,
 }
 
 impl RegisterRow {
+    /// Giorno che decide il periodo di liquidazione.
+    pub fn period_day(&self) -> NaiveDate {
+        self.delivered.unwrap_or(self.date)
+    }
     pub fn taxable(&self) -> Decimal {
         self.rates.iter().map(|r| r.taxable).sum()
     }
@@ -250,19 +259,26 @@ pub struct PeriodTotals {
 impl PeriodTotals {
     pub fn compute(sales: &[RegisterRow], purchases: &[RegisterRow], retail: &[RetailRow], deferred: &[DeferredRow]) -> PeriodTotals {
         let mut t = PeriodTotals::default();
+        // le somme escluse dalla base imponibile (art. 15: anticipazioni, bollo riaddebitato)
+        // non sono operazioni e non vanno in VP2 e VP3
+        let excluded = |a: &RateAmount| a.natura.as_deref() == Some("N1");
         for r in sales {
             if r.reverse_charge {
                 // integrazione della fattura del fornitore (reverse charge): l'imponibile è un
                 // acquisto (VP3), l'imposta è sia esigibile (VP4) sia detratta (VP5)
                 for a in &r.rates {
-                    t.purchases_taxable += a.taxable;
+                    if r.integrates.is_empty() && !excluded(a) {
+                        t.purchases_taxable += a.taxable;
+                    }
                     t.vat_due += a.tax;
                     t.vat_deducted += a.tax;
                 }
                 continue;
             }
             for a in &r.rates {
-                t.sales_taxable += a.taxable;
+                if !excluded(a) {
+                    t.sales_taxable += a.taxable;
+                }
                 match a.liability.as_str() {
                     "S" => t.split_payment += a.tax,
                     "D" => t.deferred_pending += a.tax,
@@ -272,7 +288,9 @@ impl PeriodTotals {
         }
         for r in purchases.iter().filter(|r| !r.reverse_charge) {
             for a in &r.rates {
-                t.purchases_taxable += a.taxable;
+                if !excluded(a) {
+                    t.purchases_taxable += a.taxable;
+                }
                 if a.liability == "D" {
                     continue;
                 }
@@ -280,8 +298,10 @@ impl PeriodTotals {
             }
         }
         for d in retail {
-            for (_, taxable, tax) in &d.rates {
-                t.sales_taxable += *taxable;
+            for (label, taxable, tax) in &d.rates {
+                if label != "N1" {
+                    t.sales_taxable += *taxable;
+                }
                 t.vat_due += *tax;
             }
         }
@@ -370,29 +390,35 @@ pub fn liquidate(period: Period, totals: PeriodTotals, inputs: PeriodInputs, pre
     }
     l.annual = annual;
     // il debito sotto soglia si riporta solo se il periodo successivo può riceverlo
-    let next_accepts = match (period.quarterly, period.index) {
-        (true, 3) => false,
-        (true, 4) => false,
-        (false, 11) | (false, 12) => false,
-        _ => true,
-    };
+    let next_accepts = !matches!((period.quarterly, period.index), (true, 3 | 4) | (false, 11 | 12));
     l.pay_now = !annual && l.to_pay > Decimal::ZERO && (l.to_pay > threshold || !next_accepts);
     l
 }
 
 impl Liquidation {
+    /// Saldo annuale di chi liquida ogni trimestre: il debito del quarto trimestre con gli
+    /// interessi dell'1% (codice 6099, rigo VL36). Zero se non supera 10,33 euro: non si versa.
+    pub fn annual_balance(&self) -> Decimal {
+        let amount = self.to_pay + round2(self.to_pay / Decimal::ONE_HUNDRED);
+        if self.annual && amount > Decimal::new(1033, 2) { amount } else { Decimal::ZERO }
+    }
+
     /// Descrizione del risultato per l'utente.
     pub fn outcome(&self, period: Period) -> String {
         if self.annual {
             if self.to_pay > Decimal::ZERO {
-                return format!("€ {} da versare con il saldo della dichiarazione annuale (codice 6099), con gli interessi dell'1%", fmt_eur(self.to_pay));
+                let amount = self.annual_balance();
+                if amount.is_zero() {
+                    return format!("€ {} non si versano (non superiori a 10,33 €)", fmt_eur(self.to_pay));
+                }
+                return format!("€ {} da versare con il saldo della dichiarazione annuale entro il {} (codice 6099): € {} più gli interessi dell'1%", fmt_eur(amount), period.payment_due().format("%d/%m/%Y"), fmt_eur(self.to_pay));
             }
             return format!("Credito di € {} da riportare nella dichiarazione annuale", fmt_eur(self.credit));
         }
         if self.pay_now {
             format!("€ {} da versare entro il {} con F24, codice tributo {}", fmt_eur(self.to_pay), period.payment_due().format("%d/%m/%Y"), period.f24_code())
         } else if self.to_pay > Decimal::ZERO {
-            format!("€ {} non si versano (non superiori a {} €): passano al periodo successivo", fmt_eur(self.to_pay), payment_threshold(period.year).normalize())
+            format!("€ {} non si versano (non superiori a {} €): passano al periodo successivo", fmt_eur(self.to_pay), crate::money::fmt_it_trim(payment_threshold(period.year), 0, 2))
         } else if self.credit > Decimal::ZERO {
             format!("Credito di € {} da riportare nel periodo successivo", fmt_eur(self.credit))
         } else {
@@ -591,6 +617,32 @@ mod tests {
         assert_eq!(t.deferred_pending, dec!(44));
         assert_eq!(t.vat_deducted, dec!(154)); // 88 + 66 integrazione
         assert_eq!(t.purchases_taxable, dec!(700));
+        // la fattura del fornitore in reverse charge è registrata: l'imponibile si conta una
+        // volta, l'imposta dell'integrazione resta a debito e a credito
+        let nat = |n: &str, t: Decimal| RateAmount { natura: Some(n.into()), taxable: t, ..Default::default() };
+        let mut sales = sales;
+        sales[4].integrates = vec![7];
+        let mut purchases = purchases;
+        purchases.push(RegisterRow { document_id: 7, date: d, rates: vec![nat("N6.3", dec!(300))], ..Default::default() });
+        let u = PeriodTotals::compute(&sales, &purchases, &retail, &deferred);
+        assert_eq!((u.purchases_taxable, u.vat_due, u.vat_deducted), (t.purchases_taxable, t.vat_due, t.vat_deducted));
+        // le somme escluse (art. 15) non sono operazioni; esenti e non soggette sì
+        sales.push(RegisterRow { date: d, rates: vec![nat("N1", dec!(2)), nat("N4", dec!(50))], ..Default::default() });
+        purchases.push(RegisterRow { date: d, rates: vec![nat("N1", dec!(30)), nat("N2.2", dec!(60))], ..Default::default() });
+        let w = PeriodTotals::compute(&sales, &purchases, &retail, &deferred);
+        assert_eq!((w.sales_taxable, w.purchases_taxable), (t.sales_taxable + dec!(50), t.purchases_taxable + dec!(60)));
+    }
+
+    #[test]
+    fn periodo_dal_codice_tributo() {
+        for p in [Periodicity::Monthly, Periodicity::Quarterly] {
+            for i in 1..=Period::new(2027, 1, p).count() {
+                let x = Period::new(2027, i, p);
+                assert_eq!(Period::from_f24(x.f24_code(), 2027), Some(x));
+            }
+        }
+        assert_eq!(Period::from_f24("1040", 2027), None);
+        assert_eq!(Period::from_f24("6013", 2027), None); // acconto: non chiude un periodo
     }
 
     #[test]
@@ -622,6 +674,10 @@ mod tests {
         let q4 = &y[3].1;
         assert!(q4.annual && q4.interest.is_zero() && !q4.pay_now);
         assert_eq!(q4.to_pay, dec!(300)); // 600 - 300 di acconto
+        assert_eq!(q4.annual_balance(), dec!(303.00)); // con l'1% del saldo annuale
+        assert!(q4.outcome(y[3].0).contains("303,00") && q4.outcome(y[3].0).contains("6099"));
+        let small = liquidate(y[3].0, tot(dec!(10), dec!(0)), PeriodInputs::default(), None);
+        assert_eq!((small.to_pay, small.annual_balance()), (dec!(10), dec!(0)));
     }
 
     fn sample_xml(quarterly: bool, cf: &str) -> String {
