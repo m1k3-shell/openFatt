@@ -10,7 +10,7 @@ const HEART: Color32 = Color32::from_rgb(0xd9, 0x3f, 0x5c);
 /// pagina delle donazioni).
 pub fn show(ctx: &egui::Context) -> bool {
     let mut close = false;
-    theme::window("Sostieni openFatt").id(egui::Id::new("invito_donazione")).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+    theme::window("Sostieni openFatt").id(egui::Id::new("invito_donazione")).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
         ui.set_max_width(470.0);
         ui.horizontal(|ui| {
             ui.label(RichText::new(icon::HEART).size(24.0).color(HEART));
@@ -24,7 +24,7 @@ pub fn show(ctx: &egui::Context) -> bool {
         ui.label("Se openFatt ti fa risparmiare tempo (e il costo di un gestionale a pagamento), considera una piccola donazione: anche solo il prezzo di un caffè aiuta a continuarne lo sviluppo e a migliorarlo per tutti.");
         ui.add_space(8.0);
         ui.label(RichText::new("Ogni contributo, anche piccolo, fa davvero la differenza. Grazie di cuore!").strong());
-        ui.add_space(14.0);
+        ui.add_space(9.0);
         ui.horizontal_wrapped(|ui| {
             if theme::primary(ui, icon::HEART, "Fai una piccola donazione su Ko-fi").on_hover_text(crate::services::KOFI_URL).clicked() {
                 crate::services::open_kofi();

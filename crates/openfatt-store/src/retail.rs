@@ -27,11 +27,43 @@ pub struct RetailDay {
     pub invoiced: Decimal,
 }
 
+/// Riepilogo dei corrispettivi in CSV: una riga per giorno e aliquota.
+pub fn retail_csv(days: &[RetailDay]) -> String {
+    use crate::accounting::{csv_cell, num2};
+    let mut out = String::from("Data;Vendite;Totale;Contanti;Elettronico;Altro;Aliquota;Imponibile;Imposta;Lordo\r\n");
+    let none = (String::new(), Decimal::ZERO, Decimal::ZERO, Decimal::ZERO);
+    for d in days {
+        let date = d.date.map(|x| x.format("%d/%m/%Y").to_string()).unwrap_or_default();
+        // un giorno di sole vendite poi fatturate non ha imposta, ma l'incasso c'è stato
+        for (rate, taxable, tax, gross) in if d.by_rate.is_empty() { std::slice::from_ref(&none) } else { &d.by_rate[..] } {
+            let row = [date.clone(), d.count.to_string(), num2(d.gross), num2(d.cash), num2(d.electronic), num2(d.other), csv_cell(rate), num2(*taxable), num2(*tax), num2(*gross)];
+            out.push_str(&row.join(";"));
+            out.push_str("\r\n");
+        }
+    }
+    out
+}
+
+/// Carta letta al banco con una vendita: punti da accreditare o credito del buono speso
+/// (negativo; positivo in un reso).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CardUse {
+    pub card_id: i64,
+    pub points: Decimal,
+    pub credit: Decimal,
+}
+
 impl Store {
     /// Registra una vendita al banco: numero progressivo, scarico di magazzino e incassi in
     /// prima nota, in un'unica transazione. Il documento commerciale va poi emesso dal
     /// registratore (`set_retail_outcome`).
     pub fn record_retail_sale(&self, doc: &Document, cash_account: &str, electronic_account: &str) -> Result<Document> {
+        self.record_retail_sale_with_card(doc, cash_account, electronic_account, None)
+    }
+
+    /// Come `record_retail_sale`, con la carta fedeltà o il buono regalo del cliente: se il
+    /// buono è scaduto o non basta non si registra nemmeno la vendita.
+    pub fn record_retail_sale_with_card(&self, doc: &Document, cash_account: &str, electronic_account: &str, card: Option<CardUse>) -> Result<Document> {
         let _g = self.need(crate::Area::Counter)?;
         let mut doc = doc.clone();
         doc.kind = DocKind::RetailSale;
@@ -59,8 +91,16 @@ impl Store {
         doc.year = doc.date.year();
         doc.number = Some(self.next_number(DocKind::RetailSale, &doc.series, doc.year)?);
         let saved = self.save_document(&doc)?;
+        let voucher = card.filter(|c| !c.credit.is_zero());
+        if let Some(c) = card.filter(|c| !c.credit.is_zero() || !c.points.is_zero()) {
+            self.add_card_move(c.card_id, saved.date, c.points, c.credit, Some(saved.id), &format!("{} {}", if totals.total < Decimal::ZERO { "Reso" } else { "Vendita" }, saved.number_label()))?;
+        }
         for p in &info.payments {
             if p.amount.is_zero() || p.method == RetailPayMethod::NotCollected {
+                continue;
+            }
+            // il buono è già stato incassato quando è stato venduto
+            if voucher.is_some() && p.method == RetailPayMethod::Ticket {
                 continue;
             }
             let account = match p.method {
@@ -80,7 +120,7 @@ impl Store {
                 ..Default::default()
             })?;
         }
-        self.audit("retail", saved.id, "sale", &format!("{} {}", saved.number_label(), totals.total))?;
+        self.audit("retail", saved.id, "sale", &format!("n. {}: {}", saved.number_label(), crate::euro(totals.total)))?;
         tx.commit()?;
         self.document(saved.id)
     }
@@ -101,15 +141,39 @@ impl Store {
         r.z_number = z.trim().to_string();
         r.receipt_number = number.trim().to_string();
         r.rt_message = message.to_string();
+        r.rt_uncertain = false;
         doc.retail = Some(r);
+        self.write_retail(&doc)?;
+        self.audit("retail", id, "rt", &[status.label().to_string(), if number.trim().is_empty() { String::new() } else { format!("n. {}-{}", z.trim(), number.trim()) }, message.trim().to_string()].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(", "))?;
+        self.document(id)
+    }
+
+    /// Vendita mandata al registratore di cui non si conosce (ancora) l'esito. Si annota prima
+    /// dell'invio: se il programma o il computer si fermano a metà, alla riapertura la vendita
+    /// risulta da controllare e non semplicemente da emettere, e non esce due volte.
+    pub fn set_retail_unconfirmed(&self, id: i64, message: &str) -> Result<()> {
+        let _g = self.need(crate::Area::Counter)?;
+        let mut doc = self.document(id)?;
+        let mut r = doc.retail.clone().unwrap_or_default();
+        if doc.kind != DocKind::RetailSale || matches!(r.rt_status, RtStatus::Printed | RtStatus::Manual) {
+            return Err(StoreError::Invalid("Il documento commerciale risulta già emesso".into()));
+        }
+        r.rt_uncertain = true;
+        r.rt_message = message.to_string();
+        doc.retail = Some(r);
+        self.write_retail(&doc)?;
+        self.audit("retail", id, "rt", &format!("esito incerto: {}", message))?;
+        Ok(())
+    }
+
+    fn write_retail(&self, doc: &Document) -> Result<()> {
         // aggiornamento diretto: i dati fiscali della vendita non cambiano
         let mut stored = doc.clone();
         stored.due_dates.clear();
         let data = serde_json::to_string(&stored)?;
         let reference = doc.retail.as_ref().map(|r| r.reference()).unwrap_or_default();
-        self.conn().execute("UPDATE documents SET data = ?1, external_number = ?2, version = version + 1 WHERE id = ?3", rusqlite::params![data, reference, id])?;
-        self.audit("retail", id, "rt", &format!("{:?} {}-{} {}", status, z, number, message))?;
-        self.document(id)
+        self.conn().execute("UPDATE documents SET data = ?1, external_number = ?2, version = version + 1 WHERE id = ?3", rusqlite::params![data, reference, doc.id])?;
+        Ok(())
     }
 
     /// Annulla una vendita il cui documento commerciale non è stato emesso.
@@ -121,10 +185,15 @@ impl Store {
                 return Err(StoreError::Invalid("Documento commerciale già emesso: per stornarlo registrare un reso sul registratore".into()));
             }
         }
-        let tx = self.begin()?;
-        self.conn().execute("DELETE FROM cash_entries WHERE document_id = ?1 AND category = 'Corrispettivi'", [id])?;
         self.cancel_document(id)?;
-        tx.commit()?;
+        Ok(())
+    }
+
+    /// Toglie dalla cassa l'incasso di una vendita annullata o eliminata; il credito del buono
+    /// torna sulla carta e i punti si tolgono.
+    pub(crate) fn clear_retail_effects(&self, id: i64) -> Result<()> {
+        self.conn().execute("DELETE FROM cash_entries WHERE document_id = ?1 AND category = 'Corrispettivi'", [id])?;
+        self.conn().execute("DELETE FROM card_moves WHERE document_id = ?1", [id])?;
         Ok(())
     }
 
@@ -135,9 +204,16 @@ impl Store {
 
     /// Corrispettivi giornalieri per aliquota nel periodo (vendite non annullate).
     pub fn retail_summary(&self, from: NaiveDate, to: NaiveDate) -> Result<Vec<RetailDay>> {
-        let mut days: BTreeMap<NaiveDate, (RetailDay, BTreeMap<String, (Decimal, Decimal, Decimal)>)> = BTreeMap::new();
+        // natura (vuota se c'è l'aliquota) e aliquota → imponibile, imposta, lordo
+        type ByRate = BTreeMap<(String, Decimal), (Decimal, Decimal, Decimal)>;
+        let mut days: BTreeMap<NaiveDate, (RetailDay, ByRate)> = BTreeMap::new();
+        let sales = self.retail_sales(from, to)?;
+        if sales.is_empty() {
+            // chi non vende al banco non rilegge tutte le fatture del periodo
+            return Ok(Vec::new());
+        }
         let invoiced = self.invoiced_receipts_between(from, to)?;
-        for d in self.retail_sales(from, to)? {
+        for d in sales {
             if d.status == DocStatus::Cancelled {
                 continue;
             }
@@ -172,11 +248,8 @@ impl Store {
                 }
             }
             for row in &t.vat_rows {
-                let key = match &row.natura {
-                    Some(n) => n.clone(),
-                    None => format!("{}%", row.rate.normalize()),
-                };
-                let e = rates.entry(key).or_default();
+                // prima le aliquote, dalla più bassa, poi le nature
+                let e = rates.entry((row.natura.clone().unwrap_or_default(), row.rate)).or_default();
                 e.0 += row.taxable;
                 e.1 += row.tax;
                 e.2 += row.taxable + row.tax;
@@ -186,7 +259,8 @@ impl Store {
             .into_values()
             .rev()
             .map(|(mut d, rates)| {
-                d.by_rate = rates.into_iter().map(|(k, (a, b, c))| (k, a, b, c)).collect();
+                let name = |natura: String, rate| if natura.is_empty() { format!("{}%", openfatt_core::money::fmt_it_trim(rate, 0, 2)) } else { natura };
+                d.by_rate = rates.into_iter().map(|((n, r), (a, b, c))| (name(n, r), a, b, c)).collect();
                 d
             })
             .collect())
@@ -212,6 +286,23 @@ mod tests {
         d.lines.push(DocLine { product_id: Some(p.id), code: p.code.clone(), description: p.description.clone(), qty, unit_price: gross, vat: v.clone(), ..Default::default() });
         d.retail = Some(RetailInfo { payments, ..Default::default() });
         d
+    }
+
+    /// Il riepilogo in CSV: importi con la virgola, aliquote dalla più bassa, e i giorni in cui
+    /// tutto è stato poi fatturato, che non hanno imposta ma hanno l'incasso.
+    #[test]
+    fn riepilogo_in_csv() {
+        let (s, p, v) = store_with_product();
+        let four = s.vat_codes().unwrap().into_iter().find(|v| v.code == "4").map(|v| VatRef::from_code(&v)).unwrap();
+        let pay = |amount| vec![RetailPayment { method: RetailPayMethod::Cash, amount }];
+        let mut d = sale(&p, &v, dec!(1), dec!(1220), pay(dec!(1324)));
+        d.lines.push(DocLine { description: "Pane".into(), qty: dec!(1), unit_price: dec!(104), vat: four, ..Default::default() });
+        let first = s.record_retail_sale(&d, "Cassa", "Banca").unwrap();
+        let day = first.date.format("%d/%m/%Y").to_string();
+        let csv = retail_csv(&s.retail_summary(first.date, first.date).unwrap());
+        assert_eq!(csv, format!("Data;Vendite;Totale;Contanti;Elettronico;Altro;Aliquota;Imponibile;Imposta;Lordo\r\n{0};1;1324,00;1324,00;0,00;0,00;4%;100,00;4,00;104,00\r\n{0};1;1324,00;1324,00;0,00;0,00;22%;1000,00;220,00;1220,00\r\n", day));
+        let invoiced = RetailDay { date: Some(first.date), count: 1, cash: dec!(12.5), invoiced: dec!(12.5), ..Default::default() };
+        assert_eq!(retail_csv(&[invoiced]).lines().nth(1).unwrap(), format!("{};1;0,00;12,50;0,00;0,00;;0,00;0,00;0,00", day));
     }
 
     #[test]
@@ -275,6 +366,52 @@ mod tests {
         assert_eq!(s.stock_of(p.id).unwrap(), dec!(50));
         assert!(s.cash_entries(None, None, Some("Cassa")).unwrap().is_empty());
         assert!(s.retail_summary(saved.date, saved.date).unwrap().is_empty());
+    }
+
+    #[test]
+    fn buono_regalo_speso_insieme_alla_vendita() {
+        use crate::{Card, CardKind};
+        let (s, p, v) = store_with_product();
+        let today = chrono::Local::now().date_naive();
+        let g = s.save_card(&Card { kind: CardKind::Gift, active: true, ..Default::default() }).unwrap();
+        s.add_card_move(g.id, today, dec!(0), dec!(20), None, "Emissione").unwrap();
+        let d = sale(&p, &v, dec!(10), dec!(3), vec![RetailPayment { method: RetailPayMethod::Ticket, amount: dec!(20) }, RetailPayment { method: RetailPayMethod::Cash, amount: dec!(10) }]);
+        let used = |credit| Some(CardUse { card_id: g.id, points: dec!(0), credit });
+        // credito insufficiente: non resta nemmeno la vendita, né lo scarico, né l'incasso
+        assert!(s.record_retail_sale_with_card(&d, "Cassa", "Banca", used(dec!(-25))).is_err());
+        assert!(s.retail_sales(today, today).unwrap().is_empty());
+        assert_eq!(s.stock_of(p.id).unwrap(), dec!(50));
+        assert!(s.cash_entries(None, None, None).unwrap().is_empty());
+        let saved = s.record_retail_sale_with_card(&d, "Cassa", "Banca", used(dec!(-20))).unwrap();
+        assert_eq!(s.card_balance(g.id).unwrap().1, dec!(0));
+        // in cassa entrano solo i contanti: il buono si era incassato quando è stato venduto
+        let cash: Decimal = s.cash_entries(None, None, None).unwrap().iter().map(|e| e.amount).sum();
+        assert_eq!(cash, dec!(10));
+        // annullando la vendita il credito torna sul buono
+        s.cancel_retail_sale(saved.id).unwrap();
+        assert_eq!(s.card_balance(g.id).unwrap().1, dec!(20));
+        // buono scaduto: la vendita non si registra
+        s.save_card(&Card { expiry: Some(today - chrono::Duration::days(1)), ..g.clone() }).unwrap();
+        assert!(s.record_retail_sale_with_card(&d, "Cassa", "Banca", used(dec!(-20))).is_err());
+        assert_eq!(s.stock_of(p.id).unwrap(), dec!(50));
+    }
+
+    #[test]
+    fn esito_incerto_e_kit_al_banco() {
+        let (s, p, v) = store_with_product();
+        let kit = s.save_product(&Product { code: "CESTO".into(), description: "Cesto".into(), kind: ProductKind::Kit, manage_stock: false, price: dec!(10), vat_id: v.vat_id, components: vec![Component { product_id: p.id, qty: dec!(3), note: String::new() }], ..Default::default() }).unwrap();
+        let d = sale(&kit, &v, dec!(2), dec!(10), vec![RetailPayment { method: RetailPayMethod::Cash, amount: dec!(20) }]);
+        let saved = s.record_retail_sale(&d, "Cassa", "Banca").unwrap();
+        // una riga sola sullo scontrino, ma i pezzi del gruppo escono dal magazzino
+        assert_eq!(s.stock_of(p.id).unwrap(), dec!(44));
+        s.set_retail_unconfirmed(saved.id, "nessuna risposta").unwrap();
+        let info = s.document(saved.id).unwrap().retail.unwrap();
+        assert_eq!((info.unconfirmed(), info.rt_message.as_str()), (true, "nessuna risposta"));
+        // resta fra gli scontrini da sistemare
+        assert_eq!(s.retail_summary(saved.date, saved.date).unwrap()[0].pending_rt, 1);
+        s.set_retail_outcome(saved.id, RtStatus::Manual, "99MEX1", "12", "34", "").unwrap();
+        assert!(!s.document(saved.id).unwrap().retail.unwrap().unconfirmed());
+        assert!(s.set_retail_unconfirmed(saved.id, "x").is_err(), "un documento emesso non torna in dubbio");
     }
 
     #[test]
@@ -342,6 +479,7 @@ impl Store {
         inv.party_id = Some(party.id);
         inv.party = party.clone();
         inv.prices_include_vat = r.prices_include_vat;
+        inv.exact_gross = r.exact_gross;
         inv.discount = r.discount.clone();
         inv.warehouse = r.warehouse.clone();
         inv.lines = r.lines.iter().map(crate::copy_line).collect();

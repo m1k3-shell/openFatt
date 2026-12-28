@@ -8,7 +8,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::writer::{wrap, Align, Image, Pdf};
+use crate::writer::{fit, text_width, wrap, Align, Image, Pdf};
 use crate::{PrintDoc, PrintLine};
 
 /// Punti tipografici per millimetro.
@@ -295,18 +295,36 @@ fn align_of(a: u8) -> Align {
     }
 }
 
-/// Scrive righe di testo nel riquadro, tagliando quelle che non ci stanno.
+/// Sotto questo corpo un testo non si legge: piuttosto si accorcia con i puntini.
+const MIN_SIZE: f32 = 4.5;
+
+/// Il corpo più grande, a partire da quello del modello, con cui il contenuto sta al suo posto.
+fn shrink(size: f32, fits: impl Fn(f32) -> bool) -> f32 {
+    let mut size = size.max(4.0);
+    while size > MIN_SIZE && !fits(size) {
+        size = (size - 0.25).max(MIN_SIZE);
+    }
+    size
+}
+
+fn room(h: f32, line: f32) -> usize {
+    ((h / line).floor() as usize).max(1)
+}
+
+/// Scrive righe di testo nel riquadro. Se non ci stanno si rimpiccioliscono; una parola o un
+/// importo non si spezza su due righe.
 fn block(pdf: &mut Pdf, l: &FreeLayout, f: &FreeField, lines: &[String]) {
-    let size = f.size.max(4.0);
-    let lh = size * 1.25;
-    let x0 = mm(f.x + l.offset_x);
-    let y0 = mm(f.y + l.offset_y);
-    let w = mm(f.w);
-    let max_lines = ((mm(f.h) / lh).floor() as usize).max(1);
-    let mut out: Vec<String> = Vec::new();
-    for line in lines {
-        for part in wrap(line, w, size, f.bold) {
-            out.push(part);
+    let (x0, y0) = (mm(f.x + l.offset_x), mm(f.y + l.offset_y));
+    let (w, h) = (mm(f.w), mm(f.h));
+    let split = |size: f32| lines.iter().flat_map(|t| wrap(t, w, size, f.bold)).collect::<Vec<String>>();
+    let whole = |size: f32| lines.iter().flat_map(|t| t.split_whitespace()).all(|t| text_width(t, size, f.bold) <= w);
+    let size = shrink(f.size, |s| whole(s) && split(s).len() <= room(h, s * 1.25));
+    let mut out = split(size);
+    let max = room(h, size * 1.25);
+    if out.len() > max {
+        out.truncate(max);
+        if let Some(t) = out.last_mut() {
+            *t = fit(&format!("{} …", t), w, size, f.bold);
         }
     }
     let x = match f.align {
@@ -314,23 +332,30 @@ fn block(pdf: &mut Pdf, l: &FreeLayout, f: &FreeField, lines: &[String]) {
         2 => x0 + w,
         _ => x0,
     };
-    for (i, t) in out.iter().take(max_lines).enumerate() {
-        pdf.text(x, y0 + size + i as f32 * lh, size, f.bold, t, align_of(f.align));
+    for (i, t) in out.iter().enumerate() {
+        pdf.text(x, y0 + size + i as f32 * size * 1.25, size, f.bold, t, align_of(f.align));
     }
 }
 
 /// Coppie etichetta/valore incolonnate (totali, riepilogo, scadenze).
 fn pairs(pdf: &mut Pdf, l: &FreeLayout, f: &FreeField, rows: &[(String, String, bool)]) {
-    let size = f.size.max(4.0);
-    let lh = size * 1.35;
-    let x0 = mm(f.x + l.offset_x);
-    let y0 = mm(f.y + l.offset_y);
-    let w = mm(f.w);
-    let max_lines = ((mm(f.h) / lh).floor() as usize).max(1);
-    for (i, (a, b, bold)) in rows.iter().take(max_lines).enumerate() {
-        let y = y0 + size + i as f32 * lh;
-        pdf.text(x0, y, size, *bold || f.bold, a, Align::Left);
-        pdf.text(x0 + w, y, size, *bold || f.bold, b, Align::Right);
+    let (x0, y0) = (mm(f.x + l.offset_x), mm(f.y + l.offset_y));
+    let (w, h) = (mm(f.w), mm(f.h));
+    let size = shrink(f.size, |s| rows.len() <= room(h, s * 1.35) && rows.iter().all(|(a, b, bold)| text_width(a, s, *bold || f.bold) + text_width(b, s, *bold || f.bold) + if b.is_empty() { 0.0 } else { 4.0 } <= w));
+    let max = room(h, size * 1.35);
+    // righe di troppo anche così: si dice quante ne mancano
+    let shown = if rows.len() > max { max - 1 } else { rows.len() };
+    for (i, (a, b, bold)) in rows.iter().take(shown).enumerate() {
+        let (y, bold) = (y0 + size + i as f32 * size * 1.35, *bold || f.bold);
+        let left = fit(a, w - if b.is_empty() { 0.0 } else { text_width(b, size, bold) + 4.0 }, size, bold);
+        pdf.text(x0, y, size, bold, &left, Align::Left);
+        pdf.text(x0 + w, y, size, bold, b, Align::Right);
+    }
+    if shown < rows.len() {
+        pdf.text(x0, y0 + size + shown as f32 * size * 1.35, size, f.bold, &match rows.len() - shown {
+            1 => "… un'altra riga".to_string(),
+            n => format!("… altre {} righe", n),
+        }, Align::Left);
     }
 }
 
@@ -413,8 +438,15 @@ pub fn draw(pdf: &mut Pdf, l: &FreeLayout, doc: &PrintDoc, logo: Option<usize>, 
                     continue;
                 }
                 let x = x0 + mm(c.x) + if c.align == 2 { mm(c.w) } else if c.align == 1 { mm(c.w) / 2.0 } else { 0.0 };
-                let text = if c.key == ColKey::Description { v.clone() } else { crate::writer::wrap(v, mm(c.w) + 2.0, size, false).first().cloned().unwrap_or_default() };
-                pdf.text(x, y + size, size, false, &text, align_of(c.align));
+                if c.key == ColKey::Description {
+                    pdf.text(x, y + size, size, false, v, align_of(c.align));
+                    continue;
+                }
+                // un importo si rimpicciolisce ma non si taglia mai
+                let width = mm(c.w) + 2.0;
+                let small = shrink(size, |s| text_width(v, s, false) <= width);
+                let text = if matches!(c.key, ColKey::Code | ColKey::Unit) { fit(v, width, small, false) } else { v.clone() };
+                pdf.text(x, y + size, small, false, &text, align_of(c.align));
             }
             y += mm(t.row_h);
         }
@@ -565,5 +597,33 @@ mod tests {
         let back: FreeLayout = serde_json::from_str(&js).unwrap();
         assert_eq!(back, l);
         assert!(FreeLayout::standard_a4("x").rows_per_page() > 20);
+    }
+
+    /// Un riquadro stretto non deve far sparire una riga dei totali né le cifre di un importo.
+    #[test]
+    fn riquadri_stretti_senza_perdere_importi() {
+        let text = |l: &FreeLayout, d: &PrintDoc| String::from_utf8_lossy(&render(l, &[d], None)).to_string();
+        let mut l = FreeLayout::standard_a4("Prova");
+        let mut d = sample(2);
+        d.lines[0].total = "12.345.678,90".into();
+        d.lines[0].price = "12.345.678,90".into();
+        d.lines[0].code = "CODICE-FORNITORE-MOLTO-LUNGO-1234567890".into();
+        d.issuer[0] = "Officine Meccaniche Riunite del Trentino Alto Adige S.r.l. unipersonale".into();
+        d.totals = (1..=8).map(|i| (format!("Voce {}", i), format!("{}.000.000,00", i), false)).collect();
+        d.totals.push(("Netto a pagare".into(), "EUR 98.765.432,10".into(), true));
+        d.payments = (1..=6).map(|i| (format!("{:02}/12/2026", i), "Bonifico bancario".into(), format!("{}.111,11", i))).collect();
+        let s = text(&l, &d);
+        assert_eq!(s.matches("(12.345.678,90)").count(), 2, "prezzo e importo interi");
+        for t in ["(Voce 8)", "(8.000.000,00)", "(Netto a pagare)", "(EUR 98.765.432,10)", "(06/12/2026  Bonifico bancario)", "(6.111,11)"] {
+            assert!(s.contains(t), "manca {}", t);
+        }
+        assert!(s.contains("unipersonale"), "la ragione sociale lunga si rimpicciolisce");
+        // un totale da solo in un campo piccolo resta intero
+        l.fields = vec![FreeField { size: 14.0, bold: true, align: 2, ..FreeField::new(FieldKind::Total, 150.0, 250.0, 18.0, 12.0) }];
+        d.totals = vec![("Totale documento".into(), "1.234.567,89".into(), true)];
+        assert!(text(&l, &d).contains("(1.234.567,89)"));
+        // se non ci sta niente da fare, si dice quante righe mancano
+        l.fields = vec![FreeField { size: 8.0, ..FreeField::new(FieldKind::DueDates, 12.0, 252.0, 80.0, 7.0) }];
+        assert!(text(&l, &d).contains("altre 5 righe"), "{}", text(&l, &d).lines().filter(|r| r.contains("Tj")).collect::<Vec<_>>().join("\n"));
     }
 }

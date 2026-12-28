@@ -213,7 +213,7 @@ impl Store {
             r
         }).collect();
         if by != StatBy::Month {
-            out.sort_by(|a, b| b.revenue.cmp(&a.revenue));
+            out.sort_by_key(|r| std::cmp::Reverse(r.revenue));
         }
         Ok(out)
     }
@@ -242,7 +242,7 @@ impl Store {
             .collect();
         let start = NaiveDate::from_ymd_opt(today.year(), today.month(), 1).unwrap();
         for d in dues {
-            let residual = d.residual();
+            let residual = d.residual_eur();
             if residual.is_zero() {
                 continue;
             }
@@ -322,7 +322,7 @@ mod tests {
 /// Restituisce per chiave la classe e la percentuale cumulata.
 pub fn abc_classes(rows: &[StatRow]) -> std::collections::HashMap<String, (char, Decimal)> {
     let mut v: Vec<&StatRow> = rows.iter().collect();
-    v.sort_by(|a, b| b.revenue.cmp(&a.revenue));
+    v.sort_by_key(|r| std::cmp::Reverse(r.revenue));
     let total: Decimal = v.iter().map(|r| r.revenue.max(Decimal::ZERO)).sum();
     let mut out = std::collections::HashMap::new();
     let mut cum = Decimal::ZERO;

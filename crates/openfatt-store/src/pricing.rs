@@ -55,8 +55,10 @@ impl Store {
         }
         let data = serde_json::to_string(&l)?;
         if l.id == 0 {
-            self.conn().execute("INSERT INTO price_lists(name, data) VALUES (?1, ?2)", params![l.name.trim(), data])?;
-            l.id = self.conn().last_insert_rowid();
+            let tx = self.begin()?;
+            l.id = self.new_row_id("price_lists")?;
+            self.conn().execute("INSERT INTO price_lists(id, name, data) VALUES (?1, ?2, ?3)", params![l.id, l.name.trim(), data])?;
+            tx.commit()?;
         } else {
             self.conn().execute("UPDATE price_lists SET name = ?1, data = ?2 WHERE id = ?3", params![l.name.trim(), data, l.id])?;
         }
@@ -68,13 +70,15 @@ impl Store {
         let _g = self.need(crate::Area::Registry)?;
         let used = self.parties(&crate::PartyFilter { include_inactive: true, ..Default::default() })?.iter().filter(|p| p.price_list_id == Some(id)).count();
         if used > 0 {
-            return Err(StoreError::Invalid(format!("Il listino è assegnato a {} soggetti", used)));
+            return Err(StoreError::Invalid(format!("Il listino è assegnato a {}", openfatt_core::count(used, "soggetto", "soggetti"))));
         }
         if self.price_lists()?.iter().any(|l| l.base == PriceBase::List(id)) {
             return Err(StoreError::Invalid("Altri listini sono calcolati da questo".into()));
         }
+        let name = self.text_of("SELECT name FROM price_lists WHERE id = ?1", id);
         self.conn().execute("DELETE FROM price_lists WHERE id = ?1", [id])?;
-        self.audit("price_list", id, "delete", "")?;
+        self.retire_row_id("price_lists", id)?;
+        self.audit("price_list", id, "delete", &name)?;
         Ok(())
     }
 
@@ -150,7 +154,7 @@ impl Store {
         } else {
             self.conn().execute("UPDATE party_prices SET product_id = ?1, category = ?2, data = ?3 WHERE id = ?4", params![x.product_id, x.category, data, x.id])?;
         }
-        self.audit("party_price", x.id, "save", &format!("soggetto {}", x.party_id))?;
+        self.audit("party_price", x.id, "save", &self.owner_name("party", x.party_id))?;
         Ok(x)
     }
 
@@ -160,9 +164,16 @@ impl Store {
         Ok(())
     }
 
-    fn list_with_items(&self, id: i64) -> Option<(PriceList, Vec<PriceListItem>)> {
+    /// Un listino con i soli prezzi di un articolo: con migliaia di prezzi specifici non si
+    /// rilegge tutto a ogni riga di documento e a ogni articolo passato in cassa.
+    fn list_for(&self, id: i64, product_id: i64) -> Option<(PriceList, Vec<PriceListItem>)> {
         let l = self.price_list(id).ok().flatten()?;
-        let items = self.price_list_items(id).unwrap_or_default();
+        let mut st = self.conn().prepare_cached("SELECT min_qty, price FROM price_list_items WHERE list_id = ?1 AND product_id = ?2").ok()?;
+        let rows = st.query_map([id, product_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).ok()?;
+        let items = rows
+            .filter_map(|r| r.ok())
+            .map(|(q, p)| PriceListItem { list_id: id, product_id, min_qty: Decimal::from_str(&q).unwrap_or_default(), price: Decimal::from_str(&p).unwrap_or_default() })
+            .collect();
         Some((l, items))
     }
 
@@ -176,16 +187,16 @@ impl Store {
             Some(p) if p.id != 0 => self.party_prices(p.id)?,
             _ => vec![],
         };
-        let list = party.and_then(|p| p.price_list_id).and_then(|id| self.list_with_items(id));
-        let lookup = |id: i64| self.list_with_items(id);
+        let lookup = |id: i64| self.list_for(id, product.id);
+        let list = party.and_then(|p| p.price_list_id).and_then(lookup);
         let rate = self.vat_rate_of(product);
         Ok(pricing::quote(product, qty, date, rate, purchase, party, list.as_ref().map(|(l, i)| ListData { list: l, items: i }), &rules, &lookup))
     }
 
     /// Prezzo netto di un articolo in un listino (senza condizioni del soggetto).
     pub fn list_price_of(&self, list_id: i64, product: &Product, qty: Decimal) -> Result<Option<(Decimal, String)>> {
-        let Some((l, items)) = self.list_with_items(list_id) else { return Ok(None) };
-        let lookup = |id: i64| self.list_with_items(id);
+        let lookup = |id: i64| self.list_for(id, product.id);
+        let Some((l, items)) = lookup(list_id) else { return Ok(None) };
         Ok(pricing::list_price(&ListData { list: &l, items: &items }, product, qty, self.vat_rate_of(product), &lookup, 0))
     }
 
@@ -204,15 +215,25 @@ impl Store {
     /// Prezzi netti di un listino per un elenco di articoli, in una sola lettura.
     pub fn list_prices_for(&self, list_id: i64, products: &[Product]) -> Result<std::collections::HashMap<i64, Decimal>> {
         let mut out = std::collections::HashMap::new();
-        let Some((l, items)) = self.list_with_items(list_id) else { return Ok(out) };
-        let mut by_product: std::collections::HashMap<i64, Vec<PriceListItem>> = std::collections::HashMap::new();
-        for i in items {
-            by_product.entry(i.product_id).or_default().push(i);
+        // il listino e quelli da cui è calcolato, letti una volta sola
+        let mut lists: std::collections::HashMap<i64, (PriceList, std::collections::HashMap<i64, Vec<PriceListItem>>)> = Default::default();
+        let mut next = Some(list_id);
+        while let Some(id) = next.filter(|id| !lists.contains_key(id)) {
+            let Some(l) = self.price_list(id)? else { break };
+            let mut by_product: std::collections::HashMap<i64, Vec<PriceListItem>> = Default::default();
+            for i in self.price_list_items(id)? {
+                by_product.entry(i.product_id).or_default().push(i);
+            }
+            next = if let PriceBase::List(b) = l.base { Some(b) } else { None };
+            lists.insert(id, (l, by_product));
         }
-        let lookup = |id: i64| self.list_with_items(id);
+        let Some((l, by_product)) = lists.get(&list_id) else { return Ok(out) };
+        let rates: std::collections::HashMap<i64, Decimal> = self.vat_codes()?.into_iter().map(|v| (v.id, v.rate)).collect();
         for p in products {
+            let rate = p.vat_id.and_then(|id| rates.get(&id)).copied().unwrap_or(Decimal::from(22));
             let its = by_product.get(&p.id).map(|v| v.as_slice()).unwrap_or(&[]);
-            if let Some((v, _)) = pricing::list_price(&ListData { list: &l, items: its }, p, Decimal::ONE, self.vat_rate_of(p), &lookup, 0) {
+            let lookup = |id: i64| lists.get(&id).map(|(l, items)| (l.clone(), items.get(&p.id).cloned().unwrap_or_default()));
+            if let Some((v, _)) = pricing::list_price(&ListData { list: l, items: its }, p, Decimal::ONE, rate, &lookup, 0) {
                 out.insert(p.id, v);
             }
         }
@@ -289,5 +310,34 @@ mod tests {
         // listino manuale senza prezzo per l'articolo: prezzo base
         let man = s.save_price_list(&PriceList { name: "Manuale".into(), kind: PriceListKind::Manual, ..Default::default() }).unwrap();
         assert!(s.list_price_of(man.id, &p, dec!(1)).unwrap().is_none());
+    }
+
+    /// Un articolo alla volta o tutti insieme: stessi prezzi, anche con i listini in catena.
+    #[test]
+    fn prezzi_uno_alla_volta_e_tutti_insieme() {
+        let s = Store::open_in_memory().unwrap();
+        let v = s.vat_codes().unwrap().into_iter().find(|v| v.code == "10").unwrap();
+        let products: Vec<Product> = (1..=40).map(|n| s.save_product(&Product { code: format!("P{:02}", n), description: "Articolo".into(), price: Decimal::from(n * 10), cost: Decimal::from(n * 4), vat_id: Some(v.id), ..Default::default() }).unwrap()).collect();
+        let a = s.save_price_list(&PriceList { name: "A".into(), kind: PriceListKind::Manual, vat_included: true, ..Default::default() }).unwrap();
+        let b = s.save_price_list(&PriceList { name: "B".into(), base: PriceBase::List(a.id), percent: dec!(-10), round_to: dec!(0.5), ..Default::default() }).unwrap();
+        let c = s.save_price_list(&PriceList { name: "C".into(), base: PriceBase::List(b.id), percent: dec!(3), ..Default::default() }).unwrap();
+        for (n, p) in products.iter().enumerate() {
+            if n % 3 == 0 {
+                s.set_price_list_item(a.id, p.id, Decimal::ZERO, Some(Decimal::from(n + 5))).unwrap();
+                s.set_price_list_item(a.id, p.id, dec!(10), Some(Decimal::from(n + 1))).unwrap();
+            }
+            if n % 4 == 0 {
+                s.set_price_list_item(b.id, p.id, Decimal::ZERO, Some(Decimal::from(n + 2))).unwrap();
+            }
+        }
+        for l in [&a, &b, &c] {
+            let all = s.list_prices_for(l.id, &products).unwrap();
+            for p in &products {
+                assert_eq!(all.get(&p.id).copied(), s.list_price_of(l.id, p, dec!(1)).unwrap().map(|x| x.0), "{} {}", l.name, p.code);
+            }
+        }
+        // gli scaglioni si vedono anche leggendo un articolo solo: 1 ivato al 10%, meno il 10%
+        assert_eq!(s.list_price_of(a.id, &products[0], dec!(12)).unwrap().unwrap().0.round_dp(4), dec!(0.9091));
+        assert!(s.list_prices_for(9999, &products).unwrap().is_empty());
     }
 }

@@ -11,15 +11,19 @@ mod easyfatt;
 mod postazione;
 mod printing;
 mod profile;
+mod recovery;
 mod reports;
 mod mailer;
 mod services;
+mod statements;
 mod ui;
 mod updates;
 mod vatfiles;
+mod vies;
 mod whatsapp;
 
 fn main() -> eframe::Result<()> {
+    recovery::install_hook();
     // prima di ogni altra cosa: PC già in uso o nuovo (vedi postazione.rs)
     postazione::init();
     // openfatt --crea-demo <file.gadb>: crea un archivio dimostrativo ed esce
@@ -80,5 +84,14 @@ fn main() -> eframe::Result<()> {
             .with_icon(eframe::icon_data::from_png_bytes(include_bytes!("../assets/openfatt.png")).unwrap_or_default()),
         ..Default::default()
     };
-    eframe::run_native("openFatt", options, Box::new(|cc| Ok(Box::new(app::OpenFattApp::new(cc)))))
+    // un errore da cui non ci si riprende: invece di sparire senza dire niente, si spiega cosa è
+    // successo e si propone di riaprire (vedi recovery.rs)
+    let run = || eframe::run_native("openFatt", options, Box::new(|cc| Ok(Box::new(app::OpenFattApp::new(cc)))));
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) {
+        Ok(r) => r,
+        Err(_) => {
+            recovery::after_crash();
+            Ok(())
+        }
+    }
 }

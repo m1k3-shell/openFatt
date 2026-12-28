@@ -443,8 +443,9 @@ mod tests {
         assert_eq!(s.stock_of(sedia.id).unwrap(), dec!(14));
         // notifica di consegna simulata e importazione di una fattura passiva
         let rc = format!(
-            r#"<?xml version="1.0"?><types:RicevutaConsegna xmlns:types="http://www.fatturapa.gov.it/sdi/messaggi/v1.0" versione="1.0"><IdentificativoSdI>42</IdentificativoSdI><NomeFile>{}</NomeFile><DataOraRicezione>2026-01-01T10:00:00Z</DataOraRicezione><DataOraConsegna>2026-01-01T10:01:00Z</DataOraConsegna><MessageId>9</MessageId></types:RicevutaConsegna>"#,
-            e.file_name
+            r#"<?xml version="1.0"?><types:RicevutaConsegna xmlns:types="http://www.fatturapa.gov.it/sdi/messaggi/v1.0" versione="1.0"><IdentificativoSdI>42</IdentificativoSdI><NomeFile>{}</NomeFile><DataOraRicezione>{today}T10:00:00Z</DataOraRicezione><DataOraConsegna>{today}T10:01:00Z</DataOraConsegna><MessageId>9</MessageId></types:RicevutaConsegna>"#,
+            e.file_name,
+            today = chrono::Local::now().format("%Y-%m-%d")
         );
         s.mark_einvoice_sent(e.id, "test").unwrap();
         let mut sum = crate::services::InboundSummary::default();

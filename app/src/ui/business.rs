@@ -6,7 +6,7 @@ use eframe::egui::{self, RichText};
 
 use super::grid::{Col, Grid, Val};
 use super::theme::{self, icon, Tone};
-use super::widgets::{eur, GRAY};
+use super::widgets::{count, eur, GRAY};
 use super::{Ctx, Nav};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19,6 +19,8 @@ pub enum Extra {
     Shop,
     YearEnd,
     Conservation,
+    Trash,
+    Checkup,
 }
 
 #[derive(Default)]
@@ -30,6 +32,8 @@ pub struct State {
     pub shop: super::shop::State,
     pub yearend: super::yearend::State,
     pub conservation: super::conservation::State,
+    pub trash: super::history::TrashState,
+    pub checkup: super::checkup::State,
     recurring_confirm: Option<i64>,
     recurring_grid: Grid,
 }
@@ -44,6 +48,8 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, x: Extra) {
         Extra::Shop => super::shop::show(ui, cx, &mut st.shop),
         Extra::YearEnd => super::yearend::show(ui, cx, &mut st.yearend),
         Extra::Conservation => super::conservation::show(ui, cx, &mut st.conservation),
+        Extra::Trash => super::history::trash(ui, cx, &mut st.trash),
+        Extra::Checkup => super::checkup::show(ui, cx, &mut st.checkup),
     }
 }
 
@@ -54,16 +60,12 @@ fn recurring(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
     theme::title_row(ui, &["Vendite"], "Documenti ricorrenti", None, |ui| {
         if theme::primary_enabled(ui, due > 0, icon::REPEAT, &format!("Genera i documenti scaduti ({})", due)).clicked() {
             if let Some(ids) = cx.msgs.check(cx.store.generate_recurring(today), "") {
-                cx.msgs.ok(format!("{} documenti generati", ids.len()));
+                cx.msgs.ok(count(ids.len(), "documento generato", "documenti generati"));
             }
         }
     });
     ui.label(RichText::new("Per rendere ricorrente un documento: aprirlo in bozza e scegliere Altro > Rendi ricorrente. Il documento resta come modello e le copie seguono la data prevista; nelle descrizioni {mese}, {anno} e {periodo} diventano il periodo del documento.").color(GRAY));
-    ui.add_space(8.0);
-    if list.is_empty() {
-        ui.label(RichText::new("Nessun documento ricorrente.").color(GRAY));
-        return;
-    }
+    ui.add_space(4.0);
     type Row = (openfatt_store::Recurrence, Option<openfatt_core::model::Document>);
     let (rows, rows_version) = super::memo(ui.ctx(), "recurrence_rows", cx.store.generation(), (), || list.iter().map(|r| (r.clone(), cx.store.document(r.template_id).ok())).collect::<Vec<Row>>());
     let open_req = std::cell::Cell::new(None);
@@ -71,8 +73,8 @@ fn recurring(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
     let (open_ref, del_ref) = (&open_req, &del_req);
     let state = move |r: &openfatt_store::Recurrence| if !r.active { "Terminato" } else if r.next_date <= today { "Da generare" } else if r.issue { "Emissione automatica" } else { "Genera bozze" };
     let cols: Vec<Col<Row>> = vec![
-        Col::text("desc", "Descrizione", 240.0, |r: &Row| r.0.description.clone()),
-        Col::text("kind", "Tipo", 120.0, |r: &Row| r.1.as_ref().map(|d| d.kind.label().to_string()).unwrap_or_default()).group(),
+        Col::text("desc", "Descrizione", 220.0, |r: &Row| r.0.description.clone()),
+        Col::text("kind", "Tipo", 110.0, |r: &Row| r.1.as_ref().map(|d| d.kind.label().to_string()).unwrap_or_default()).group(),
         Col::text("party", "Soggetto", 220.0, |r: &Row| r.1.as_ref().map(|d| d.party.display_name()).unwrap_or_else(|| "(eliminato)".into())).group().opens(|r: &Row| r.1.as_ref().and_then(|d| d.party_id).map(super::quick::Ref::Party)),
         Col::text("every", "Ogni", 100.0, |r: &Row| super::linetools::every_label(r.0.every_months)).group(),
         Col::new("next", "Prossimo", 90.0, |r: &Row| Val::Date(Some(r.0.next_date))),
@@ -82,17 +84,20 @@ fn recurring(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
             let tone = if !r.0.active { Tone::Neutral } else if r.0.next_date <= today { Tone::Warning } else { Tone::Positive };
             theme::pill(ui, state(&r.0), tone);
         }),
-        Col::text("act", "", 160.0, |_: &Row| String::new()).render(move |ui: &mut egui::Ui, r: &Row| {
+        Col::text("act", "", 140.0, |_: &Row| String::new()).render(move |ui: &mut egui::Ui, r: &Row| {
             if ui.small_button("Apri modello").clicked() {
                 open_ref.set(Some(r.0.template_id));
             }
-            if ui.small_button(icon::TRASH).on_hover_text("Elimina la ricorrenza (il modello resta)").clicked() {
+            if theme::row_button(ui, icon::TRASH, "Elimina la ricorrenza (il modello resta)").clicked() {
                 del_ref.set(Some(r.0.id));
             }
         }),
     ];
     st.recurring_grid.name = "ricorrenti";
-    ui.horizontal(|ui| st.recurring_grid.toolbar(ui, cx.store, cx.msgs, &cols, &rows, "Documenti ricorrenti"));
+    st.recurring_grid.empty = "Nessun documento ricorrente";
+    theme::split_row(ui, "ricorrenti", |ui| {
+        ui.label(theme::muted(count(rows.len(), "documento ricorrente", "documenti ricorrenti")));
+    }, |ui| st.recurring_grid.toolbar(ui, cx.store, cx.msgs, &cols, &rows, "Documenti ricorrenti"));
     let h = ui.available_height() - 4.0;
     st.recurring_grid.version = rows_version;
     st.recurring_grid.show(ui, cx.store, &cols, &rows, |r| r.0.id, h, false, 26.0);

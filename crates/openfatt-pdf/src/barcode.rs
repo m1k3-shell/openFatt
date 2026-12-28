@@ -91,7 +91,7 @@ pub fn code128_values(text: &str) -> Option<Vec<usize>> {
         return None;
     }
     let mut v = Vec::new();
-    if text.len() % 2 == 0 && text.chars().all(|c| c.is_ascii_digit()) {
+    if text.len().is_multiple_of(2) && text.chars().all(|c| c.is_ascii_digit()) {
         v.push(105);
         for i in (0..text.len()).step_by(2) {
             v.push(text[i..i + 2].parse::<usize>().unwrap());

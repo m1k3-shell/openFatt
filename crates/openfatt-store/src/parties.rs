@@ -13,7 +13,17 @@ pub struct PartyFilter {
 }
 
 impl Store {
+    /// Clienti e fornitori. La ricerca guarda nome, codice, partita IVA, codice fiscale, città
+    /// ed email; se lì non c'è niente, anche telefoni, indirizzo, PEC, referenti e note.
     pub fn parties(&self, f: &PartyFilter) -> Result<Vec<Party>> {
+        let found = self.parties_where(f, "trova(?1, name, code, vat_number, tax_code, city, email)")?;
+        if found.is_empty() && !f.search.trim().is_empty() {
+            return self.parties_where(f, "trova_dati(?1, 'C', data)");
+        }
+        Ok(found)
+    }
+
+    fn parties_where(&self, f: &PartyFilter, search: &str) -> Result<Vec<Party>> {
         let mut sql = String::from("SELECT id, version, data FROM parties WHERE 1=1");
         match f.role {
             Some(PartyRole::Customer) => sql.push_str(" AND role IN ('C','CF')"),
@@ -24,11 +34,10 @@ impl Store {
         if !f.include_inactive {
             sql.push_str(" AND active = 1");
         }
-        let like = format!("%{}%", f.search.trim());
-        sql.push_str(" AND (?1 = '%%' OR name LIKE ?1 OR code LIKE ?1 OR vat_number LIKE ?1 OR tax_code LIKE ?1 OR city LIKE ?1 OR email LIKE ?1)");
+        sql.push_str(&format!(" AND (?1 = '' OR {})", search));
         sql.push_str(" ORDER BY name COLLATE NOCASE");
         let mut st = self.conn().prepare(&sql)?;
-        let rows = st.query_map([like], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?)))?;
+        let rows = st.query_map([f.search.trim()], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?)))?;
         let mut out = Vec::new();
         for row in rows {
             let (id, version, data) = row?;
@@ -76,8 +85,15 @@ impl Store {
 
     fn next_party_code(&self, role: PartyRole) -> Result<String> {
         let prefix = if role == PartyRole::Supplier { "F" } else { "C" };
-        let n = self.next_counter(&format!("party_code_{}", prefix))?;
-        Ok(format!("{}{:05}", prefix, n))
+        // un codice già scritto a mano (o importato) si salta
+        loop {
+            let n = self.next_counter(&format!("party_code_{}", prefix))?;
+            let code = format!("{}{:05}", prefix, n);
+            let used: i64 = self.conn().query_row("SELECT COUNT(*) FROM parties WHERE code = ?1", [&code], |r| r.get(0))?;
+            if used == 0 {
+                return Ok(code);
+            }
+        }
     }
 
     /// Inserisce o aggiorna. In aggiornamento la versione deve coincidere con quella salvata.
@@ -93,7 +109,7 @@ impl Store {
                 n += 1;
             }
         }
-        self.audit("party", 0, "bulk_update", &format!("{} soggetti", n))?;
+        self.audit("party", 0, "bulk_update", &openfatt_core::count(n, "soggetto", "soggetti"))?;
         tx.commit()?;
         Ok(n)
     }
@@ -104,22 +120,31 @@ impl Store {
         if p.display_name().is_empty() {
             return Err(StoreError::Invalid("Indicare la ragione sociale oppure nome e cognome".into()));
         }
-        p.vat_number = p.vat_number.trim().replace(' ', "").to_uppercase();
+        p.vat_number = openfatt_core::fiscal::tidy_vat(&p.vat_number);
         p.tax_code = p.tax_code.trim().replace(' ', "").to_uppercase();
         p.sdi_code = p.sdi_code.trim().to_uppercase();
         p.province = p.province.trim().to_uppercase();
+        p.iban = p.iban.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_uppercase();
+        let taken = |e: rusqlite::Error, code: &str| match e {
+            rusqlite::Error::SqliteFailure(f, _) if f.code == rusqlite::ErrorCode::ConstraintViolation => StoreError::Invalid(format!("Esiste già un cliente o fornitore con codice '{}'", code)),
+            other => StoreError::Db(other),
+        };
+        let tx = self.begin()?;
         if p.code.trim().is_empty() {
             p.code = self.next_party_code(p.role)?;
         }
         let name = p.display_name();
         let data = serde_json::to_string(&p)?;
         if p.id == 0 {
-            self.conn().execute(
-                "INSERT INTO parties(code, role, name, vat_number, tax_code, city, email, active, version, data, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9, ?10)",
-                params![p.code, p.role.code(), name, p.vat_number, p.tax_code, p.city, p.email, p.active as i64, data, now_sql()],
-            )?;
-            p.id = self.conn().last_insert_rowid();
+            let id = self.new_row_id("parties")?;
+            self.conn()
+                .execute(
+                    "INSERT INTO parties(code, role, name, vat_number, tax_code, city, email, active, version, data, updated_at, id)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9, ?10, ?11)",
+                    params![p.code, p.role.code(), name, p.vat_number, p.tax_code, p.city, p.email, p.active as i64, data, now_sql(), id],
+                )
+                .map_err(|e| taken(e, &p.code))?;
+            p.id = id;
             p.version = 1;
             self.audit("party", p.id, "insert", &name)?;
         } else {
@@ -127,28 +152,33 @@ impl Store {
                 "UPDATE parties SET code=?1, role=?2, name=?3, vat_number=?4, tax_code=?5, city=?6, email=?7, active=?8,
                  version = version + 1, data=?9, updated_at=?10 WHERE id=?11 AND version=?12",
                 params![p.code, p.role.code(), name, p.vat_number, p.tax_code, p.city, p.email, p.active as i64, data, now_sql(), p.id, p.version],
-            )?;
+            )
+            .map_err(|e| taken(e, &p.code))?;
             if n == 0 {
                 return Err(StoreError::Conflict(format!("'{}' è stato modificato da un'altra sessione: ricaricare i dati", name)));
             }
             p.version += 1;
             self.audit("party", p.id, "update", &name)?;
         }
+        tx.commit()?;
         Ok(p)
     }
 
+    /// Elimina un cliente o fornitore senza documenti (resta nel cestino).
     pub fn delete_party(&self, id: i64) -> Result<()> {
         let _g = self.need(crate::Area::Registry)?;
+        let p = self.party(id)?.ok_or_else(|| StoreError::NotFound("cliente o fornitore".into()))?;
+        let tx = self.begin()?;
         let used: i64 = self.conn().query_row("SELECT COUNT(*) FROM documents WHERE party_id = ?1", [id], |r| r.get(0))?;
         if used > 0 {
             return Err(StoreError::Invalid(format!(
-                "Il soggetto è usato in {} documenti: non può essere eliminato (si può disattivare)",
-                used
+                "Il soggetto è usato in {}: non può essere eliminato (si può disattivare)",
+                openfatt_core::count(used as usize, "documento", "documenti")
             )));
         }
+        self.trash_party(&p)?;
         self.conn().execute("DELETE FROM parties WHERE id = ?1", [id])?;
-        self.drop_pinned_notes("party", id)?;
-        self.audit("party", id, "delete", "")?;
-        Ok(())
+        self.audit("party", id, "delete", &p.display_name())?;
+        tx.commit()
     }
 }

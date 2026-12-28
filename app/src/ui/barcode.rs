@@ -42,7 +42,7 @@ pub fn field(ui: &mut egui::Ui, code: &mut String, width: f32, st: &mut Field) -
     let mut out = None;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
-        let r = ui.add(egui::TextEdit::singleline(code).desired_width((width - 34.0).max(80.0)).hint_text("spara con la pistola o scrivi"));
+        let r = widgets::sized(ui, egui::TextEdit::singleline(code).hint_text("spara con la pistola o scrivi"), (width - 34.0).max(80.0));
         if st.focus {
             r.request_focus();
             st.focus = false;
@@ -126,8 +126,8 @@ impl Unknown {
     /// Restituisce Some(Some(articolo)) quando il codice è sistemato, Some(None) se si annulla.
     pub fn show(&mut self, ctx: &egui::Context, store: &Store, msgs: &mut Msgs) -> Option<Option<Product>> {
         let mut out = None;
-        theme::window("Codice a barre sconosciuto").id(egui::Id::new("codice_sconosciuto")).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
-            ui.set_max_width(470.0);
+        theme::window("Codice a barre sconosciuto").id(egui::Id::new("codice_sconosciuto")).default_width(470.0).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+            ui.set_max_width(ui.available_width().min(470.0));
             ui.label(RichText::new(format!("{}  {}", icon::BARCODE, self.code)).size(17.0).strong());
             ui.label("Questo codice non corrisponde a nessun articolo.");
             if gtin_check(&self.code) == Some(false) {
@@ -145,14 +145,14 @@ impl Unknown {
                 let vats = store.vat_codes().unwrap_or_default();
                 egui::Grid::new("nuovo_da_codice").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
                     ui.label("Descrizione");
-                    let r = ui.add(egui::TextEdit::singleline(&mut self.description).desired_width(300.0));
+                    let r = widgets::sized(ui, egui::TextEdit::singleline(&mut self.description), 300.0);
                     if self.focus {
                         r.request_focus();
                         self.focus = false;
                     }
                     ui.end_row();
                     ui.label("Unità di misura");
-                    ui.add(egui::TextEdit::singleline(&mut self.unit).desired_width(60.0));
+                    widgets::sized(ui, egui::TextEdit::singleline(&mut self.unit), 60.0);
                     ui.end_row();
                     ui.label("Aliquota IVA");
                     let text = self.vat_id.and_then(|id| vats.iter().find(|v| v.id == id)).map(|v| format!("{}  {}", v.code, v.description)).unwrap_or_else(|| "-".into());
@@ -163,10 +163,10 @@ impl Unknown {
                     });
                     ui.end_row();
                     ui.label("Prezzo (IVA esclusa)");
-                    widgets::dec_field(ui, "nuovo_da_codice_prezzo", &mut self.price, 90.0, 2);
+                    widgets::money_field(ui, "nuovo_da_codice_prezzo", &mut self.price, 90.0, 2);
                     ui.end_row();
                     ui.label("Costo");
-                    widgets::dec_field(ui, "nuovo_da_codice_costo", &mut self.cost, 90.0, 2);
+                    widgets::money_field(ui, "nuovo_da_codice_costo", &mut self.cost, 90.0, 2);
                     ui.end_row();
                 });
                 ui.label(RichText::new("Gli altri dati (categoria, fornitore, listini) si completano poi nella scheda dell'articolo.").small().color(GRAY));
@@ -184,7 +184,7 @@ impl Unknown {
                     }
                 });
             } else {
-                let r = ui.add(egui::TextEdit::singleline(&mut self.search).desired_width(300.0).hint_text(format!("{}  cerca codice o descrizione", icon::MAGNIFYING_GLASS)));
+                let r = widgets::sized(ui, egui::TextEdit::singleline(&mut self.search).hint_text(format!("{}  cerca codice o descrizione", icon::MAGNIFYING_GLASS)), 300.0);
                 if self.focus {
                     r.request_focus();
                     self.focus = false;
@@ -203,9 +203,10 @@ impl Unknown {
                 for p in &list {
                     let asking = self.replace == Some(p.id);
                     ui.horizontal(|ui| {
-                        // pulsante a sinistra, largo uguale per tutti: la descrizione usa il resto
+                        // pulsanti larghi uguali solo se nell'elenco ce n'è uno lungo: i nomi restano in colonna
                         let label = if p.barcode.is_empty() { "Assegna" } else { "Sostituisci il codice" };
-                        let b = ui.add_enabled(!asking, theme::button_widget(icon::LINK, label).min_size(egui::vec2(178.0, 27.0)));
+                        let wide = if list.iter().all(|p| p.barcode.is_empty()) { 0.0 } else { 178.0 };
+                        let b = ui.add_enabled(!asking, theme::button_widget(icon::LINK, label).min_size(egui::vec2(wide, 27.0)));
                         if b.on_hover_text(format!("{} diventa il codice a barre di {}", self.code, p.code)).clicked() {
                             if p.barcode.is_empty() {
                                 if let Some(p) = msgs.check(store.set_product_barcode(p.id, &self.code), "") {
@@ -215,12 +216,16 @@ impl Unknown {
                                 self.replace = Some(p.id);
                             }
                         }
-                        ui.vertical(|ui| {
-                            ui.add(egui::Label::new(format!("{}  {}", p.code, widgets::truncate(&p.description, 48))).truncate());
-                            if !p.barcode.is_empty() {
-                                ui.label(RichText::new(format!("ha già il codice {}", p.barcode)).small().color(GRAY));
-                            }
-                        });
+                        let name = format!("{}  {}", p.code, widgets::truncate(&p.description, 48));
+                        if p.barcode.is_empty() {
+                            ui.add(egui::Label::new(name).truncate());
+                        } else {
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 0.0;
+                                ui.add(egui::Label::new(name).truncate());
+                                ui.label(theme::muted(format!("ha già il codice {}", p.barcode)).size(12.0));
+                            });
+                        }
                     });
                     if asking {
                         ui.horizontal_wrapped(|ui| {

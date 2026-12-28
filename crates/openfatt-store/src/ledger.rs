@@ -41,11 +41,43 @@ pub struct DueRow {
     pub paid_date: Option<NaiveDate>,
     /// Chiusa (in tutto o in parte) con una compensazione fra nota di credito e fatture.
     pub compensated: bool,
+    /// Documento in valuta estera: `amount`, `paid` e `writeoff` sono in quella valuta.
+    pub foreign: Option<Foreign>,
+}
+
+/// Valuta estera di un documento, con il suo cambio.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Foreign {
+    pub currency: String,
+    /// Quanta valuta vale un euro.
+    pub rate: Decimal,
+}
+
+impl Foreign {
+    pub fn eur(&self, amount: Decimal) -> Decimal {
+        openfatt_core::money::round2(amount / self.rate)
+    }
+
+    /// "USD 1.000,00"
+    pub fn text(&self, amount: Decimal) -> String {
+        format!("{} {}", self.currency, openfatt_core::money::fmt_it(amount, 2))
+    }
 }
 
 impl DueRow {
+    /// Residuo nella valuta del documento: è quello che si incassa o si paga.
     pub fn residual(&self) -> Decimal {
         self.amount - self.paid - self.writeoff
+    }
+
+    /// Un importo della scadenza in euro, al cambio del documento.
+    pub fn eur(&self, amount: Decimal) -> Decimal {
+        self.foreign.as_ref().map_or(amount, |f| f.eur(amount))
+    }
+
+    /// Residuo in euro: da usare nelle somme.
+    pub fn residual_eur(&self) -> Decimal {
+        self.eur(self.residual())
     }
 
     /// Scadenza di una nota di credito: riduce quanto il soggetto deve (o quanto gli si deve).
@@ -67,14 +99,19 @@ impl DueRow {
         }
     }
 
-    /// Importo con il segno (le note di credito in negativo).
+    /// Importo in euro con il segno (le note di credito in negativo).
     pub fn signed_amount(&self) -> Decimal {
-        self.amount * self.sign()
+        self.eur(self.amount) * self.sign()
     }
 
-    /// Residuo con il segno: le note di credito aperte riducono il saldo del soggetto.
+    /// Quanto è già stato pagato, in euro e con il segno.
+    pub fn signed_paid(&self) -> Decimal {
+        self.eur(self.paid) * self.sign()
+    }
+
+    /// Residuo in euro con il segno: le note di credito aperte riducono il saldo del soggetto.
     pub fn signed_residual(&self) -> Decimal {
-        self.residual() * self.sign()
+        self.residual_eur() * self.sign()
     }
 }
 
@@ -188,26 +225,44 @@ pub fn distribute(total: Decimal, residuals: &[Decimal]) -> Vec<Decimal> {
         .collect()
 }
 
+/// Numero delle fatture emesse con un altro programma, che può avere un'altra forma ("FPR 12/26");
+/// vuoto per i documenti fatti qui (vedi `Document::number_label`).
+pub(crate) const ORIGINAL_NUMBER: &str = "CASE WHEN d.s_legacy_fe = 1 AND d.kind IN ('FAT', 'FAC', 'FAA', 'PAR', 'NDC', 'NDD') THEN TRIM(COALESCE(d.external_number, '')) ELSE '' END";
+
 const DUE_SELECT: &str = "SELECT s.id, s.document_id, d.kind, d.number, d.series, d.date, d.party_name, s.date, s.amount, s.paid, s.mp_code, s.writeoff, d.party_id,
         (SELECT bi.batch_id FROM bank_batch_items bi JOIN bank_batches b ON b.id = bi.batch_id
           WHERE bi.due_id = s.id AND b.status <> 'ANNULLATA' AND bi.status = '' ORDER BY b.id DESC LIMIT 1),
         d.status, s.paid_date,
-        EXISTS (SELECT 1 FROM payment_allocations a JOIN payments p ON p.id = a.payment_id WHERE a.due_id = s.id AND p.mp_code = 'COMP')
- FROM due_dates s JOIN documents d ON d.id = s.document_id";
+        EXISTS (SELECT 1 FROM payment_allocations a JOIN payments p ON p.id = a.payment_id WHERE a.due_id = s.id AND p.mp_code = 'COMP')";
 
 /// "Nota di credito 3 del 10/01/2026" -> "Nota di credito 3".
 fn short_label(l: &str) -> &str {
     l.split(" del ").next().unwrap_or(l)
 }
 
-fn doc_label(kind: DocKind, number: Option<i64>, series: &str, date: NaiveDate) -> String {
-    format!(
-        "{} {}{} del {}",
-        kind.label(),
-        number.map(|n| n.to_string()).unwrap_or_default(),
-        if series.is_empty() { String::new() } else { format!("/{}", series) },
-        date.format("%d/%m/%Y")
-    )
+/// Numero da mostrare: quello originale se c'è, altrimenti "12/A" o "12" (vuoto nelle bozze).
+pub(crate) fn number_text(number: Option<i64>, series: &str, original: &str) -> String {
+    match number {
+        _ if !original.is_empty() => original.to_string(),
+        Some(n) if series.trim().is_empty() => n.to_string(),
+        Some(n) => format!("{}/{}", n, series.trim()),
+        None => String::new(),
+    }
+}
+
+pub(crate) fn doc_label(kind: DocKind, number: Option<i64>, series: &str, original: &str, date: NaiveDate) -> String {
+    format!("{} {} del {}", kind.label(), number_text(number, series, original), date.format("%d/%m/%Y"))
+}
+
+/// Importi di valute diverse non si sommano in una registrazione.
+fn same_currency<'a>(dues: impl IntoIterator<Item = &'a DueRow>) -> Result<()> {
+    let code = |d: &DueRow| d.foreign.as_ref().map(|f| f.currency.clone()).unwrap_or_default();
+    let mut codes = dues.into_iter().map(code);
+    let first = codes.next();
+    if codes.any(|c| Some(&c) != first.as_ref()) {
+        return Err(StoreError::Invalid("Le scadenze sono in valute diverse: registrarle una alla volta".into()));
+    }
+    Ok(())
 }
 
 impl Store {
@@ -228,18 +283,35 @@ impl Store {
         Ok(rows.into_iter().filter(|r| !only_open || r.residual() > Decimal::ZERO).collect())
     }
 
-    fn query_dues(&self, tail: &str, args: &[&dyn ToSql]) -> Result<Vec<DueRow>> {
-        let mut st = self.conn().prepare(&format!("{} {}", DUE_SELECT, tail))?;
+    /// Documenti in valuta estera con il loro cambio (di solito nessuno: li dà un indice).
+    pub(crate) fn foreign_documents(&self) -> Result<std::collections::HashMap<i64, Foreign>> {
+        let mut st = self.conn().prepare_cached(
+            "SELECT id, json_extract(data, '$.currency'), CAST(json_extract(data, '$.exchange_rate') AS TEXT) FROM documents WHERE COALESCE(json_extract(data, '$.currency'), '') NOT IN ('', 'EUR')",
+        )?;
+        let rows = st.query_map([], |r| Ok((r.get(0)?, Foreign { currency: r.get::<_, String>(1)?.trim().to_string(), rate: dec_from_sql(r.get(2)?) })))?;
+        let all: std::collections::HashMap<i64, Foreign> = rows.collect::<std::result::Result<_, _>>()?;
+        // senza un cambio gli importi restano com'erano, come nel resto del programma
+        Ok(all.into_iter().filter(|(_, f)| !matches!(f.currency.as_str(), "" | "EUR") && f.rate > Decimal::ZERO).collect())
+    }
+
+    pub(crate) fn query_dues(&self, tail: &str, args: &[&dyn ToSql]) -> Result<Vec<DueRow>> {
+        let foreign = self.foreign_documents()?;
+        let mut st = self.conn().prepare(&format!("{}, {} FROM due_dates s JOIN documents d ON d.id = s.document_id {}", DUE_SELECT, ORIGINAL_NUMBER, tail))?;
         let rows = st.query_map(args, |r| {
             let kind = DocKind::from_code(&r.get::<_, String>(2)?).unwrap_or_default();
             let receivable = kind.is_sale() != kind.is_credit();
+            let foreign = foreign.get(&r.get(1)?).cloned();
+            let mut label = doc_label(kind, r.get(3)?, &r.get::<_, String>(4)?, &r.get::<_, String>(17)?, date_from_sql(&r.get::<_, String>(5)?));
+            if let Some(f) = &foreign {
+                label = format!("{} ({})", label, f.text(dec_from_sql(r.get(8)?)));
+            }
             Ok(DueRow {
                 id: r.get(0)?,
                 document_id: r.get(1)?,
                 party_id: r.get(12)?,
                 batch_id: r.get(13)?,
                 kind,
-                doc_label: doc_label(kind, r.get(3)?, &r.get::<_, String>(4)?, date_from_sql(&r.get::<_, String>(5)?)),
+                doc_label: label,
                 party_name: r.get::<_, Option<String>>(6)?.unwrap_or_default(),
                 date: date_from_sql(&r.get::<_, String>(7)?),
                 amount: dec_from_sql(r.get(8)?),
@@ -250,6 +322,7 @@ impl Store {
                 draft: r.get::<_, String>(14)? == "BOZZA",
                 paid_date: r.get::<_, Option<String>>(15)?.map(|d| date_from_sql(&d)),
                 compensated: r.get::<_, i64>(16)? != 0,
+                foreign,
             })
         })?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
@@ -277,6 +350,8 @@ impl Store {
     /// nota); l'importo compensato le chiude nell'ordine dato.
     pub fn compensate(&self, credit_due_ids: &[i64], date: NaiveDate, allocations: &[Allocation], notes: &str) -> Result<i64> {
         let _g = self.need(crate::Area::Accounting)?;
+        // prima di leggere: un'altra postazione può pagare le stesse scadenze
+        let tx = self.begin()?;
         let credits = self.dues_by_id(credit_due_ids)?;
         if credits.is_empty() || credits.len() != credit_due_ids.len() {
             return Err(StoreError::NotFound("scadenza della nota di credito".into()));
@@ -300,7 +375,7 @@ impl Store {
         }
         let total: Decimal = allocs.iter().map(|a| a.amount).sum();
         if total > capacity {
-            return Err(StoreError::Invalid(format!("La compensazione ({}) supera il residuo della nota di credito ({})", total, capacity)));
+            return Err(StoreError::Invalid(format!("La compensazione ({}) supera il residuo della nota di credito ({})", crate::euro(total), crate::euro(capacity))));
         }
         let dues = self.dues_by_id(&allocs.iter().map(|a| a.due_id).collect::<Vec<_>>())?;
         if dues.len() != allocs.len() {
@@ -317,11 +392,11 @@ impl Store {
                 return Err(StoreError::Invalid("Si compensa solo con documenti dello stesso cliente o fornitore".into()));
             }
             if a.amount > d.residual() {
-                return Err(StoreError::Invalid(format!("{}: l'importo {} supera il residuo ({})", d.doc_label, a.amount, d.residual())));
+                return Err(StoreError::Invalid(format!("{}: l'importo {} supera il residuo ({})", d.doc_label, crate::euro(a.amount), crate::euro(d.residual()))));
             }
         }
+        same_currency(credits.iter().chain(&dues))?;
         let receivable = !credit.receivable;
-        let tx = self.begin()?;
         self.conn().execute(
             "INSERT INTO payments(date, party_id, party_name, receivable, mp_code, account, reference, notes, amount) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![date_to_sql(date), credit.party_id, credit.party_name, receivable as i64, COMPENSATION, COMPENSATION_ACCOUNT, credit.doc_label, notes.trim(), dec_to_sql(total)],
@@ -352,7 +427,7 @@ impl Store {
             })?;
             self.conn().execute("UPDATE due_dates SET paid = ?1, paid_date = ?2 WHERE id = ?3", params![dec_to_sql(d.paid + amount), date_to_sql(date), d.id])?;
         }
-        self.audit("payment", pid, "compensate", &format!("{} {} su {} scadenze", total, credit.doc_label, allocs.len()))?;
+        self.audit("payment", pid, "compensate", &format!("{}: {}, {} con {}", credit.party_name, crate::euro(total), credit.doc_label, openfatt_core::count(allocs.len(), "scadenza", "scadenze")))?;
         tx.commit()?;
         Ok(pid)
     }
@@ -374,7 +449,7 @@ impl Store {
 
     /// Registra un incasso/pagamento su una scadenza, con movimento di prima nota.
     /// `writeoff` chiude la scadenza registrando la differenza come abbuono esplicito.
-    pub fn pay_due(&self, due_id: i64, date: NaiveDate, amount: Decimal, account: &str, writeoff: bool) -> Result<()> {
+    pub fn pay_due(&self, due_id: i64, date: NaiveDate, amount: Decimal, account: &str, writeoff: bool) -> Result<i64> {
         let _g = self.need(crate::Area::Accounting)?;
         let due = self.dues_by_id(&[due_id])?.pop().ok_or_else(|| StoreError::NotFound("scadenza".into()))?;
         let mp_code = if account.eq_ignore_ascii_case("cassa") { "MP01".to_string() } else { due.mp_code.clone() };
@@ -385,8 +460,7 @@ impl Store {
             reference: String::new(),
             notes: String::new(),
             allocations: vec![Allocation { due_id, amount, writeoff }],
-        })?;
-        Ok(())
+        })
     }
 
     /// Registra un incasso o un pagamento ripartito su una o più scadenze dello stesso
@@ -415,6 +489,9 @@ impl Store {
         if ids.len() != allocs.len() {
             return Err(StoreError::Invalid("La stessa scadenza compare due volte".into()));
         }
+        // i residui si leggono dentro la transazione: due postazioni non incassano due volte la
+        // stessa scadenza
+        let tx = self.begin()?;
         let dues = self.dues_by_id(&allocs.iter().map(|a| a.due_id).collect::<Vec<_>>())?;
         if dues.len() != allocs.len() {
             return Err(StoreError::NotFound("scadenza".into()));
@@ -434,16 +511,16 @@ impl Store {
                 return Err(StoreError::Invalid("Le scadenze devono essere dello stesso cliente o fornitore".into()));
             }
         }
+        same_currency(&dues)?;
         for (a, d) in allocs.iter().zip(&dues) {
             if a.amount > d.residual() {
-                return Err(StoreError::Invalid(format!("{}: l'importo {} supera il residuo della scadenza ({})", d.doc_label, a.amount, d.residual())));
+                return Err(StoreError::Invalid(format!("{}: l'importo {} supera il residuo della scadenza ({})", d.doc_label, crate::euro(a.amount), crate::euro(d.residual()))));
             }
         }
         let receivable = first.receivable;
         let sign = if receivable { Decimal::ONE } else { Decimal::NEGATIVE_ONE };
         let verb = if receivable { "Incasso" } else { "Pagamento" };
         let how = method_text(&p.mp_code, &p.reference);
-        let tx = self.begin()?;
         self.conn().execute(
             "INSERT INTO payments(date, party_id, party_name, receivable, mp_code, account, reference, notes, amount) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![date_to_sql(p.date), first.party_id, first.party_name, receivable as i64, p.mp_code, p.account.trim(), p.reference.trim(), p.notes.trim(), dec_to_sql(total)],
@@ -478,7 +555,7 @@ impl Store {
                 params![dec_to_sql(new_paid), dec_to_sql(d.writeoff + wo_now), date_to_sql(p.date), d.id],
             )?;
         }
-        self.audit("payment", pid, "register", &format!("{} {} {} su {} scadenze", total, p.account.trim(), how, allocs.len()))?;
+        self.audit("payment", pid, "register", &format!("{}: {} {} ({}, {}), {}", first.party_name, verb.to_lowercase(), crate::euro(total), how, p.account.trim(), if allocs.len() == 1 { first.doc_label.clone() } else { format!("{} scadenze", allocs.len()) }))?;
         tx.commit()?;
         Ok(pid)
     }
@@ -487,24 +564,32 @@ impl Store {
     /// di prima nota collegati vengono eliminati.
     pub fn cancel_payment(&self, id: i64) -> Result<()> {
         let _g = self.need(crate::Area::Accounting)?;
+        let tx = self.begin()?;
         let allocs: Vec<(i64, i64, Decimal, Decimal)> = {
             let mut st = self.conn().prepare("SELECT id, due_id, amount, writeoff FROM payment_allocations WHERE payment_id = ?1")?;
             let rows = st.query_map([id], |r| Ok((r.get(0)?, r.get(1)?, dec_from_sql(r.get(2)?), dec_from_sql(r.get(3)?))))?;
             rows.collect::<std::result::Result<_, _>>()?
         };
-        let exists: Option<i64> = self.conn().query_row("SELECT id FROM payments WHERE id = ?1", [id], |r| r.get(0)).optional()?;
-        if exists.is_none() {
+        let found: Option<(String, Option<String>, String)> = self.conn().query_row("SELECT party_name, amount, date FROM payments WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
+        let Some((party, amount, date)) = found else {
             return Err(StoreError::NotFound("registrazione".into()));
-        }
-        let tx = self.begin()?;
+        };
         self.conn().execute("DELETE FROM cash_entries WHERE payment_id = ?1", [id])?;
         for (alloc_id, due_id, amount, wo) in allocs {
             self.conn().execute("DELETE FROM payment_allocations WHERE id = ?1", [alloc_id])?;
             self.reduce_due(due_id, amount, wo)?;
         }
-        self.conn().execute("DELETE FROM payments WHERE id = ?1", [id])?;
-        self.audit("payment", id, "cancel", "")?;
+        self.delete_payment_row(id)?;
+        self.audit("payment", id, "cancel", &format!("{}: {} del {}", party, crate::euro(dec_from_sql(amount)), crate::day(date_from_sql(&date))))?;
         tx.commit()?;
+        Ok(())
+    }
+
+    /// Elimina una registrazione. Il suo numero interno può toccare alla prossima: la distinta di
+    /// banca che l'aveva fatta non deve scambiarla per la sua.
+    fn delete_payment_row(&self, id: i64) -> Result<()> {
+        self.conn().execute("UPDATE bank_batch_items SET payment_id = 0 WHERE payment_id = ?1", [id])?;
+        self.conn().execute("DELETE FROM payments WHERE id = ?1", [id])?;
         Ok(())
     }
 
@@ -532,12 +617,12 @@ impl Store {
     /// registrazioni che coprivano anche altre scadenze restano per quelle.
     pub fn unpay_due(&self, due_id: i64) -> Result<()> {
         let _g = self.need(crate::Area::Accounting)?;
+        let tx = self.begin()?;
         let allocs: Vec<(i64, i64, Decimal)> = {
             let mut st = self.conn().prepare("SELECT id, payment_id, amount FROM payment_allocations WHERE due_id = ?1")?;
             let rows = st.query_map([due_id], |r| Ok((r.get(0)?, r.get(1)?, dec_from_sql(r.get(2)?))))?;
             rows.collect::<std::result::Result<_, _>>()?
         };
-        let tx = self.begin()?;
         for (alloc_id, pid, amount) in allocs {
             let method: Option<String> = self.conn().query_row("SELECT mp_code FROM payments WHERE id = ?1", [pid], |r| r.get(0)).optional()?;
             if method.as_deref() == Some(COMPENSATION) {
@@ -548,7 +633,7 @@ impl Store {
             self.conn().execute("DELETE FROM payment_allocations WHERE id = ?1", [alloc_id])?;
             let left: i64 = self.conn().query_row("SELECT COUNT(*) FROM payment_allocations WHERE payment_id = ?1", [pid], |r| r.get(0))?;
             if left == 0 {
-                self.conn().execute("DELETE FROM payments WHERE id = ?1", [pid])?;
+                self.delete_payment_row(pid)?;
             } else {
                 let total: Option<String> = self.conn().query_row("SELECT amount FROM payments WHERE id = ?1", [pid], |r| r.get(0)).optional()?;
                 let total = dec_from_sql(total) - amount;
@@ -557,7 +642,8 @@ impl Store {
         }
         self.conn().execute("DELETE FROM cash_entries WHERE due_date_id = ?1", [due_id])?;
         self.conn().execute("UPDATE due_dates SET paid = '0', writeoff = '0', paid_date = NULL WHERE id = ?1", [due_id])?;
-        self.audit("due_date", due_id, "unpay", "")?;
+        let what = self.dues_by_id(&[due_id])?.pop().map(|d| format!("{}, {}: {}", d.party_name, d.doc_label, crate::euro(d.amount))).unwrap_or_default();
+        self.audit("due_date", due_id, "unpay", &what)?;
         tx.commit()?;
         Ok(())
     }
@@ -567,6 +653,7 @@ impl Store {
     /// diventa una nuova scadenza.
     pub fn reschedule_residual(&self, due_id: i64, date: NaiveDate) -> Result<()> {
         let _g = self.need(crate::Area::Accounting)?;
+        let tx = self.begin()?;
         let due = self.dues_by_id(&[due_id])?.pop().ok_or_else(|| StoreError::NotFound("scadenza".into()))?;
         let residual = due.residual();
         if residual <= Decimal::ZERO {
@@ -575,7 +662,6 @@ impl Store {
         if due.batch_id.is_some() {
             return Err(StoreError::Invalid("La scadenza è in una distinta bancaria: annullare prima la distinta".into()));
         }
-        let tx = self.begin()?;
         if due.paid.is_zero() && due.writeoff.is_zero() {
             self.conn().execute("UPDATE due_dates SET date = ?1 WHERE id = ?2", params![date_to_sql(date), due_id])?;
         } else {
@@ -585,7 +671,7 @@ impl Store {
                 params![due.document_id, date_to_sql(date), dec_to_sql(residual), due.mp_code],
             )?;
         }
-        self.audit("due_date", due_id, "reschedule", &format!("{} al {}", residual, date_to_sql(date)))?;
+        self.audit("due_date", due_id, "reschedule", &format!("{}, {}: {} al {}", due.party_name, due.doc_label, crate::euro(residual), crate::day(date)))?;
         tx.commit()?;
         Ok(())
     }
@@ -613,34 +699,36 @@ impl Store {
             })?;
             rows.collect::<std::result::Result<_, _>>()?
         };
-        if out.is_empty() {
-            return Ok(out);
-        }
-        let marks = vec!["?"; out.len()].join(",");
-        let mut st = self.conn().prepare(&format!(
-            "SELECT a.payment_id, a.due_id, s.document_id, d.kind, d.number, d.series, d.date, s.date, a.amount, a.writeoff
-             FROM payment_allocations a JOIN due_dates s ON s.id = a.due_id JOIN documents d ON d.id = s.document_id
-             WHERE a.payment_id IN ({}) ORDER BY s.date, a.id",
-            marks
-        ))?;
-        let rows = st.query_map(params_from_iter(out.iter().map(|p| p.id)), |r| {
-            let kind = DocKind::from_code(&r.get::<_, String>(3)?).unwrap_or_default();
-            Ok((
-                r.get::<_, i64>(0)?,
-                PaymentLine {
-                    due_id: r.get(1)?,
-                    document_id: r.get(2)?,
-                    doc_label: doc_label(kind, r.get(4)?, &r.get::<_, String>(5)?, date_from_sql(&r.get::<_, String>(6)?)),
-                    due_date: date_from_sql(&r.get::<_, String>(7)?),
-                    amount: dec_from_sql(r.get(8)?),
-                    writeoff: dec_from_sql(r.get(9)?),
-                },
-            ))
-        })?;
-        for row in rows {
-            let (pid, line) = row?;
-            if let Some(p) = out.iter_mut().find(|p| p.id == pid) {
-                p.lines.push(line);
+        let index: std::collections::HashMap<i64, usize> = out.iter().enumerate().map(|(i, p)| (p.id, i)).collect();
+        let ids: Vec<i64> = out.iter().map(|p| p.id).collect();
+        // a blocchi: una sola interrogazione ha un limite di valori
+        for ids in ids.chunks(5000) {
+            let marks = vec!["?"; ids.len()].join(",");
+            let mut st = self.conn().prepare(&format!(
+                "SELECT a.payment_id, a.due_id, s.document_id, d.kind, d.number, d.series, d.date, s.date, a.amount, a.writeoff, {}
+                 FROM payment_allocations a JOIN due_dates s ON s.id = a.due_id JOIN documents d ON d.id = s.document_id
+                 WHERE a.payment_id IN ({}) ORDER BY s.date, a.id",
+                ORIGINAL_NUMBER, marks
+            ))?;
+            let rows = st.query_map(params_from_iter(ids), |r| {
+                let kind = DocKind::from_code(&r.get::<_, String>(3)?).unwrap_or_default();
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    PaymentLine {
+                        due_id: r.get(1)?,
+                        document_id: r.get(2)?,
+                        doc_label: doc_label(kind, r.get(4)?, &r.get::<_, String>(5)?, &r.get::<_, String>(10)?, date_from_sql(&r.get::<_, String>(6)?)),
+                        due_date: date_from_sql(&r.get::<_, String>(7)?),
+                        amount: dec_from_sql(r.get(8)?),
+                        writeoff: dec_from_sql(r.get(9)?),
+                    },
+                ))
+            })?;
+            for row in rows {
+                let (pid, line) = row?;
+                if let Some(i) = index.get(&pid) {
+                    out[*i].lines.push(line);
+                }
             }
         }
         Ok(out)

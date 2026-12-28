@@ -6,15 +6,22 @@ pub mod agents;
 pub mod backup;
 pub mod bank;
 pub mod barcode;
+pub mod bulkimport;
 pub mod business;
+pub mod calendar;
 pub mod cards;
+pub mod checkup;
+pub mod colors;
 pub mod conservation;
 pub mod counter;
+pub mod dark;
 pub mod deferred;
 pub mod donation;
 pub mod documents;
+pub mod edited;
 pub mod editor;
 pub mod einvoices;
+pub mod forecast;
 pub mod grid;
 pub mod home;
 pub mod inventory;
@@ -22,11 +29,15 @@ pub mod layout_editor;
 pub mod linetools;
 pub mod ledger;
 pub mod mail;
+pub mod palette;
 pub mod parties;
 pub mod pinned;
 pub mod positions;
 #[cfg(test)]
 pub mod headless;
+#[cfg(test)]
+pub mod picture;
+pub mod history;
 pub mod payments;
 pub mod pricelists;
 pub mod print;
@@ -34,6 +45,7 @@ pub mod products;
 pub mod quick;
 pub mod settings;
 pub mod shop;
+pub mod statement;
 pub mod stats;
 pub mod shell;
 pub mod signature;
@@ -42,6 +54,7 @@ pub mod theme;
 pub mod tools;
 pub mod tracking;
 pub mod vat;
+pub mod vies;
 pub mod users;
 pub mod widgets;
 pub mod accounting;
@@ -72,6 +85,8 @@ pub struct Msgs {
     pub list: Vec<Msg>,
     /// messaggio lungo da mostrare in una finestra (es. elenco errori)
     pub dialog: Option<(String, String)>,
+    /// messaggi lunghi arrivati mentre un altro era aperto: si leggono uno dopo l'altro
+    waiting: std::collections::VecDeque<(String, String)>,
     /// Cose appena aperte di cui mostrare le note fissate.
     pub pins: Vec<pinned::PinRequest>,
 }
@@ -92,12 +107,23 @@ impl Msgs {
     pub fn err(&mut self, t: impl Into<String>) {
         let t = t.into();
         if t.lines().count() > 2 || t.len() > 160 {
-            self.dialog = Some(("Attenzione".into(), t.clone()));
+            self.info_dialog("Attenzione", t.clone());
         }
         self.list.push(Msg { kind: MsgKind::Err, text: t.lines().next().unwrap_or("").to_string(), at: Instant::now() });
     }
+    /// Messaggio lungo in una finestra. Se ce n'è già uno aperto aspetta il suo turno: prima lo
+    /// sostituiva, e il primo non si poteva più leggere.
     pub fn info_dialog(&mut self, title: &str, t: impl Into<String>) {
-        self.dialog = Some((title.into(), t.into()));
+        let new = (title.to_string(), t.into());
+        if self.dialog.is_none() {
+            self.dialog = Some(new);
+        } else if self.dialog.as_ref() != Some(&new) && !self.waiting.contains(&new) {
+            self.waiting.push_back(new);
+            // un errore che si ripete da solo per ore non deve chiedere cento clic
+            if self.waiting.len() > 10 {
+                self.waiting.pop_front();
+            }
+        }
     }
     /// Registra l'esito di un'operazione che può fallire.
     pub fn check<T, E: std::fmt::Display>(&mut self, r: Result<T, E>, ok: &str) -> Option<T> {
@@ -168,13 +194,20 @@ impl Msgs {
             ctx.request_repaint_after(std::time::Duration::from_millis(500));
         }
         let mut close = false;
+        if self.dialog.is_none() {
+            self.dialog = self.waiting.pop_front();
+        }
         if let Some((title, text)) = &self.dialog {
-            crate::ui::theme::window(title.as_str()).collapsible(false).resizable(true).default_width(560.0).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
-                egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
+            crate::ui::theme::window(title.as_str()).resizable(true).default_width(560.0).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+                egui::ScrollArea::vertical().max_height((ctx.screen_rect().height() - 230.0).clamp(120.0, 420.0)).show(ui, |ui| {
                     ui.label(text.as_str());
                 });
                 ui.separator();
-                if ui.button("Chiudi").clicked() {
+                let next = match self.waiting.len() {
+                    0 => "Chiudi".to_string(),
+                    n => format!("Avanti ({})", widgets::count(n, "altro messaggio", "altri messaggi")),
+                };
+                if theme::button(ui, if self.waiting.is_empty() { theme::icon::X } else { theme::icon::ARROW_RIGHT }, &next).clicked() {
                     close = true;
                 }
             });
@@ -263,18 +296,26 @@ pub enum Screen {
 }
 
 /// Richieste di navigazione o di lavoro prodotte dalle schermate.
+#[derive(Clone)]
 pub enum Nav {
     Go(Screen),
     /// Esce: il programma resta aperto e chiede di nuovo nome e password.
     Lock,
     OpenDocument(i64),
     NewDocument(DocKind),
+    /// Documento nuovo per un cliente o fornitore, con tutto quello che dice la sua scheda.
+    NewDocumentFor(DocKind, i64),
     EditDocument(openfatt_core::model::Document),
     CloseEditor,
     PecSend(i64),
+    /// Invia più fatture allo SdI, una dopo l'altra.
+    PecSendMany(Vec<i64>),
     PecFetch,
     PecTest(openfatt_pec::PecConfig, String),
     OpenArchive(std::path::PathBuf),
+    /// Propone di ripristinare questa copia di sicurezza in un archivio nuovo (true = è stata
+    /// scelta con «Apri»: si può ancora aprire così com'è).
+    RestoreCopy(std::path::PathBuf, bool),
     NewArchive(std::path::PathBuf),
     CloseArchive,
     /// L'archivio è stato modificato da strumenti esterni: ricaricare le schermate.
@@ -301,6 +342,16 @@ pub enum Nav {
     BankTab(bank::Tab),
     /// Registri e liquidazione IVA su una scheda precisa.
     VatTab(vat::Tab),
+    /// Prima nota con la finestra dei versamenti F24 aperta su anno e mese.
+    F24(i32, u32),
+    /// Impostazioni su una scheda precisa (nome in `settings::State::every_tab`).
+    SettingsTab(&'static str),
+    /// Agenda con questo impegno aperto (nuovo o da modificare).
+    Appointment(openfatt_store::AgendaItem),
+    /// Statistiche su una scheda precisa (3 = previsione di liquidità).
+    StatsTab(u8),
+    /// Finestra con le scorciatoie da tastiera.
+    Shortcuts,
     /// Finestra delle etichette.
     Labels(Vec<crate::printing::LabelItem>),
     /// Impostazioni, scheda stampe.
@@ -318,8 +369,14 @@ pub enum Nav {
     EditorDownPayment,
     /// Animazioni dell'interfaccia accese o spente (preferenza della postazione).
     Motion(bool),
+    /// Tema chiaro o scuro (preferenza della postazione).
+    Look(dark::Look),
     /// Elenco dei DDT con la finestra della fatturazione differita aperta.
     DeferredInvoicing,
+    /// Apre nell'elenco delle fatture elettroniche quella indicata.
+    EInvoice(i64),
+    /// Importa fatture elettroniche da questi file (senza file: la finestra che li fa scegliere).
+    ImportInvoices(Vec<std::path::PathBuf>),
     /// Finestra "Aspetto dell'interfaccia" (colori, barra delle sezioni, finestre).
     Appearance,
 }
@@ -424,7 +481,8 @@ pub fn screen_area(s: Screen) -> openfatt_store::Area {
             Extra::Recurring | Extra::Shop => Area::Sales,
             Extra::Cards => Area::Counter,
             Extra::Agents | Extra::Stats | Extra::Agenda => Area::Analysis,
-            Extra::YearEnd => Area::Settings,
+            // chi ha accesso solo ad alcune aree vede solo le loro cose (regola dell'archivio)
+            Extra::YearEnd | Extra::Trash | Extra::Checkup => Area::Settings,
             Extra::Conservation => Area::EInvoice,
         },
     }
@@ -440,6 +498,15 @@ pub fn title(ui: &mut egui::Ui, t: &str) {
     theme::title_row(ui, &[], t, None, |_| {});
 }
 
+/// Elimina qualcosa dall'archivio dimostrativo, per avere un cestino da guardare.
+#[cfg(any(test, feature = "strumenti-prova"))]
+pub fn fill_trash(s: &openfatt_store::Store) {
+    let quote = s.documents(&Default::default()).unwrap().into_iter().find(|d| d.kind == DocKind::Quote).unwrap();
+    s.duplicate_document(quote.id, None).and_then(|d| s.delete_document(d.id)).unwrap();
+    let p = s.save_party(&openfatt_core::model::Party { name: "Cliente eliminato con una ragione sociale piuttosto lunga S.r.l.".into(), ..Default::default() }).unwrap();
+    s.delete_party(p.id).unwrap();
+}
+
 #[cfg(test)]
 mod tests_schermate {
     use super::*;
@@ -450,6 +517,7 @@ mod tests_schermate {
     fn nessuna_schermata_con_testi_sovrapposti() {
         let store = openfatt_store::Store::open_in_memory().unwrap();
         crate::demo::populate(&store).unwrap();
+        fill_trash(&store);
         type Draw = Box<dyn Fn(&mut egui::Ui, &mut Ctx)>;
         let screens: Vec<(&str, Draw)> = vec![
             ("Home", Box::new(|ui, cx| home::show(ui, cx, &mut Default::default()))),
@@ -475,11 +543,14 @@ mod tests_schermate {
             ("Ricorrenti", Box::new(|ui, cx| business::show(ui, cx, &mut Default::default(), business::Extra::Recurring))),
             ("Agenti", Box::new(|ui, cx| business::show(ui, cx, &mut Default::default(), business::Extra::Agents))),
             ("Statistiche", Box::new(|ui, cx| business::show(ui, cx, &mut Default::default(), business::Extra::Stats))),
+            ("Previsione", Box::new(|ui, cx| stats::show(ui, cx, &mut stats::State::on_tab(3)))),
             ("Agenda", Box::new(|ui, cx| business::show(ui, cx, &mut Default::default(), business::Extra::Agenda))),
             ("Carte", Box::new(|ui, cx| business::show(ui, cx, &mut Default::default(), business::Extra::Cards))),
             ("Negozio", Box::new(|ui, cx| business::show(ui, cx, &mut Default::default(), business::Extra::Shop))),
             ("Fine anno", Box::new(|ui, cx| business::show(ui, cx, &mut Default::default(), business::Extra::YearEnd))),
             ("Conservazione", Box::new(|ui, cx| business::show(ui, cx, &mut Default::default(), business::Extra::Conservation))),
+            ("Cestino", Box::new(|ui, cx| business::show(ui, cx, &mut Default::default(), business::Extra::Trash))),
+            ("Controllo dell'archivio", Box::new(|ui, cx| checkup::show(ui, cx, &mut checkup::State::demo(cx.store, true)))),
         ];
         let mut problems = Vec::new();
         for (name, draw) in &screens {

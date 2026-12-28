@@ -3,6 +3,7 @@
 use chrono::NaiveDate;
 use openfatt_core::money::fmt_eur;
 use openfatt_core::vat::{self, Liquidation, Period, Register, RegisterRow, RetailRow};
+use openfatt_interop::csv::field as csv_field;
 use openfatt_pdf::table::{render_table, TableColumn, TableDoc, TableRow};
 use openfatt_store::Store;
 use rust_decimal::Decimal;
@@ -170,20 +171,6 @@ pub fn liquidation_pdf(store: &Store, p: Period, l: &Liquidation) -> Vec<u8> {
         footer: "Prospetto secondo i righi del quadro VP della Comunicazione liquidazioni periodiche IVA".into(),
         page_prefix: String::new(),
     })
-}
-
-fn csv_field(s: &str) -> String {
-    // un testo che inizia con = + - @ verrebbe eseguito come formula da Excel (i nomi dei
-    // fornitori arrivano dalle loro fatture): si fa precedere da un apostrofo; gli importi
-    // negativi restano numeri
-    let number = !s.is_empty() && s.trim_start_matches('-').chars().all(|c| c.is_ascii_digit() || c == ',' || c == '.');
-    let s = if !number && s.starts_with(['=', '+', '-', '@', '\t', '\r']) { format!("'{}", s) } else { s.to_string() };
-    let s = s.as_str();
-    if s.contains([';', '"', '\n', '\r']) {
-        format!("\"{}\"", s.replace('"', "\"\""))
-    } else {
-        s.to_string()
-    }
 }
 
 /// Registro in CSV (separatore ";", importi con la virgola: si apre in Excel).

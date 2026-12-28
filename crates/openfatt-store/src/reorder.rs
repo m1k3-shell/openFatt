@@ -54,7 +54,7 @@ impl Store {
     pub fn reorder_proposals(&self) -> Result<Vec<ReorderLine>> {
         let mut names: BTreeMap<i64, String> = BTreeMap::new();
         let mut out = Vec::new();
-        for r in self.stock_report("", None)? {
+        for r in self.stock_with_minimum()? {
             let p = &r.product;
             if !p.active || !p.manage_stock || p.min_stock <= Decimal::ZERO || p.kind != ProductKind::default() {
                 continue;
@@ -207,6 +207,12 @@ mod tests {
         o.party_id = Some(c.id);
         o.lines.push(DocLine { product_id: Some(b.id), code: "B".into(), description: "B".into(), qty: dec!(18), unit_price: dec!(10), vat: VatRef::from_code(&v), ..Default::default() });
         s.issue_document(s.save_document(&o).unwrap().id).unwrap();
+        // la lettura dei soli articoli con una scorta minima dà le stesse righe di quella completa
+        mk("E", dec!(0), dec!(0), None, dec!(2));
+        let few: Vec<crate::StockRow> = s.stock_with_minimum().unwrap();
+        let all: Vec<crate::StockRow> = s.stock_report("", None).unwrap().into_iter().filter(|r| !r.product.min_stock.is_zero()).collect();
+        assert_eq!(few, all);
+        assert_eq!(few.iter().filter(|r| r.under_min).count(), 2, "A e C sono sotto la scorta minima");
         let props = s.reorder_proposals().unwrap();
         let get = |id: i64| props.iter().find(|l| l.product_id == id).cloned();
         // A: 8 disponibili, minimo 10, multiplo 6 -> 6

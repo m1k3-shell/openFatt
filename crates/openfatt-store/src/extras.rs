@@ -33,6 +33,28 @@ pub struct Recurrence {
     pub active: bool,
     pub last_generated: Option<NaiveDate>,
     pub generated: u32,
+    /// Giorno del mese voluto (29, 30 o 31): nei mesi più corti si usa l'ultimo giorno, e dopo
+    /// si torna a questo. Zero = quello della prossima data.
+    pub anchor_day: u32,
+}
+
+impl Recurrence {
+    /// Giorno del mese da tenere: quello di partenza, se la prossima data è solo il ripiego di
+    /// un mese più corto.
+    fn day(&self) -> u32 {
+        let last = calc::end_of_month(self.next_date) == self.next_date;
+        if last && self.anchor_day > self.next_date.day() {
+            self.anchor_day.min(31)
+        } else {
+            self.next_date.day()
+        }
+    }
+
+    /// Data successiva a `next_date`.
+    pub fn following(&self) -> NaiveDate {
+        let next = add_months(self.next_date, self.every_months);
+        (next.day()..=self.day()).rev().find_map(|d| next.with_day(d)).unwrap_or(next)
+    }
 }
 
 impl Default for Recurrence {
@@ -48,11 +70,10 @@ impl Default for Recurrence {
             active: true,
             last_generated: None,
             generated: 0,
+            anchor_day: 0,
         }
     }
 }
-
-const MESI: [&str; 12] = ["gennaio", "febbraio", "marzo", "aprile", "maggio", "giugno", "luglio", "agosto", "settembre", "ottobre", "novembre", "dicembre"];
 
 /// Aggiunge mesi a una data mantenendo il giorno (o l'ultimo del mese se più corto).
 pub fn add_months(d: NaiveDate, months: u32) -> NaiveDate {
@@ -69,18 +90,14 @@ pub fn add_months(d: NaiveDate, months: u32) -> NaiveDate {
 
 /// Sostituisce i segnaposto del periodo: {mese}, {anno}, {periodo}, {mese_succ}.
 pub fn period_text(text: &str, date: NaiveDate, every_months: u32) -> String {
-    let mese = MESI[date.month0() as usize];
-    let periodo = if every_months <= 1 {
-        format!("{} {}", mese, date.year())
-    } else {
-        let end = add_months(date, every_months - 1);
-        format!("{} {} - {} {}", mese, date.year(), MESI[end.month0() as usize], end.year())
-    };
+    use openfatt_core::calendar::{month_year, MONTHS};
+    let mese = MONTHS[date.month0() as usize];
+    let periodo = if every_months <= 1 { month_year(date) } else { format!("{} - {}", month_year(date), month_year(add_months(date, every_months - 1))) };
     let next = add_months(date, 1);
     text.replace("{mese}", mese)
         .replace("{anno}", &date.year().to_string())
         .replace("{periodo}", &periodo)
-        .replace("{mese_succ}", MESI[next.month0() as usize])
+        .replace("{mese_succ}", MONTHS[next.month0() as usize])
 }
 
 /// Ultimo prezzo praticato a un cliente per un articolo.
@@ -217,17 +234,23 @@ impl Store {
                 params![r.template_id, date_to_sql(r.next_date), r.active as i64, data, r.id],
             )?;
         }
-        // il modello resta fuori da numerazione e scadenze
-        self.conn().execute("UPDATE documents SET number = NULL, data = json_set(data, '$.number', json('null')) WHERE id = ?1", [r.template_id])?;
-        self.conn().execute("DELETE FROM due_dates WHERE document_id = ?1", [r.template_id])?;
+        self.keep_out_of_registers(r.template_id)?;
         self.audit("recurring", r.id, "save", &r.description)?;
         Ok(r)
     }
 
+    /// Il modello di un documento ricorrente resta fuori da numerazione e scadenze.
+    pub(crate) fn keep_out_of_registers(&self, template: i64) -> Result<()> {
+        self.conn().execute("UPDATE documents SET number = NULL, data = json_set(data, '$.number', json('null')) WHERE id = ?1", [template])?;
+        self.conn().execute("DELETE FROM due_dates WHERE document_id = ?1", [template])?;
+        Ok(())
+    }
+
     pub fn delete_recurrence(&self, id: i64) -> Result<()> {
         let _g = self.need(crate::Area::Sales)?;
+        let name = self.text_of("SELECT json_extract(data, '$.description') FROM recurring WHERE id = ?1", id);
         self.conn().execute("DELETE FROM recurring WHERE id = ?1", [id])?;
-        self.audit("recurring", id, "delete", "")?;
+        self.audit("recurring", id, "delete", &name)?;
         Ok(())
     }
 
@@ -244,25 +267,14 @@ impl Store {
             let template = self.document(r.template_id)?;
             let tx = self.begin()?;
             while r.next_date <= today && r.end_date.map(|e| r.next_date <= e).unwrap_or(true) {
-                let mut d = template.clone();
-                d.id = 0;
-                d.version = 0;
-                d.number = None;
-                d.status = DocStatus::Draft;
-                d.date = r.next_date;
-                d.year = r.next_date.year();
-                d.created_at = None;
-                d.due_dates.clear();
+                let mut d = crate::documents::fresh_copy(&template, template.kind, r.next_date);
                 d.notes = period_text(&d.notes, r.next_date, r.every_months);
                 d.causale = period_text(&d.causale, r.next_date, r.every_months);
                 for l in d.lines.iter_mut() {
-                    l.id = 0;
-                    l.source_doc_id = None;
-                    l.source_line_id = None;
                     l.description = period_text(&l.description, r.next_date, r.every_months);
                     if l.period_start.is_some() || l.period_end.is_some() {
                         l.period_start = Some(r.next_date);
-                        l.period_end = Some(add_months(r.next_date, r.every_months).pred_opt().unwrap_or(r.next_date));
+                        l.period_end = Some(r.following().pred_opt().unwrap_or(r.next_date));
                     }
                 }
                 let saved = self.save_document(&d)?;
@@ -270,7 +282,9 @@ impl Store {
                 created.push(id);
                 r.last_generated = Some(r.next_date);
                 r.generated += 1;
-                r.next_date = add_months(r.next_date, r.every_months);
+                let (next, day) = (r.following(), r.day());
+                r.anchor_day = day;
+                r.next_date = next;
             }
             if r.end_date.map(|e| r.next_date > e).unwrap_or(false) {
                 r.active = false;
@@ -348,7 +362,7 @@ impl Store {
             params![entity, entity_id, name, mime, content.len() as i64, content, now_sql()],
         )?;
         let id = self.conn().last_insert_rowid();
-        self.audit("attachment", id, "add", &format!("{} {} {}", entity, entity_id, name))?;
+        self.audit("attachment", id, "add", &format!("{} ({})", name, self.owner_name(entity, entity_id)))?;
         Ok(id)
     }
 
@@ -369,8 +383,9 @@ impl Store {
 
     pub fn delete_attachment(&self, id: i64) -> Result<()> {
         let _g = { let (e, eid): (String, i64) = self.conn().query_row("SELECT entity, entity_id FROM attachments WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?))).unwrap_or_default(); self.need(self.attachment_area(&e, eid)?)? };
+        let name = self.text_of("SELECT name FROM attachments WHERE id = ?1", id);
         self.conn().execute("DELETE FROM attachments WHERE id = ?1", [id])?;
-        self.audit("attachment", id, "delete", "")?;
+        self.audit("attachment", id, "delete", &name)?;
         Ok(())
     }
 

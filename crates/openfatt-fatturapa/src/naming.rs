@@ -47,17 +47,14 @@ pub fn parse_file_name(name: &str) -> Option<ParsedName> {
         return None;
     }
     let id = parts[0];
-    let (country, code) = id.split_at(2);
+    // un nome con lettere accentate non è dello SdI (e non si può tagliare a metà una lettera)
+    let (Some(country), Some(code)) = (id.get(..2), id.get(2..)) else { return None };
     if !country.chars().all(|c| c.is_ascii_alphabetic()) {
         return None;
     }
-    let message_type = if parts.len() >= 4 {
-        Some(parts[2].to_ascii_uppercase())
-    } else if parts.len() == 3 && parts[2].len() == 2 && parts[2].chars().all(|c| c.is_ascii_alphabetic()) {
-        Some(parts[2].to_ascii_uppercase())
-    } else {
-        None
-    };
+    // IT01234567890_00001_RC_001.xml, oppure senza il numero in fondo
+    let is_type = parts.len() >= 4 || (parts.len() == 3 && parts[2].len() == 2 && parts[2].chars().all(|c| c.is_ascii_alphabetic()));
+    let message_type = is_type.then(|| parts[2].to_ascii_uppercase());
     Some(ParsedName {
         country: country.to_ascii_uppercase(),
         code: code.to_string(),

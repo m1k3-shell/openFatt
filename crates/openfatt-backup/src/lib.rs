@@ -249,7 +249,7 @@ pub fn resolve_folder(dest: &Dest) -> Result<PathBuf, String> {
         }
     }
     if p.exists() {
-        Err(format!("{}: la cartella c'è ma non è quella scelta per le copie (disco diverso?)", dest.path))
+        Err(format!("{}: la cartella c'è ma non è quella scelta per le copie (disco diverso?). Se è quella giusta, rimuovere la destinazione e aggiungerla di nuovo", dest.path))
     } else {
         Err(format!("{}: disco o cartella non disponibile", dest.path))
     }
@@ -263,13 +263,41 @@ pub fn reachable(dest: &Dest) -> bool {
     }
 }
 
+/// Riconoscimento scritto in una cartella già usata per le copie.
+fn marker_of(folder: &Path) -> Option<String> {
+    let id = std::fs::read_to_string(folder.join(MARKER)).ok()?.trim().to_string();
+    (!id.is_empty() && id.len() <= 64 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')).then_some(id)
+}
+
 /// Prepara una destinazione nuova e prova davvero a scrivere, rileggere e cancellare.
-pub fn prepare_and_test(dest: &Dest, secret: Option<&str>, spool: &Path) -> Result<(), String> {
+///
+/// `mine` sono le destinazioni che questo computer ha già. Restituisce l'identificativo da usare:
+/// di solito è quello di `dest`, ma una cartella che un altro computer usa già (disco di rete,
+/// stesso cloud) tiene quello che ha. Cambiandolo, quel computer non la riconoscerebbe più e
+/// smetterebbe di fare le copie.
+pub fn prepare_and_test(dest: &Dest, secret: Option<&str>, spool: &Path, mine: &[Dest]) -> Result<String, String> {
+    let mut id = dest.id.clone();
     if dest.kind != DestKind::WebDav {
-        std::fs::create_dir_all(&dest.path).map_err(|e| format!("{}: {}", dest.path, e))?;
-        let marker = Path::new(&dest.path).join(MARKER);
-        let mut f = File::create(&marker).map_err(|e| format!("Impossibile scrivere in {}: {}", dest.path, e))?;
-        f.write_all(dest.id.as_bytes()).and_then(|_| f.sync_all()).map_err(|e| e.to_string())?;
+        let folder = Path::new(&dest.path);
+        std::fs::create_dir_all(folder).map_err(|e| format!("{}: {}", dest.path, e))?;
+        let known = marker_of(folder);
+        let full = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        // stesso riconoscimento di una destinazione che sta altrove: la cartella è stata
+        // duplicata su un altro disco, e gliene serve uno suo
+        let mut copied = false;
+        if let Some(d) = mine.iter().find(|d| d.id != dest.id && known.as_ref() == Some(&d.id)) {
+            match resolve_folder(d) {
+                Ok(p) if full(&p) != full(folder) => copied = true,
+                _ => return Err(format!("Questa cartella è già fra le destinazioni, con il nome «{}»", d.name)),
+            }
+        }
+        match known.filter(|_| !copied) {
+            Some(k) => id = k,
+            None => {
+                let mut f = File::create(folder.join(MARKER)).map_err(|e| format!("Impossibile scrivere in {}: {}", dest.path, e))?;
+                f.write_all(dest.id.as_bytes()).and_then(|_| f.sync_all()).map_err(|e| e.to_string())?;
+            }
+        }
     }
     let target = open_target(dest, secret, "_prova")?;
     target.ensure_dir()?;
@@ -291,7 +319,7 @@ pub fn prepare_and_test(dest: &Dest, secret: Option<&str>, spool: &Path) -> Resu
     });
     let _ = std::fs::remove_file(&local);
     let _ = target.remove_self();
-    res
+    res.map(|_| id)
 }
 
 /// Quali copie tenere: le più recenti e la più nuova di ogni giorno, settimana, mese, anno.
@@ -383,13 +411,13 @@ fn deliver(input: &JobInput, jd: &JobDest, snap: &Path, plain_sha: &str, counts:
         let target = open_target(&dest, jd.secret.as_deref(), &folder)?;
         target.ensure_dir()?;
         target.cleanup_partial();
-        let manifests = read_manifests(target.as_ref());
+        let (manifests, broken) = read_copies(target.as_ref());
         // nessuna novità rispetto all'ultima copia verificata
         if state.last_plain_sha == plain_sha && manifests.iter().any(|m| m.file == state.last_file) {
             state.copies = manifests.len();
             return Ok((Status::Unchanged, "Nessuna modifica dall'ultima copia".into()));
         }
-        let enc_path = input.spool.join(format!("cifrata-{}-{}.enc", tag, &dest.id));
+        let enc_path = input.spool.join(format!("cifrata-{}-{}.enc", tag, dest.id));
         let (local, name, encrypted): (PathBuf, String, bool) = if dest.encrypt {
             let pw = jd.password.as_deref().filter(|p| !p.is_empty()).ok_or("password di cifratura mancante")?;
             encrypt_file(snap, &enc_path, pw)?;
@@ -421,6 +449,9 @@ fn deliver(input: &JobInput, jd: &JobDest, snap: &Path, plain_sha: &str, counts:
             } else {
                 prune(target.as_ref(), &all, &input.retention);
                 all = read_manifests(target.as_ref());
+                if let Some(b) = broken.first() {
+                    state.warning = format!("La copia {} è rimasta a metà e non si può usare: eliminarla dalla cartella delle copie. Se succede ancora, il disco potrebbe avere problemi", b);
+                }
             }
             scrub(target.as_ref(), &dest, &mut state, &all, &name, now, &input.spool);
             state.copies = all.len();
@@ -445,17 +476,25 @@ fn deliver(input: &JobInput, jd: &JobDest, snap: &Path, plain_sha: &str, counts:
 }
 
 fn read_manifests(t: &dyn Target) -> Vec<Manifest> {
-    let mut out = Vec::new();
-    for n in t.list().unwrap_or_default() {
-        let Some(base) = n.strip_suffix(".json") else { continue };
-        if let Some(m) = t.get_small(&n).ok().and_then(|b| serde_json::from_slice::<Manifest>(&b).ok()) {
-            if m.file == base {
-                out.push(m);
-            }
+    read_copies(t).0
+}
+
+/// Copie presenti, dalla più recente, e quelle rimaste a metà (di una dimensione diversa da
+/// quella scritta). La scheda da sola non basta: il file può essere stato cancellato.
+fn read_copies(t: &dyn Target) -> (Vec<Manifest>, Vec<String>) {
+    let (mut good, mut broken) = (Vec::new(), Vec::new());
+    let names: BTreeSet<String> = t.list().unwrap_or_default().into_iter().collect();
+    for n in &names {
+        let Some(base) = n.strip_suffix(".json").filter(|b| names.contains(*b)) else { continue };
+        let Some(m) = t.get_small(n).ok().and_then(|b| serde_json::from_slice::<Manifest>(&b).ok()).filter(|m| m.file == base) else { continue };
+        if t.size(base).is_none_or(|s| s == m.size) {
+            good.push(m);
+        } else {
+            broken.push(m.file);
         }
     }
-    out.sort_by(|a, b| b.created.cmp(&a.created));
-    out
+    good.sort_by(|a, b| b.created.cmp(&a.created));
+    (good, broken)
 }
 
 fn prune(t: &dyn Target, list: &[Manifest], r: &Retention) {
@@ -479,14 +518,27 @@ fn scrub(t: &dyn Target, dest: &Dest, st: &mut DestState, list: &[Manifest], new
     let due = list.iter().filter(|m| m.file != newest).filter(|m| st.scrubbed.get(&m.file).and_then(|d| NaiveDateTime::parse_from_str(d, TIME_FMT).ok()).map(|d| (now - d).num_days() >= 7).unwrap_or(true)).min_by_key(|m| st.scrubbed.get(&m.file).cloned().unwrap_or_default());
     let Some(m) = due else { return };
     let back = spool.join(format!("controllo-{}.bin", new_id()));
-    let ok = t.get_to(&m.file, &back).and_then(|_| sha256_file(&back)).map(|h| h == m.sha256).unwrap_or(false);
-    let _ = std::fs::remove_file(&back);
-    if ok {
-        st.scrubbed.insert(m.file.clone(), now.format(TIME_FMT).to_string());
-    } else {
-        // fuori dalla rotazione, così non conta come copia buona
-        let _ = t.delete(&format!("{}.json", m.file));
-        st.warning = format!("La copia {} risulta danneggiata: il disco potrebbe avere problemi", m.file);
+    let read = || {
+        let r = t.get_to(&m.file, &back).and_then(|_| sha256_file(&back)).map(|h| h == m.sha256);
+        let _ = std::fs::remove_file(&back);
+        r
+    };
+    // diversa: si rilegge, può essere stato un errore del momento
+    match read().and_then(|same| if same { Ok(true) } else { read() }) {
+        Ok(true) => {
+            st.scrubbed.insert(m.file.clone(), now.format(TIME_FMT).to_string());
+        }
+        Ok(false) => {
+            // fuori dalla rotazione, così non conta come copia buona
+            let _ = t.delete(&format!("{}.json", m.file));
+            st.warning = format!("La copia {} risulta danneggiata: il disco potrebbe avere problemi", m.file);
+        }
+        Err(e) => {
+            // non si è potuta leggere (disco staccato, spazio finito qui): può essere buona, quindi
+            // resta dov'è. Si riprova domani, e intanto tocca alle altre
+            st.scrubbed.insert(m.file.clone(), (now - chrono::Duration::days(6)).format(TIME_FMT).to_string());
+            st.warning = format!("La copia {} non si è potuta ricontrollare: {}", m.file, e);
+        }
     }
 }
 
@@ -525,14 +577,37 @@ pub fn restore(dest: &Dest, secret: Option<&str>, password: Option<&str>, stem: 
     res
 }
 
+/// Scheda salvata accanto a una copia, se c'è.
+fn manifest_of(file: &Path) -> Option<Manifest> {
+    std::fs::read(format!("{}.json", file.display())).ok().and_then(|b| serde_json::from_slice(&b).ok())
+}
+
+pub fn is_encrypted(file: &Path) -> bool {
+    file.extension().is_some_and(|e| e.eq_ignore_ascii_case("enc"))
+}
+
+/// Il file è una copia di sicurezza: è cifrato, o ha accanto la sua scheda.
+pub fn is_copy(file: &Path) -> bool {
+    is_encrypted(file) || manifest_of(file).is_some_and(|m| !m.sha256.is_empty())
+}
+
+/// Archivio in uso, o chiuso all'improvviso: l'ultimo lavoro è ancora nel file accanto, e nel
+/// file da solo manca.
+pub fn has_pending_work(file: &Path) -> bool {
+    // (più lungo della sola intestazione)
+    std::fs::metadata(format!("{}-wal", file.display())).is_ok_and(|m| m.len() > 32)
+}
+
 /// Ripristina da un file scelto a mano (per esempio su un computer nuovo).
 pub fn restore_file(file: &Path, password: Option<&str>, out: &Path) -> Result<(), String> {
     if out.exists() {
         return Err(format!("{} esiste già", out.display()));
     }
-    let encrypted = file.extension().map(|e| e == "enc").unwrap_or(false);
-    let sidecar = PathBuf::from(format!("{}.json", file.display()));
-    let m: Option<Manifest> = std::fs::read(&sidecar).ok().and_then(|b| serde_json::from_slice(&b).ok());
+    if has_pending_work(file) {
+        return Err("L'archivio è in uso, o è stato chiuso all'improvviso: l'ultimo lavoro è ancora nel file accanto (-wal), e nel ripristino mancherebbe. Va aperto così com'è.".into());
+    }
+    let encrypted = is_encrypted(file);
+    let m = manifest_of(file);
     if let Some(m) = &m {
         if sha256_file(file)? != m.sha256 {
             return Err("La copia è danneggiata: l'impronta non corrisponde".into());

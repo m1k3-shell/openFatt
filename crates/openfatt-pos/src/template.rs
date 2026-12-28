@@ -114,15 +114,16 @@ pub fn render(t: &Templates, r: &Receipt) -> String {
         out.push(fill(&t.begin, &general(&[])));
     }
     for (i, l) in r.lines.iter().enumerate() {
-        let desc = printable(&l.description, t.max_desc.max(1)).replace('\'', " ");
-        let line_total = openfatt_core::money::round2(l.unit_price * l.qty);
+        let line_total = openfatt_core::money::round2(l.unit_price * l.qty.abs());
+        let (qty, unit, desc) = l.exact(line_total);
+        let desc = printable(&desc, t.max_desc.max(1)).replace('\'', " ");
         let mut pairs = general(&[]);
         pairs.extend([
             ("desc", desc.clone()),
-            ("qty", openfatt_core::money::fmt_xml_var(l.qty, 0, 3).replace('.', &sep.to_string())),
-            ("qty_milli", (l.qty * Decimal::from(1000)).trunc().to_string()),
-            ("price", amount(l.unit_price, sep)),
-            ("price_cents", cents(l.unit_price)),
+            ("qty", openfatt_core::money::fmt_xml_var(qty, 0, 3).replace('.', &sep.to_string())),
+            ("qty_milli", (qty * Decimal::from(1000)).trunc().to_string()),
+            ("price", amount(unit, sep)),
+            ("price_cents", cents(unit)),
             ("dept", l.department.to_string()),
             ("vat", l.vat_rate.normalize().to_string()),
             ("disc", amount(l.discount, sep)),
@@ -166,16 +167,16 @@ const RUNNABLE: &[&str] = &["bat", "cmd", "com", "exe", "ps1", "psm1", "vbs", "v
 pub fn check_command_file(path: &str) -> Result<()> {
     let lower = path.trim().replace('/', "\\").to_lowercase();
     if lower.is_empty() {
-        return Err(RtError("Indicare il file dei comandi".into()));
+        return Err(RtError::Refused("Indicare il file dei comandi".into()));
     }
     // Windows ignora punti e spazi finali: "comandi.exe." è un .exe
     let name = lower.trim_end_matches(['.', ' ']);
     let ext = std::path::Path::new(name).extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_default();
     if RUNNABLE.contains(&ext.as_str()) {
-        return Err(RtError(format!("Il file dei comandi non può essere di tipo .{}: Windows lo eseguirebbe", ext)));
+        return Err(RtError::Refused(format!("Il file dei comandi non può essere di tipo .{}: Windows lo eseguirebbe", ext)));
     }
     if lower.contains("\\startup\\") || lower.contains("\\esecuzione automatica\\") || lower.contains("\\windows\\") {
-        return Err(RtError("Il file dei comandi non può stare nelle cartelle di sistema o di avvio automatico".into()));
+        return Err(RtError::Refused("Il file dei comandi non può stare nelle cartelle di sistema o di avvio automatico".into()));
     }
     Ok(())
 }
@@ -187,14 +188,14 @@ fn send(transport: &Transport, body: &str, error_marker: &str) -> Result<String>
             let p = std::path::Path::new(path);
             if let Some(dir) = p.parent() {
                 if !dir.as_os_str().is_empty() && !dir.exists() {
-                    return Err(RtError(format!("Cartella del collegamento non trovata: {}", dir.display())));
+                    return Err(RtError::Refused(format!("Cartella del collegamento non trovata: {}", dir.display())));
                 }
             }
             if !response.is_empty() {
                 let _ = std::fs::remove_file(response);
             }
             let bytes: Vec<u8> = body.chars().map(|c| if (c as u32) < 256 { c as u32 as u8 } else { b'?' }).collect();
-            std::fs::write(p, bytes).map_err(|e| RtError(format!("Scrittura di {}: {}", p.display(), e)))?;
+            std::fs::write(p, bytes).map_err(|e| RtError::Refused(format!("Scrittura di {}: {}", p.display(), e)))?;
             if response.is_empty() {
                 return Ok("Comandi scritti per il programma di collegamento".into());
             }
@@ -204,30 +205,34 @@ fn send(transport: &Transport, body: &str, error_marker: &str) -> Result<String>
                     break r.iter().map(|&b| b as char).collect::<String>();
                 }
                 if start.elapsed() > Duration::from_millis(*timeout_ms as u64) {
-                    return Err(RtError(format!("Nessuna risposta dal registratore entro {} secondi ({})", timeout_ms / 1000, response)));
+                    return Err(RtError::Unconfirmed(format!("nessuna risposta entro {} secondi ({})", timeout_ms / 1000, response)));
                 }
                 std::thread::sleep(Duration::from_millis(200));
             }
         }
         Transport::Http { host, port, path, content_type, timeout_ms } => {
-            let addr = (host.as_str(), *port).to_socket_addrs().map_err(|e| RtError(format!("Indirizzo {}: {}", host, e)))?.next().ok_or_else(|| RtError("Indirizzo non valido".into()))?;
+            let addr = (host.as_str(), *port).to_socket_addrs().map_err(|e| RtError::Refused(format!("Indirizzo {}: {}", host, e)))?.next().ok_or_else(|| RtError::Refused("Indirizzo non valido".into()))?;
             let to = Duration::from_millis(*timeout_ms as u64);
-            let mut s = TcpStream::connect_timeout(&addr, to).map_err(|e| RtError(format!("Collegamento a {}:{}: {}", host, port, e)))?;
+            let mut s = TcpStream::connect_timeout(&addr, to).map_err(|e| RtError::Refused(format!("Collegamento a {}:{}: {}", host, port, e)))?;
             s.set_read_timeout(Some(to)).ok();
             let ct = if content_type.is_empty() { "text/plain" } else { content_type.as_str() };
             let req = format!("POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", if path.is_empty() { "/" } else { path }, host, ct, body.len(), body);
-            s.write_all(req.as_bytes()).map_err(|e| RtError(e.to_string()))?;
+            // da qui in poi il registratore può aver ricevuto i comandi
+            s.write_all(req.as_bytes()).map_err(|e| RtError::Unconfirmed(format!("invio interrotto ({})", e)))?;
             let mut buf = Vec::new();
             let _ = s.read_to_end(&mut buf);
             let text = String::from_utf8_lossy(&buf).to_string();
             if !text.starts_with("HTTP/1.1 2") && !text.starts_with("HTTP/1.0 2") {
-                return Err(RtError(format!("Risposta del registratore: {}", text.lines().next().unwrap_or("vuota"))));
+                let line = text.lines().next().unwrap_or("vuota").to_string();
+                let refused = line.starts_with("HTTP/1.1 4") || line.starts_with("HTTP/1.0 4");
+                let m = format!("risposta del registratore: {}", line);
+                return Err(if refused { RtError::Refused(m) } else { RtError::Unconfirmed(m) });
             }
             text.split("\r\n\r\n").nth(1).unwrap_or("").to_string()
         }
     };
     if !error_marker.is_empty() && resp.contains(error_marker) {
-        return Err(RtError(format!("Il registratore ha segnalato un errore: {}", resp.trim())));
+        return Err(RtError::Refused(format!("Il registratore ha segnalato un errore: {}", resp.trim())));
     }
     Ok(resp)
 }
@@ -239,7 +244,7 @@ pub fn emit(transport: &Transport, t: &Templates, r: &Receipt) -> Result<RtOutco
 
 pub fn closure(transport: &Transport, t: &Templates) -> Result<String> {
     if t.closure.trim().is_empty() {
-        return Err(RtError("Modello della chiusura giornaliera non indicato".into()));
+        return Err(RtError::Refused("Modello della chiusura giornaliera non indicato".into()));
     }
     let nl = if t.newline.is_empty() { "\r\n" } else { t.newline.as_str() };
     send(transport, &format!("{}{}", t.closure, nl), &t.error_marker).map(|r| format!("Chiusura giornaliera inviata. {}", r.trim()))

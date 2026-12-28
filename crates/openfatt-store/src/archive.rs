@@ -106,8 +106,9 @@ impl Store {
                     if dir == Direction::Out && !e.status.is_final_ok() {
                         continue;
                     }
+                    let e = self.einvoice(e.id)?;
                     let (name, data) = e.stored_file();
-                    let path = format!("{}/{}", folder, name);
+                    let path = format!("{}/{}", folder, base_name(&name));
                     let hash = add(&mut zip, &path, data)?;
                     count += 1;
                     index.push_str(&format!(
@@ -128,7 +129,7 @@ impl Store {
                     let mut st = self.conn().prepare("SELECT file_name, raw FROM einvoice_events WHERE einvoice_id = ?1 AND raw IS NOT NULL ORDER BY id")?;
                     let events: Vec<(String, Vec<u8>)> = st.query_map([e.id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<std::result::Result<_, _>>()?;
                     for (fname, raw) in events {
-                        let p = format!("{}/ricevute_sdi/{}", folder, fname);
+                        let p = format!("{}/ricevute_sdi/{}", folder, base_name(&fname));
                         let h = add(&mut zip, &p, &raw)?;
                         index.push_str(&format!("    <Ricevuta nomeFile=\"{}\" impronta=\"{}\"/>\n", esc(&p), h));
                     }
@@ -141,8 +142,9 @@ impl Store {
             }
             add(&mut zip, "indice.xml", index.as_bytes())?;
             let readme = format!(
-                "Pacchetto di versamento delle fatture elettroniche {}\r\n\r\nContiene {} fatture (cartelle emesse e ricevute), le ricevute dello SdI e indice.xml con metadati e impronte SHA-256.\r\nConsegnarlo al conservatore accreditato scelto entro il termine di legge (tre mesi dal termine di presentazione della dichiarazione dei redditi).\r\nLe fatture transitate dallo SdI possono essere conservate gratuitamente anche dal servizio dell'Agenzia delle Entrate, previa adesione sul portale Fatture e Corrispettivi.\r\n",
-                year, count
+                "Pacchetto di versamento delle fatture elettroniche {}\r\n\r\nContiene {} (cartelle emesse e ricevute), le ricevute dello SdI e indice.xml con metadati e impronte SHA-256.\r\nConsegnarlo al conservatore accreditato scelto entro il termine di legge (tre mesi dal termine di presentazione della dichiarazione dei redditi).\r\nLe fatture transitate dallo SdI possono essere conservate gratuitamente anche dal servizio dell'Agenzia delle Entrate, previa adesione sul portale Fatture e Corrispettivi.\r\n",
+                year,
+                openfatt_core::count(count, "fattura", "fatture")
             );
             add(&mut zip, "LEGGIMI.txt", readme.as_bytes())?;
             add(&mut zip, "manuale_conservazione_bozza.txt", conservation_manual(&company.display_name(), &cs, year).as_bytes())?;
@@ -155,7 +157,7 @@ impl Store {
             "INSERT INTO conservation(year, created_at, file_name, count, hash, status) VALUES (?1, ?2, ?3, ?4, ?5, 'PREPARATO')",
             params![year, now_sql(), file_name, count as i64, hash],
         )?;
-        self.audit("conservation", year as i64, "package", &format!("{} documenti, {}", count, hash))?;
+        self.audit("conservation", year as i64, "package", &format!("{}: {}, impronta {}", year, openfatt_core::count(count, "fattura", "fatture"), hash))?;
         Ok(ConservationPackage { file_name, zip, count, hash })
     }
 
@@ -212,6 +214,7 @@ impl Store {
     /// programma come quelli scaricati dal cassetto fiscale.
     pub fn accountant_package(&self, from: chrono::NaiveDate, to: chrono::NaiveDate, with_csv: bool) -> Result<AccountantPackage> {
         use crate::accounting::{csv_cell, num2};
+        use openfatt_interop::csv::for_excel;
         if to < from {
             return Err(StoreError::Invalid("Il periodo finisce prima di cominciare".into()));
         }
@@ -282,15 +285,16 @@ impl Store {
                     } else if !in_period(&e.created_at) {
                         continue;
                     }
+                    let e = self.einvoice(e.id)?;
                     let (name, data) = e.stored_file();
-                    let path = format!("{}/{}", folder, name);
+                    let path = format!("{}/{}", folder, base_name(&name));
                     let hash = add(&mut zip, &path, data)?;
                     if dir == Direction::Out {
                         issued += 1;
                         let mut st = self.conn().prepare("SELECT file_name, raw FROM einvoice_events WHERE einvoice_id = ?1 AND raw IS NOT NULL ORDER BY id")?;
                         let events: Vec<(String, Vec<u8>)> = st.query_map([e.id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<std::result::Result<_, _>>()?;
                         for (fname, raw) in events {
-                            add(&mut zip, &format!("{}/ricevute_sdi/{}", folder, fname), &raw)?;
+                            add(&mut zip, &format!("{}/ricevute_sdi/{}", folder, base_name(&fname)), &raw)?;
                         }
                     } else {
                         received += 1;
@@ -322,18 +326,18 @@ impl Store {
                     if left_out.is_empty() { String::new() } else { format!(" ({} emesse ancora senza esito valido)", left_out.len()) }
                 )));
             }
-            add(&mut zip, "elenco.csv", csv.as_bytes())?;
+            add(&mut zip, "elenco.csv", for_excel(&csv).as_bytes())?;
             if with_csv {
-                add(&mut zip, "prima_nota.csv", self.ledger_export_csv(from, to)?.as_bytes())?;
-                add(&mut zip, "registri_iva.csv", self.vat_export_csv(from, to)?.as_bytes())?;
+                add(&mut zip, "prima_nota.csv", for_excel(&self.ledger_export_csv(from, to)?).as_bytes())?;
+                add(&mut zip, "registri_iva.csv", for_excel(&self.vat_export_csv(from, to)?).as_bytes())?;
             }
             let mut readme = format!(
-                "Fatture elettroniche di {} dal {} al {}\r\n\r\nemesse/: {} fatture emesse diventate valide ai fini fiscali nel periodo, con le ricevute dello SdI (comprese quelle di fine periodo precedente con l'esito arrivato in questo).\r\nricevute/: {} fatture arrivate nel periodo (anche con data precedente).\r\nelenco.csv: riepilogo di ogni file con l'impronta SHA-256.\r\n",
+                "Fatture elettroniche di {} dal {} al {}\r\n\r\nemesse/: {} ai fini fiscali nel periodo, con le ricevute dello SdI (comprese quelle di fine periodo precedente con l'esito arrivato in questo).\r\nricevute/: {} nel periodo (anche con data precedente).\r\nelenco.csv: riepilogo di ogni file con l'impronta SHA-256.\r\n",
                 company.display_name(),
                 from.format("%d/%m/%Y"),
                 to.format("%d/%m/%Y"),
-                issued,
-                received
+                openfatt_core::count(issued, "fattura emessa diventata valida", "fatture emesse diventate valide"),
+                openfatt_core::count(received, "fattura arrivata", "fatture arrivate")
             );
             if with_csv {
                 readme.push_str("prima_nota.csv e registri_iva.csv: movimenti e registri del periodo con i codici del piano dei conti dello studio.\r\n");
@@ -348,8 +352,17 @@ impl Store {
             zip.finish().map_err(|e| StoreError::Invalid(e.to_string()))?;
         }
         let file_name = format!("fatture_{}_{}_{}.zip", crate::archive::file_safe(&company.display_name()), from.format("%Y%m%d"), to.format("%Y%m%d"));
-        self.audit("einvoices", 0, "accountant_package", &format!("{} emesse, {} ricevute, {} - {}", issued, received, from, to))?;
+        self.audit("einvoices", 0, "accountant_package", &format!("{} emesse, {} ricevute, dal {} al {}", issued, received, crate::day(from), crate::day(to)))?;
         Ok(AccountantPackage { file_name, zip: buf.into_inner(), issued, received, left_out })
+    }
+}
+
+/// Nome del file senza cartelle: i nomi li sceglie chi manda le fatture, e in uno ZIP un nome
+/// con "../" finirebbe fuori dalla cartella di chi lo apre.
+fn base_name(name: &str) -> &str {
+    match name.rsplit(['/', '\\']).next().map(str::trim) {
+        None | Some("" | "." | "..") => "file",
+        Some(n) => n,
     }
 }
 

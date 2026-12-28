@@ -62,7 +62,77 @@ fn epson_response_parsing() {
     assert_eq!(o.z_number, "12");
     let ko = r#"<?xml version="1.0"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><response success="false" code="EPTR_REC_EMPTY" status="0"/></s:Body></s:Envelope>"#;
     let e = epson::parse_response(ko).unwrap_err();
-    assert!(e.0.contains("carta esaurita"));
+    assert!(e.message().contains("carta esaurita") && !e.unconfirmed());
+    // la stampante non ha risposto alla scheda di rete: può aver stampato lo stesso
+    let dubbio = ko.replace("EPTR_REC_EMPTY", "LAN_TIME_OUT");
+    assert!(epson::parse_response(&dubbio).unwrap_err().unconfirmed());
+    assert!(epson::parse_response("").unwrap_err().unconfirmed());
+}
+
+#[test]
+fn importi_esatti_anche_quando_quantita_per_prezzo_non_torna() {
+    let line = |qty, unit_price, discount| ReceiptLine { description: "Pane".into(), qty, unit_price, discount, discount_label: "SC".into(), vat_rate: dec!(4), natura: None, department: 3, refund: false };
+    // 3 pezzi a 10,00 in tutto: 3 x 3,33 farebbe 9,99
+    let l = line(dec!(3), dec!(4), dec!(2));
+    assert_eq!(l.exact(l.total()), (dec!(1), dec!(10.00), "3 x Pane".to_string()));
+    // sconto che torna: quantità e prezzo scontato
+    let l = line(dec!(2), dec!(4), dec!(2));
+    assert_eq!(l.exact(l.total()), (dec!(2), dec!(3), "Pane".to_string()));
+    // merce a peso: resta il prezzo al chilo vero (15,91 e non 15,90, che darebbe lo stesso importo)
+    let l = line(dec!(0.346), dec!(15.91), dec!(0));
+    assert_eq!(l.total(), dec!(5.50));
+    assert_eq!(l.exact(l.total()), (dec!(0.346), dec!(15.91), "Pane".to_string()));
+    // su ogni registratore la somma delle righe è il totale della vendita
+    let r = Receipt { lines: vec![line(dec!(3), dec!(4), dec!(2)), line(dec!(7), dec!(1.99), dec!(0.61))], total: dec!(23.32), ..sample() };
+    let xml = epson::receipt_xml(&r);
+    let doc = roxmltree::Document::parse(&xml).unwrap();
+    let num = |s: &str| openfatt_core::money::parse_dec(s).unwrap();
+    let sum: Decimal = doc.descendants().filter(|n| n.has_tag_name("printRecItem")).map(|n| openfatt_core::money::round2(num(n.attribute("quantity").unwrap()) * num(n.attribute("unitPrice").unwrap()))).sum();
+    assert_eq!(sum, r.total);
+}
+
+#[test]
+fn senza_risposta_l_esito_resta_da_controllare() {
+    use std::io::Read;
+    // registratore che riceve la vendita e chiude il collegamento senza rispondere
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = server.local_addr().unwrap().port();
+    let t = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut c, _) = server.accept().unwrap();
+            let mut b = [0u8; 65536];
+            let _ = c.read(&mut b);
+        }
+    });
+    let cfg = RtConfig { driver: Driver::EpsonXml { host: "127.0.0.1".into(), port, timeout_ms: 2000 }, ..Default::default() };
+    assert!(emit(&cfg, &sample()).unwrap_err().unconfirmed());
+    let cfg = RtConfig { driver: Driver::Template { transport: template::Transport::Http { host: "127.0.0.1".into(), port, path: "/".into(), content_type: String::new(), timeout_ms: 2000 }, templates: Default::default() }, ..Default::default() };
+    assert!(emit(&cfg, &sample()).unwrap_err().unconfirmed());
+    t.join().unwrap();
+    // spento: la vendita non è mai partita
+    let cfg = RtConfig { driver: Driver::EpsonXml { host: "127.0.0.1".into(), port: 9, timeout_ms: 2000 }, ..Default::default() };
+    assert!(!emit(&cfg, &sample()).unwrap_err().unconfirmed());
+}
+
+#[test]
+fn resi_e_lotteria_solo_dove_si_possono_trasmettere() {
+    let mut r = sample();
+    r.lines[0].refund = true;
+    let dir = std::env::temp_dir().join(format!("ga-rt-resi-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("cmd.txt");
+    let tpl = |line: &str| RtConfig { driver: Driver::Template { transport: template::Transport::File { path: path.display().to_string(), response: String::new(), timeout_ms: 500 }, templates: template::Templates { line: line.into(), ..Default::default() } }, ..Default::default() };
+    // modello senza {refund}: il reso partirebbe come una vendita
+    assert!(emit(&tpl("R{dept} {price}"), &r).is_err());
+    assert!(!path.exists());
+    assert!(emit(&tpl("R{dept} {price} RESO={refund}"), &r).is_ok());
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(tpl("R{dept}").cannot_send("ABCD1234", false).is_some());
+    assert!(tpl("R{dept} {lottery}").cannot_send("ABCD1234", false).is_none());
+    let ini = RtConfig { driver: Driver::IniAdapter { exe: String::new(), port: String::new(), ip: String::new() }, ..Default::default() };
+    assert!(ini.cannot_send("ABCD1234", false).is_some() && ini.cannot_send("", true).is_none());
+    r.refund_of = Some(("99MEX012345".into(), "0012".into(), "0034".into(), "05-11-2026".into()));
+    assert!(ini::to_ini(&r, "", "").contains("MsgCortesia=RESO DOC. 0012-0034 DEL 05-11-2026 99MEX012345#0D#0AGrazie e"));
 }
 
 #[test]
@@ -91,4 +161,7 @@ fn departments() {
     assert_eq!(cfg.department_for(dec!(10.00), None), 2);
     assert_eq!(cfg.department_for(dec!(0), Some("N4")), 7);
     assert_eq!(cfg.department_for(dec!(0), Some("N2.2")), 1);
+    // sul registratore le nature sono senza dettaglio
+    cfg.departments.push(DepartmentMap { key: "n2".into(), department: 8 });
+    assert_eq!(cfg.department_for(dec!(0), Some("N2.2")), 8);
 }

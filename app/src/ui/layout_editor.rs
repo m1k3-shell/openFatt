@@ -11,7 +11,7 @@ use openfatt_core::model::DocKind;
 use openfatt_pdf::freeform::{ColKey, FieldKind, FreeColumn, FreeField, FreeLayout};
 
 use super::theme::{self, icon};
-use super::widgets::GRAY;
+use super::widgets::{self, GRAY};
 use super::Ctx;
 use crate::printing;
 
@@ -86,7 +86,7 @@ pub fn section(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut EditorState) {
                     st.editing = Some((None, c));
                     st.bg = None;
                 }
-                if ui.small_button(icon::TRASH).on_hover_text("Elimina").clicked() {
+                if theme::row_button(ui, icon::TRASH, "Elimina").clicked() {
                     st.confirm_delete = Some(i);
                 }
             });
@@ -123,15 +123,28 @@ pub fn section(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut EditorState) {
     editor_window(ui.ctx(), cx, st, &mut list);
 }
 
+/// Nome di una colonna o di un campo nell'anteprima della pagina: se lo spazio non basta finisce
+/// con i puntini invece di coprire il nome accanto.
+fn name_in(painter: &egui::Painter, area: Rect, align: egui::Align2, name: &str, size: f32, color: Color32) {
+    let mut job = egui::text::LayoutJob::simple_singleline(name.to_string(), egui::FontId::proportional(size), color);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(area.width().max(0.0));
+    let text = painter.layout_job(job);
+    let at = align.align_size_within_rect(text.size(), area).min;
+    painter.with_clip_rect(area.expand(1.0)).galley(at, text, color);
+}
+
 fn editor_window(ctx: &egui::Context, cx: &mut Ctx, st: &mut EditorState, list: &mut Vec<FreeLayout>) {
     let Some((pos, l)) = &mut st.editing else { return };
     let mut close = false;
     let mut open = true;
-    crate::ui::theme::window(format!("{}  {}", icon::LAYOUT, l.name)).open(&mut open).fixed_size(ctx.screen_rect().size() * egui::vec2(0.94, 0.86)).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).collapsible(false).show(ctx, |ui| {
+    // al contenuto si aggiungono la barra del titolo e i margini
+    let screen = ctx.screen_rect().size();
+    let room = egui::vec2(screen.x * 0.94, (screen.y * 0.86).min(screen.y - 90.0));
+    crate::ui::theme::window(format!("{}  {}", icon::LAYOUT, l.name)).open(&mut open).fixed_size(room).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
         // ---- barra superiore
         ui.horizontal_wrapped(|ui| {
             ui.label("Nome");
-            ui.add(egui::TextEdit::singleline(&mut l.name).desired_width(180.0));
+            widgets::sized(ui, egui::TextEdit::singleline(&mut l.name), 180.0);
             ui.label("Foglio");
             egui::ComboBox::from_id_salt("le_page").selected_text(format!("{} x {} mm", l.page_w, l.page_h)).show_ui(ui, |ui| {
                 for (n, w, h) in [("A4", 210.0, 297.0), ("A5 verticale", 148.0, 210.0), ("A5 orizzontale", 210.0, 148.0), ("Lettera", 216.0, 279.0)] {
@@ -141,14 +154,14 @@ fn editor_window(ctx: &egui::Context, cx: &mut Ctx, st: &mut EditorState, list: 
                     }
                 }
             });
-            ui.add(egui::DragValue::new(&mut l.page_w).range(50.0..=420.0).suffix(" mm").speed(0.5));
-            ui.add(egui::DragValue::new(&mut l.page_h).range(50.0..=600.0).suffix(" mm").speed(0.5));
+            ui.add(widgets::drag(&mut l.page_w).range(50.0..=420.0).suffix(" mm").speed(0.5));
+            ui.add(widgets::drag(&mut l.page_h).range(50.0..=600.0).suffix(" mm").speed(0.5));
             ui.separator();
             ui.checkbox(&mut l.preprinted, "Modulo prestampato (stampa solo i dati)");
             if l.preprinted {
                 ui.label("Correzione stampante");
-                ui.add(egui::DragValue::new(&mut l.offset_x).range(-20.0..=20.0).suffix(" mm →").speed(0.1));
-                ui.add(egui::DragValue::new(&mut l.offset_y).range(-20.0..=20.0).suffix(" mm ↓").speed(0.1));
+                ui.add(widgets::drag(&mut l.offset_x).range(-20.0..=20.0).suffix(" mm →").speed(0.1));
+                ui.add(widgets::drag(&mut l.offset_y).range(-20.0..=20.0).suffix(" mm ↓").speed(0.1));
             }
         });
         ui.horizontal_wrapped(|ui| {
@@ -164,7 +177,7 @@ fn editor_window(ctx: &egui::Context, cx: &mut Ctx, st: &mut EditorState, list: 
             }
         });
         ui.horizontal(|ui| {
-            egui::menu::menu_custom_button(ui, theme::button_widget(icon::PLUS, "Aggiungi campo"), |ui| {
+            theme::menu_with(ui, theme::button_widget(icon::PLUS, "Aggiungi campo"), |ui| {
                 for k in FieldKind::ALL {
                     if ui.button(k.label()).clicked() {
                         ui.close_menu();
@@ -200,7 +213,7 @@ fn editor_window(ctx: &egui::Context, cx: &mut Ctx, st: &mut EditorState, list: 
                 }
             }
             if !l.background.is_empty() {
-                if ui.button("Togli la scansione").clicked() {
+                if theme::button(ui, icon::TRASH, "Togli la scansione").clicked() {
                     l.background.clear();
                     st.bg = None;
                 }
@@ -249,6 +262,7 @@ fn editor_window(ctx: &egui::Context, cx: &mut Ctx, st: &mut EditorState, list: 
             let page = resp.rect;
             let to_px = |x: f32, y: f32| Pos2::new(page.left() + x * scale, page.top() + y * scale);
             painter.rect_filled(page, 0, Color32::WHITE);
+            super::dark::keep(ui, page, 0.0);
             painter.rect_stroke(page, 0, Stroke::new(1.0_f32, theme::BORDER), egui::StrokeKind::Outside);
             // sfondo
             if !l.background.is_empty() {
@@ -272,9 +286,10 @@ fn editor_window(ctx: &egui::Context, cx: &mut Ctx, st: &mut EditorState, list: 
                 for c in &t.columns {
                     let x = r.left() + c.x * scale;
                     painter.line_segment([Pos2::new(x, r.top()), Pos2::new(x, r.bottom())], Stroke::new(0.5_f32, theme::ACCENT));
-                    painter.text(Pos2::new(x + 2.0, r.top() + 2.0), egui::Align2::LEFT_TOP, c.key.label(), egui::FontId::proportional(10.0), theme::ACCENT);
+                    let head = Rect::from_min_max(Pos2::new(x + 2.0, r.top() + 2.0), Pos2::new((x + c.w * scale - 1.0).min(r.right()), r.top() + 16.0));
+                    name_in(&painter, head, egui::Align2::LEFT_TOP, c.key.label(), 10.0, theme::ACCENT);
                 }
-                painter.text(r.center(), egui::Align2::CENTER_CENTER, "Righe del documento", egui::FontId::proportional(13.0), theme::ACCENT);
+                name_in(&painter, r.shrink(4.0), egui::Align2::CENTER_CENTER, "Righe del documento", 13.0, theme::ACCENT);
                 let id = ui.id().with("table_area");
                 let body = ui.interact(r, id, Sense::click_and_drag());
                 if body.clicked() || body.drag_started() {
@@ -312,7 +327,14 @@ fn editor_window(ctx: &egui::Context, cx: &mut Ctx, st: &mut EditorState, list: 
                     k => k.label().to_string(),
                 };
                 let fs = (f.size * scale * 0.35).clamp(8.0, 16.0);
-                painter.with_clip_rect(r).text(r.left_top() + Vec2::new(2.0, 1.0), egui::Align2::LEFT_TOP, label, egui::FontId::proportional(fs), color);
+                // un riquadro di solito contiene altri campi: il suo nome sta in basso a sinistra, dove non
+                // copre né loro né gli angoli da trascinare
+                // (e se il foglio è piccolo non si scrive)
+                let frame = f.kind == FieldKind::Box;
+                if !frame || r.height() > 30.0 {
+                    let align = if frame { egui::Align2::LEFT_BOTTOM } else { egui::Align2::LEFT_TOP };
+                    name_in(&painter, r.shrink2(Vec2::new(2.0, 1.0)), align, &label, fs, color);
+                }
                 let id = ui.id().with(("field", i));
                 let body = ui.interact(r, id, Sense::click_and_drag());
                 if body.clicked() || body.drag_started() {
@@ -379,7 +401,7 @@ fn properties(ui: &mut egui::Ui, l: &mut FreeLayout, sel: &mut Option<Sel>) {
             egui::Grid::new("le_table").num_columns(2).show(ui, |ui| {
                 for (lbl, v) in [("Sinistra", &mut t.x), ("Alto", &mut t.y), ("Larghezza", &mut t.w), ("Altezza", &mut t.h), ("Altezza riga", &mut t.row_h), ("Carattere", &mut t.size)] {
                     ui.label(lbl);
-                    ui.add(egui::DragValue::new(v).speed(0.25).range(0.0..=600.0));
+                    ui.add(widgets::drag(v).speed(0.25).range(0.0..=600.0));
                     ui.end_row();
                 }
             });
@@ -394,17 +416,17 @@ fn properties(ui: &mut egui::Ui, l: &mut FreeLayout, sel: &mut Option<Sel>) {
                             ui.selectable_value(&mut c.key, k, k.label());
                         }
                     });
-                    ui.add(egui::DragValue::new(&mut c.x).speed(0.25).range(0.0..=400.0).prefix("da "));
-                    ui.add(egui::DragValue::new(&mut c.w).speed(0.25).range(2.0..=400.0).prefix("l "));
-                    if ui.small_button(icon::TRASH).clicked() {
+                    ui.add(widgets::drag(&mut c.x).speed(0.25).range(0.0..=400.0).prefix("da "));
+                    ui.add(widgets::drag(&mut c.w).speed(0.25).range(2.0..=400.0).prefix("l "));
+                    if theme::row_button(ui, icon::TRASH, "Elimina").clicked() {
                         remove = Some(i);
                     }
                 });
                 ui.horizontal(|ui| {
                     ui.add_space(96.0);
-                    ui.radio_value(&mut c.align, 0, "sx");
-                    ui.radio_value(&mut c.align, 1, "centro");
-                    ui.radio_value(&mut c.align, 2, "dx");
+                    theme::choice(ui, &mut c.align, 0, "sx");
+                    theme::choice(ui, &mut c.align, 1, "centro");
+                    theme::choice(ui, &mut c.align, 2, "dx");
                 });
             }
             if let Some(i) = remove {
@@ -438,26 +460,26 @@ fn properties(ui: &mut egui::Ui, l: &mut FreeLayout, sel: &mut Option<Sel>) {
                             ui.selectable_value(&mut f.text, k.to_string(), k);
                         }
                     });
-                    ui.add(egui::TextEdit::singleline(&mut f.text).desired_width(240.0));
+                    widgets::sized(ui, egui::TextEdit::singleline(&mut f.text), 240.0);
                 }
                 FieldKind::DocNumber | FieldKind::DocDate | FieldKind::PageNumber => {
                     ui.label("Testo prima del valore (es. \"N. \")");
-                    ui.add(egui::TextEdit::singleline(&mut f.text).desired_width(240.0));
+                    widgets::sized(ui, egui::TextEdit::singleline(&mut f.text), 240.0);
                 }
                 _ => {}
             }
             egui::Grid::new("le_field").num_columns(2).show(ui, |ui| {
                 for (lbl, v) in [("Sinistra (mm)", &mut f.x), ("Alto (mm)", &mut f.y), ("Larghezza", &mut f.w), ("Altezza", &mut f.h), ("Carattere (pt)", &mut f.size)] {
                     ui.label(lbl);
-                    ui.add(egui::DragValue::new(v).speed(0.25).range(0.0..=600.0));
+                    ui.add(widgets::drag(v).speed(0.25).range(0.0..=600.0));
                     ui.end_row();
                 }
             });
             ui.horizontal(|ui| {
                 ui.checkbox(&mut f.bold, "grassetto");
-                ui.radio_value(&mut f.align, 0, "sx");
-                ui.radio_value(&mut f.align, 1, "centro");
-                ui.radio_value(&mut f.align, 2, "dx");
+                theme::choice(ui, &mut f.align, 0, "sx");
+                theme::choice(ui, &mut f.align, 1, "centro");
+                theme::choice(ui, &mut f.align, 2, "dx");
             });
             ui.checkbox(&mut f.on_preprinted, "Stampa anche sul modulo prestampato");
             ui.checkbox(&mut f.last_page_only, "Solo nell'ultima pagina");

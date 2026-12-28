@@ -181,16 +181,26 @@ pub fn method_combo(ui: &mut egui::Ui, id: &str, mp: &mut String, account: &mut 
     }
 }
 
+/// Come si distribuisce l'importo ricevuto.
+const ORDER: &str = "L'importo va prima alle scadenze in cima (quelle scelte, poi le più vecchie); si corregge riga per riga.";
+
 /// Finestra di registrazione. Restituisce true quando va chiusa.
 pub fn form_window(ctx: &egui::Context, cx: &mut Ctx, f: &mut PayForm, accounts: &[String], parties: &[(Option<i64>, String)]) -> bool {
     let mut close = false;
     let verb = if f.receivable { "incasso" } else { "pagamento" };
     let title = format!("{}  Registra {}", icon::HAND_COINS, verb);
-    crate::ui::theme::window(title).id(egui::Id::new("pay_form")).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).default_width(860.0).show(ctx, |ui| {
-        ui.set_width(860.0);
-        // cliente o fornitore
+    crate::ui::theme::window(title).id(egui::Id::new("pay_form")).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).default_width(860.0).show(ctx, |ui| {
+        ui.set_width((ctx.screen_rect().width() - 64.0).min(860.0));
+        // i nomi a sinistra sono larghi uguali: il cliente resta in colonna con gli altri campi
+        let name = |ui: &mut egui::Ui, text: RichText| {
+            ui.horizontal(|ui| {
+                ui.set_min_width(112.0);
+                ui.label(text);
+            });
+        };
         ui.horizontal(|ui| {
-            ui.label(theme::muted(if f.receivable { "Cliente" } else { "Fornitore" }));
+            ui.spacing_mut().item_spacing.x = 14.0;
+            name(ui, RichText::new(if f.receivable { "Cliente" } else { "Fornitore" }));
             let current = f.party.as_ref().map(|p| p.1.clone()).unwrap_or_else(|| "Scegliere...".into());
             let mut chosen = None;
             egui::ComboBox::from_id_salt("pay_party").selected_text(theme::medium(current)).width(360.0).height(400.0).show_ui(ui, |ui| {
@@ -204,31 +214,24 @@ pub fn form_window(ctx: &egui::Context, cx: &mut Ctx, f: &mut PayForm, accounts:
                 f.load_party(cx.store, id, &name, &[]);
             }
             if f.party.is_some() {
-                ui.label(theme::muted(format!("{} scadenze aperte · da saldare € {}", f.lines.len(), eur(f.open_total()))));
+                ui.label(theme::muted(format!("{} · da saldare € {}", widgets::count(f.lines.len(), "scadenza aperta", "scadenze aperte"), eur(f.open_total()))));
             }
         });
         ui.add_space(8.0);
         egui::Grid::new("pay_head").num_columns(4).spacing([14.0, 8.0]).show(ui, |ui| {
-            ui.label("Data");
+            name(ui, RichText::new("Data"));
             widgets::date_field(ui, "pay_date", &mut f.date);
             ui.label("Modalità");
             method_combo(ui, "pay_mp", &mut f.mp_code, &mut f.account);
             ui.end_row();
-            ui.label("Conto");
-            ui.horizontal(|ui| {
-                egui::ComboBox::from_id_salt("pay_acc").selected_text(f.account.clone()).width(120.0).show_ui(ui, |ui| {
-                    for a in accounts {
-                        ui.selectable_value(&mut f.account, a.clone(), a);
-                    }
-                });
-                ui.add(egui::TextEdit::singleline(&mut f.account).desired_width(110.0).hint_text("o nuovo conto"));
-            });
+            name(ui, RichText::new("Conto"));
+            widgets::account_field(ui, &mut f.account, accounts, 160.0);
             ui.label("Riferimento");
-            ui.add(egui::TextEdit::singleline(&mut f.reference).desired_width(260.0).hint_text(reference_hint(&f.mp_code)));
+            widgets::sized(ui, egui::TextEdit::singleline(&mut f.reference).hint_text(reference_hint(&f.mp_code)), 260.0);
             ui.end_row();
-            ui.label(theme::medium(if f.receivable { "Importo ricevuto" } else { "Importo pagato" }));
-            ui.horizontal(|ui| {
-                if widgets::dec_field(ui, "pay_received", &mut f.received, 120.0, 2) {
+            name(ui, theme::medium(if f.receivable { "Importo ricevuto" } else { "Importo pagato" }));
+            theme::row(ui, theme::BUTTON, |ui| {
+                if widgets::money_field(ui, "pay_received", &mut f.received, 120.0, 2) {
                     f.spread();
                 }
                 if theme::ghost(ui, !f.lines.is_empty(), icon::CHECKS, "Tutto").on_hover_text("Salda tutte le scadenze aperte").clicked() {
@@ -236,10 +239,10 @@ pub fn form_window(ctx: &egui::Context, cx: &mut Ctx, f: &mut PayForm, accounts:
                     f.spread();
                 }
             });
-            ui.label("");
-            ui.label(theme::muted("L'importo va prima alle scadenze in cima (quelle scelte, poi le più vecchie); si corregge riga per riga."));
             ui.end_row();
         });
+        ui.add_space(2.0);
+        ui.label(theme::muted(ORDER));
         ui.add_space(10.0);
         if f.party.is_none() {
             ui.label(theme::muted(format!("Scegliere il {} per vedere le scadenze da saldare.", if f.receivable { "cliente" } else { "fornitore" })));
@@ -264,7 +267,7 @@ pub fn form_window(ctx: &egui::Context, cx: &mut Ctx, f: &mut PayForm, accounts:
             )));
             let saldate = touched.iter().filter(|l| l.left.is_zero() || l.writeoff).count();
             if saldate > 0 {
-                theme::pill(ui, &format!("{} saldate", saldate), Tone::Positive);
+                theme::pill(ui, &widgets::count(saldate, "saldata", "saldate"), Tone::Positive);
             }
             for l in &partial {
                 theme::pill(ui, &format!("acconto: su {} restano € {}", short_label(&l.due.doc_label), eur(l.left)), Tone::Warning);
@@ -301,12 +304,9 @@ fn lines_table(ui: &mut egui::Ui, f: &mut PayForm) {
     let today = chrono::Local::now().date_naive();
     let mut changed_amount = None;
     let mut changed_left = None;
-    egui::ScrollArea::vertical().max_height(320.0).auto_shrink([false, true]).show(ui, |ui| {
-        egui::Grid::new("pay_lines").num_columns(7).striped(true).spacing([12.0, 6.0]).min_col_width(20.0).show(ui, |ui| {
-            for t in ["", "Documento", "Scadenza", "Residuo", if f.compensation { "Compensato ora" } else if f.receivable { "Incassato ora" } else { "Pagato ora" }, "Resterà da saldare", "Abbuono"] {
-                ui.label(RichText::new(t).size(12.0).color(theme::MUTED));
-            }
-            ui.end_row();
+    egui::ScrollArea::both().max_height(320.0).auto_shrink([false, true]).show(ui, |ui| {
+        egui::Grid::new("pay_lines").num_columns(8).striped(true).spacing([14.0, 6.0]).min_col_width(20.0).show(ui, |ui| {
+            widgets::heads(ui, &["", "Documento", "Scadenza", ">Residuo", if f.compensation { ">Compensato ora" } else if f.receivable { ">Incassato ora" } else { ">Pagato ora" }, ">Resterà da saldare", "Abbuono"]);
             for (i, l) in f.lines.iter_mut().enumerate() {
                 let mut on = l.amount > Decimal::ZERO || l.writeoff;
                 if ui.checkbox(&mut on, "").changed() {
@@ -318,18 +318,22 @@ fn lines_table(ui: &mut egui::Ui, f: &mut PayForm) {
                 ui.label(if on { theme::medium(&l.due.doc_label) } else { RichText::new(&l.due.doc_label) });
                 let late = l.due.date < today;
                 ui.label(RichText::new(l.due.date.format("%d/%m/%Y").to_string()).color(if late { theme::NEGATIVE } else { theme::INK }));
-                ui.horizontal(|ui| {
-                    ui.label(format!("€ {}", eur(l.due.residual())));
+                super::grid::right_cell(ui, |ui| {
+                    ui.label(eur(l.due.residual()));
                     if !l.due.paid.is_zero() {
-                        ui.label(RichText::new(format!("(già pagati € {})", eur(l.due.paid))).size(11.5).color(theme::MUTED));
+                        ui.label(RichText::new(format!("(già pagati {})", eur(l.due.paid))).size(11.5).color(theme::MUTED));
                     }
                 });
-                if widgets::dec_field(ui, ("pay_amount", l.due.id), &mut l.amount, 100.0, 2) {
-                    changed_amount = Some(i);
-                }
-                if widgets::dec_field(ui, ("pay_left", l.due.id), &mut l.left, 100.0, 2) {
-                    changed_left = Some(i);
-                }
+                super::grid::right_cell(ui, |ui| {
+                    if widgets::money_field(ui, ("pay_amount", l.due.id), &mut l.amount, 100.0, 2) {
+                        changed_amount = Some(i);
+                    }
+                });
+                super::grid::right_cell(ui, |ui| {
+                    if widgets::money_field(ui, ("pay_left", l.due.id), &mut l.left, 100.0, 2) {
+                        changed_left = Some(i);
+                    }
+                });
                 let can = l.left > Decimal::ZERO && l.amount > Decimal::ZERO;
                 ui.add_enabled_ui(can || l.writeoff, |ui| {
                     ui.checkbox(&mut l.writeoff, "").on_hover_text(format!("Chiude la scadenza: i € {} che restano diventano abbuono", eur(l.left)));
@@ -385,11 +389,10 @@ pub fn comp_window(ctx: &egui::Context, cx: &mut Ctx, c: &mut CompForm) -> bool 
     let limit = c.limit();
     crate::ui::theme::window(format!("{}  Compensa la nota di credito", icon::ARROWS_LEFT_RIGHT))
         .id(egui::Id::new("comp_form"))
-        .collapsible(false)
         .resizable(false)
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .show(ctx, |ui| {
-            ui.set_width(860.0);
+            ui.set_width((ctx.screen_rect().width() - 64.0).min(860.0));
             ui.horizontal(|ui| {
                 ui.label(theme::medium(short_label(&c.credit.doc_label)));
                 ui.label(theme::muted(format!("· {}", c.credit.party_name)));
@@ -405,7 +408,7 @@ pub fn comp_window(ctx: &egui::Context, cx: &mut Ctx, c: &mut CompForm) -> bool 
                 widgets::date_field(ui, "comp_date", &mut c.form.date);
                 ui.add_space(16.0);
                 ui.label(theme::medium("Importo da compensare"));
-                if widgets::dec_field(ui, "comp_amount", &mut c.form.received, 120.0, 2) {
+                if widgets::money_field(ui, "comp_amount", &mut c.form.received, 120.0, 2) {
                     c.form.received = c.form.received.clamp(Decimal::ZERO, limit);
                     c.form.spread();
                 }
@@ -435,7 +438,7 @@ pub fn comp_window(ctx: &egui::Context, cx: &mut Ctx, c: &mut CompForm) -> bool 
             ui.add_space(6.0);
             ui.add(egui::TextEdit::singleline(&mut c.form.notes).desired_width(f32::INFINITY).hint_text("Note (facoltative)"));
             ui.add_space(10.0);
-            ui.horizontal(|ui| {
+            theme::footer(ui, |ui| {
                 if theme::primary_enabled(ui, total > Decimal::ZERO && !over, icon::CHECK, &format!("Compensa € {}", eur(total))).clicked() {
                     let allocs: Vec<Allocation> = c.form.lines.iter().filter(|l| l.amount > Decimal::ZERO).map(|l| Allocation { due_id: l.due.id, amount: l.amount, writeoff: false }).collect();
                     if cx.msgs.check(cx.store.compensate(&c.credits.iter().map(|d| d.id).collect::<Vec<_>>(), c.form.date, &allocs, &c.form.notes), &format!("Compensati € {} con {}", eur(total), short_label(&c.credit.doc_label))).is_some() {
@@ -482,7 +485,6 @@ pub fn history_window(ctx: &egui::Context, cx: &mut Ctx, h: &mut History) -> boo
     let d = h.due.clone();
     crate::ui::theme::window(format!("{}  Pagamenti di {}", icon::CLOCK_COUNTER_CLOCKWISE, short_label(&d.doc_label)))
         .id(egui::Id::new("pay_history"))
-        .collapsible(false)
         .resizable(false)
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .show(ctx, |ui| {

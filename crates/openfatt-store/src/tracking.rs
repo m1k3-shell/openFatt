@@ -88,7 +88,7 @@ impl Store {
                     if !base.lot.is_empty() {
                         let avail = lots.iter().filter(|l| l.lot == base.lot).map(|l| l.qty).sum::<Decimal>();
                         if avail < need {
-                            return Err(StoreError::Invalid(format!("{}: del lotto {} di {} nel magazzino {} sono disponibili {} (richiesti {})", label, base.lot, product.code, wh, avail.normalize(), need.normalize())));
+                            return Err(StoreError::Invalid(format!("{}: del lotto {} di {} nel magazzino {} sono disponibili {} (richiesti {})", label, base.lot, product.code, wh, openfatt_core::money::fmt_it_trim(avail, 0, 3), openfatt_core::money::fmt_it_trim(need, 0, 3))));
                         }
                         base.expiry = lots.iter().find(|l| l.lot == base.lot).and_then(|l| l.expiry);
                         push(self, base)?;
@@ -96,7 +96,7 @@ impl Store {
                         // assegnazione automatica: prima i lotti che scadono prima (FEFO)
                         let total: Decimal = lots.iter().map(|l| l.qty).sum();
                         if total < need {
-                            return Err(StoreError::Invalid(format!("{}: di {} nel magazzino {} sono disponibili {} nei lotti (richiesti {})", label, product.code, wh, total.normalize(), need.normalize())));
+                            return Err(StoreError::Invalid(format!("{}: di {} nel magazzino {} sono disponibili {} nei lotti (richiesti {})", label, product.code, wh, openfatt_core::money::fmt_it_trim(total, 0, 3), openfatt_core::money::fmt_it_trim(need, 0, 3))));
                         }
                         let mut rest = need;
                         for l in lots {
@@ -121,7 +121,7 @@ impl Store {
                     return Err(StoreError::Invalid(format!("{}: {} è gestito a numeri di serie, la quantità deve essere intera", label, product.code)));
                 }
                 if Decimal::from(list.len()) != qty {
-                    return Err(StoreError::Invalid(format!("{}: indicare {} numeri di serie per {} (indicati {})", label, qty.normalize(), product.code, list.len())));
+                    return Err(StoreError::Invalid(format!("{}: indicare {} numeri di serie per {} (indicati {})", label, openfatt_core::money::fmt_it_trim(qty, 0, 3), product.code, list.len())));
                 }
                 let mut seen = std::collections::HashSet::new();
                 for s in &list {

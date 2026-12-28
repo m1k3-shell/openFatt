@@ -46,6 +46,25 @@ impl ReceiptLine {
             t
         }
     }
+
+    /// Quantità, prezzo a due decimali e descrizione per i registratori che calcolano
+    /// l'importo come quantità × prezzo. Quando il prodotto non dà l'importo esatto (sconti e
+    /// prezzi al peso: 3 × 3,33 = 9,99 invece di 10,00) la riga va con quantità 1 e l'importo
+    /// intero, e la quantità vera si legge nella descrizione.
+    pub fn exact(&self, amount: Decimal) -> (Decimal, Decimal, String) {
+        use openfatt_core::money::{fmt_it_trim, round2};
+        let qty = self.qty.abs();
+        if qty.is_zero() {
+            return (qty, round2(self.unit_price), self.description.clone());
+        }
+        // prima il prezzo vero della riga, poi quello scontato
+        for unit in [round2(self.unit_price), round2(amount / qty)] {
+            if round2(unit * qty) == amount {
+                return (qty, unit, self.description.clone());
+            }
+        }
+        (Decimal::ONE, amount, format!("{} x {}", fmt_it_trim(qty, 0, 3), self.description.trim()))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,11 +108,28 @@ pub struct RtOutcome {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RtError(pub String);
+pub enum RtError {
+    /// Il documento commerciale non è uscito: l'invio si può ripetere.
+    Refused(String),
+    /// La vendita è partita ma non è arrivata una conferma: il documento può essere uscito lo
+    /// stesso, e ripetendo l'invio si rischia di emetterlo due volte.
+    Unconfirmed(String),
+}
+
+impl RtError {
+    pub fn message(&self) -> &str {
+        match self {
+            RtError::Refused(m) | RtError::Unconfirmed(m) => m,
+        }
+    }
+    pub fn unconfirmed(&self) -> bool {
+        matches!(self, RtError::Unconfirmed(_))
+    }
+}
 
 impl std::fmt::Display for RtError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(self.message())
     }
 }
 impl std::error::Error for RtError {}
@@ -161,11 +197,32 @@ impl Default for RtConfig {
 impl RtConfig {
     /// Reparto per un'aliquota o natura.
     pub fn department_for(&self, rate: Decimal, natura: Option<&str>) -> u32 {
-        let key = match natura {
-            Some(n) if rate.is_zero() => n.to_string(),
-            _ => rate.normalize().to_string(),
-        };
-        self.departments.iter().find(|d| d.key.trim() == key).map(|d| d.department).unwrap_or(self.default_department)
+        let find = |key: &str| self.departments.iter().find(|d| d.key.trim().eq_ignore_ascii_case(key)).map(|d| d.department);
+        match natura {
+            // sul registratore le nature non hanno il dettaglio: "N2" vale anche per N2.2
+            Some(n) if rate.is_zero() => find(n).or_else(|| find(n.split('.').next().unwrap_or(n))),
+            _ => find(&rate.normalize().to_string()),
+        }
+        .unwrap_or(self.default_department)
+    }
+
+    /// Dati della vendita che questo collegamento non sa trasmettere al registratore.
+    pub fn cannot_send(&self, lottery_code: &str, refund: bool) -> Option<&'static str> {
+        let lottery = !lottery_code.trim().is_empty();
+        match &self.driver {
+            Driver::IniAdapter { .. } if lottery => Some("L'adattatore non trasmette il codice lotteria: batterlo sul registratore"),
+            Driver::Template { templates, .. } => {
+                let all = [&templates.begin, &templates.line, &templates.payment, &templates.end];
+                if lottery && !all.iter().any(|t| t.contains("{lottery}")) {
+                    Some("I modelli del registratore non trasmettono il codice lotteria (segnaposto {lottery}): batterlo sul registratore")
+                } else if refund && !all.iter().any(|t| t.contains("{refund}")) {
+                    Some("I modelli del registratore non prevedono i resi (segnaposto {refund}): fare il reso sul registratore")
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
     }
 
     pub fn driver_label(&self) -> &'static str {
@@ -182,10 +239,16 @@ impl RtConfig {
 /// Emette il documento commerciale con il driver configurato.
 pub fn emit(cfg: &RtConfig, r: &Receipt) -> Result<RtOutcome> {
     if r.lines.is_empty() {
-        return Err(RtError("Nessuna riga da emettere".into()));
+        return Err(RtError::Refused("Nessuna riga da emettere".into()));
+    }
+    // un reso mandato come vendita farebbe incassare di nuovo invece di restituire
+    if r.lines.iter().any(|l| l.refund) {
+        if let Some(m) = cfg.cannot_send("", true) {
+            return Err(RtError::Refused(m.into()));
+        }
     }
     match &cfg.driver {
-        Driver::Manual => Err(RtError("Driver manuale: battere la vendita sul registratore e inserire gli estremi".into())),
+        Driver::Manual => Err(RtError::Refused("Driver manuale: battere la vendita sul registratore e inserire gli estremi".into())),
         Driver::Simulator { folder } => simulate(folder, r),
         Driver::IniAdapter { exe, port, ip } => ini::run_adapter(exe, port, ip, r),
         Driver::EpsonXml { host, port, timeout_ms } => {
@@ -207,20 +270,20 @@ pub fn daily_closure(cfg: &RtConfig) -> Result<String> {
         Driver::Template { transport, templates } => template::closure(transport, templates),
         Driver::Simulator { folder } => {
             let p = std::path::Path::new(folder).join(format!("chiusura_{}.txt", chrono::Local::now().format("%Y%m%d_%H%M%S")));
-            std::fs::write(&p, "CHIUSURA GIORNALIERA SIMULATA").map_err(|e| RtError(e.to_string()))?;
+            std::fs::write(&p, "CHIUSURA GIORNALIERA SIMULATA").map_err(|e| RtError::Refused(e.to_string()))?;
             Ok(format!("Chiusura simulata: {}", p.display()))
         }
-        _ => Err(RtError("Eseguire la chiusura giornaliera direttamente sul registratore".into())),
+        _ => Err(RtError::Refused("Eseguire la chiusura giornaliera direttamente sul registratore".into())),
     }
 }
 
 fn simulate(folder: &str, r: &Receipt) -> Result<RtOutcome> {
     let dir = std::path::Path::new(folder);
-    std::fs::create_dir_all(dir).map_err(|e| RtError(format!("Cartella simulatore: {}", e)))?;
+    std::fs::create_dir_all(dir).map_err(|e| RtError::Refused(format!("Cartella simulatore: {}", e)))?;
     let n = std::fs::read_dir(dir).map(|d| d.filter(|e| e.as_ref().map(|e| e.path().extension().map(|x| x == "ini").unwrap_or(false)).unwrap_or(false)).count()).unwrap_or(0) + 1;
     let stamp = chrono::Local::now().format("%Y%m%d_%H%M%S");
-    std::fs::write(dir.join(format!("scontrino_{}_{:04}.ini", stamp, n)), ini::to_ini(r, "Ethernet", "")).map_err(|e| RtError(e.to_string()))?;
-    std::fs::write(dir.join(format!("scontrino_{}_{:04}.xml", stamp, n)), epson::receipt_xml(r)).map_err(|e| RtError(e.to_string()))?;
+    std::fs::write(dir.join(format!("scontrino_{}_{:04}.ini", stamp, n)), ini::to_ini(r, "Ethernet", "")).map_err(|e| RtError::Refused(e.to_string()))?;
+    std::fs::write(dir.join(format!("scontrino_{}_{:04}.xml", stamp, n)), epson::receipt_xml(r)).map_err(|e| RtError::Refused(e.to_string()))?;
     Ok(RtOutcome { receipt_number: format!("{:04}", n), z_number: "0000".into(), serial: "SIMULATORE".into(), simulated: true, message: format!("File scritti in {}", dir.display()) })
 }
 

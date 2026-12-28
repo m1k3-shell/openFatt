@@ -91,6 +91,7 @@ impl Store {
             let old: String = self.conn().query_row("SELECT name FROM warehouses WHERE id = ?1", [w.id], |r| r.get(0))?;
             if old != w.name {
                 self.conn().execute("UPDATE stock_moves SET warehouse = ?1 WHERE warehouse = ?2", params![w.name, old])?;
+                self.conn().execute("UPDATE inventory_sessions SET warehouse = ?1 WHERE warehouse = ?2", params![w.name, old])?;
                 self.conn().execute(
                     "UPDATE documents SET data = json_set(data, '$.warehouse', ?1) WHERE json_extract(data, '$.warehouse') = ?2",
                     params![w.name, old],
@@ -118,7 +119,7 @@ impl Store {
         }
         let used: i64 = self.conn().query_row("SELECT COUNT(*) FROM stock_moves WHERE warehouse = ?1", [&w.name], |r| r.get(0))?;
         if used > 0 {
-            return Err(StoreError::Invalid(format!("Il magazzino ha {} movimenti: si può solo disattivare", used)));
+            return Err(StoreError::Invalid(format!("Il magazzino ha {}: si può solo disattivare", openfatt_core::count(used as usize, "movimento", "movimenti"))));
         }
         self.conn().execute("DELETE FROM warehouses WHERE id = ?1", [id])?;
         self.audit("warehouse", id, "delete", &w.name)?;

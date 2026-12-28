@@ -101,7 +101,7 @@ pub fn kind_area(k: openfatt_core::model::DocKind) -> Area {
 pub(crate) fn setting_area(key: &str) -> Option<Area> {
     match key {
         "archive_uid" | "prova" | "doc_line_columns" | "lists" => None,
-        "vat" | "vat_inputs" | "chart_of_accounts" | "bank" | "enasarco" => Some(Area::Accounting),
+        "vat" | "vat_inputs" | "chart_of_accounts" | "bank" | "enasarco" | "forecast" | "late_rates" | "tax_deadlines" => Some(Area::Accounting),
         "base_list_name" => Some(Area::Registry),
         "loyalty" => Some(Area::Counter),
         "shop" | "shops" => Some(Area::Sales),
@@ -391,6 +391,26 @@ impl Store {
         Ok(id)
     }
 
+    /// Numero della presenza di questa postazione nell'archivio (0 = non ancora annunciata).
+    pub fn session_id(&self) -> i64 {
+        self.session.get()
+    }
+
+    /// Toglie la presenza di un programma che non c'è più (chiuso all'improvviso) e libera i
+    /// documenti che risultavano aperti da lì. I numeri delle presenze si riusano: si guarda
+    /// anche il computer, e che fosse cominciata prima di quando quel programma era ancora vivo.
+    pub fn forget_session(&self, id: i64, host: &str, alive: NaiveDateTime) -> Result<()> {
+        if id == 0 || id == self.session.get() {
+            return Ok(());
+        }
+        let limit = alive.format("%Y-%m-%d %H:%M:%S").to_string();
+        let n = self.conn().execute("DELETE FROM sessions WHERE id = ?1 AND host = ?2 AND started_at <= ?3", params![id, host, limit])?;
+        if n > 0 {
+            self.conn().execute("DELETE FROM edit_locks WHERE session_id = ?1", [id])?;
+        }
+        Ok(())
+    }
+
     /// Segnale di presenza della postazione (da chiamare ogni minuto circa).
     pub fn heartbeat(&self) -> Result<()> {
         let id = self.session.get();
@@ -641,8 +661,20 @@ mod tests {
         assert_eq!(b.acquire_lock("document", 7).unwrap().as_deref(), Some("PC-UFFICIO"));
         a.release_lock("document", 7).unwrap();
         assert_eq!(b.acquire_lock("document", 7).unwrap(), None);
+        // il programma del magazzino è sparito, e il suo numero l'ha preso un altro computer:
+        // togliendo la vecchia presenza non si tocca quella nuova
+        let (gone, alive) = (b.session_id(), now());
         b.end_session().unwrap();
-        assert_eq!(a.active_sessions().unwrap().len(), 1);
+        let c = Store::open(&path).unwrap();
+        assert_eq!(c.start_session("PC-NEGOZIO").unwrap(), gone);
+        c.acquire_lock("document", 7).unwrap();
+        a.forget_session(gone, "PC-MAGAZZINO", alive + chrono::Duration::hours(1)).unwrap();
+        a.forget_session(gone, "PC-NEGOZIO", alive - chrono::Duration::hours(1)).unwrap();
+        assert_eq!(a.active_sessions().unwrap().len(), 2);
+        assert_eq!(a.acquire_lock("document", 7).unwrap().as_deref(), Some("PC-NEGOZIO"));
+        a.forget_session(gone, "PC-NEGOZIO", now()).unwrap();
+        assert_eq!((a.active_sessions().unwrap().len(), a.acquire_lock("document", 7).unwrap()), (1, None));
+        drop(c);
         drop(a);
         drop(b);
         let _ = std::fs::remove_dir_all(&dir);

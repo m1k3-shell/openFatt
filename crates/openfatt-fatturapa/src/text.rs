@@ -1,6 +1,7 @@
 //! Normalizzazione dei testi secondo i tipi dello schema:
 //! - "Latin": caratteri Basic Latin + Latin-1 Supplement (U+0020..U+00FF);
 //! - "BasicLatin": solo ASCII stampabile.
+//!
 //! Il simbolo dell'euro non appartiene al Latin-1 e viene sostituito da "EUR".
 
 fn map_special(c: char) -> Option<&'static str> {
@@ -45,17 +46,16 @@ fn collapse_ws(s: &str) -> String {
 /// Testo per i campi "Latin" (Latin-1). I caratteri non rappresentabili sono sostituiti.
 pub fn latin(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
+    for c in openfatt_core::translit::compose(s).chars() {
         if let Some(rep) = map_special(c) {
             out.push_str(rep);
-        } else if (c as u32) >= 0x20 && (c as u32) <= 0x7E {
-            out.push(c);
-        } else if (c as u32) >= 0xA0 && (c as u32) <= 0xFF {
+        } else if matches!(c as u32, 0x20..=0x7E | 0xA0..=0xFF) {
             out.push(c);
         } else if c == '\n' || c == '\r' || c == '\t' {
             out.push(' ');
         } else {
-            out.push('?');
+            // altre lingue: la lettera più vicina ("Łukasz" → "Lukasz")
+            out.push_str(openfatt_core::translit::near_latin(c).unwrap_or("?"));
         }
     }
     collapse_ws(&out)

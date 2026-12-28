@@ -23,57 +23,101 @@ const HELV_BOLD: [u16; 95] = [
     611, 611, 389, 556, 333, 611, 556, 778, 556, 556, 500, 389, 280, 389, 584, // 112-126
 ];
 
-/// Converte in WinAnsiEncoding (cp1252): ASCII, Latin-1 ed euro.
+/// Larghezze dei codici 0x80-0xFF (cp1252), normale e grassetto; 0 = codice non usato.
+const HELV_HIGH: [u16; 128] = [
+    556, 0, 222, 556, 333, 1000, 556, 556, 333, 1000, 667, 333, 1000, 0, 611, 0, // 80
+    0, 222, 222, 333, 333, 350, 556, 1000, 333, 1000, 500, 333, 944, 0, 500, 667, // 90
+    278, 333, 556, 556, 556, 556, 260, 556, 333, 737, 370, 556, 584, 333, 737, 333, // A0
+    400, 584, 333, 333, 333, 556, 537, 278, 333, 333, 365, 556, 834, 834, 834, 611, // B0
+    667, 667, 667, 667, 667, 667, 1000, 722, 667, 667, 667, 667, 278, 278, 278, 278, // C0
+    722, 722, 778, 778, 778, 778, 778, 584, 778, 722, 722, 722, 722, 667, 667, 611, // D0
+    556, 556, 556, 556, 556, 556, 889, 500, 556, 556, 556, 556, 278, 278, 278, 278, // E0
+    556, 556, 556, 556, 556, 556, 556, 584, 611, 556, 556, 556, 556, 500, 556, 500, // F0
+];
+
+const HELV_BOLD_HIGH: [u16; 128] = [
+    556, 0, 278, 556, 500, 1000, 556, 556, 333, 1000, 667, 333, 1000, 0, 611, 0, // 80
+    0, 278, 278, 500, 500, 350, 556, 1000, 333, 1000, 556, 333, 944, 0, 500, 667, // 90
+    278, 333, 556, 556, 556, 556, 280, 556, 333, 737, 370, 556, 584, 333, 737, 333, // A0
+    400, 584, 333, 333, 333, 611, 556, 278, 333, 333, 365, 556, 834, 834, 834, 611, // B0
+    722, 722, 722, 722, 722, 722, 1000, 722, 667, 667, 667, 667, 278, 278, 278, 278, // C0
+    722, 722, 778, 778, 778, 778, 778, 584, 778, 722, 722, 722, 722, 667, 667, 611, // D0
+    556, 556, 556, 556, 556, 556, 889, 556, 556, 556, 556, 556, 278, 278, 278, 278, // E0
+    611, 611, 611, 611, 611, 611, 611, 584, 611, 611, 611, 611, 611, 556, 611, 556, // F0
+];
+
+/// Converte in WinAnsiEncoding (cp1252). Le lettere che il font non ha diventano quelle più
+/// vicine ("Łódź" -> "Lódz"), così nomi e indirizzi stranieri restano leggibili.
 pub fn win_ansi(s: &str) -> Vec<u8> {
-    s.chars()
-        .map(|c| match c {
-            '€' => 0x80,
-            '‘' => 0x91,
-            '’' => 0x92,
-            '“' => 0x93,
-            '”' => 0x94,
-            '•' => 0x95,
-            '–' => 0x96,
-            '—' => 0x97,
-            '…' => 0x85,
-            '\t' | '\n' | '\r' => b' ',
-            c if (c as u32) < 0x20 => b' ',
-            c if (c as u32) <= 0xFF => c as u32 as u8,
-            _ => b'?',
-        })
-        .collect()
+    let mut out = Vec::with_capacity(s.len());
+    for c in openfatt_core::translit::compose(s).chars() {
+        match c {
+            ' '..='~' => out.push(c as u8),
+            // il trattino facoltativo non si stampa
+            '\u{AD}' => {}
+            '\u{A0}'..='\u{FF}' => out.push(c as u32 as u8),
+            '€' => out.push(0x80),
+            '‚' => out.push(0x82),
+            'ƒ' => out.push(0x83),
+            '„' => out.push(0x84),
+            '…' => out.push(0x85),
+            '†' => out.push(0x86),
+            '‡' => out.push(0x87),
+            '‰' => out.push(0x89),
+            'Š' => out.push(0x8A),
+            '‹' => out.push(0x8B),
+            'Œ' => out.push(0x8C),
+            'Ž' => out.push(0x8E),
+            '‘' => out.push(0x91),
+            '’' => out.push(0x92),
+            '“' => out.push(0x93),
+            '”' => out.push(0x94),
+            '•' => out.push(0x95),
+            '–' => out.push(0x96),
+            '—' => out.push(0x97),
+            '™' => out.push(0x99),
+            'š' => out.push(0x9A),
+            '›' => out.push(0x9B),
+            'œ' => out.push(0x9C),
+            'ž' => out.push(0x9E),
+            'Ÿ' => out.push(0x9F),
+            c if c.is_control() => out.push(b' '),
+            // la resa è sempre nel Latin-1: un byte per carattere
+            c => match openfatt_core::translit::near_latin(c) {
+                Some(near) => out.extend(near.chars().map(|x| x as u32 as u8)),
+                None => out.push(b'?'),
+            },
+        }
+    }
+    out
 }
 
-fn base_char_width(b: u8, bold: bool) -> u16 {
-    let table = if bold { &HELV_BOLD } else { &HELV };
-    let ascii = match b {
-        32..=126 => b,
-        0x80 => b'0', // euro: larghezza di una cifra
-        0x91 | 0x92 => b'\'',
-        0x93 | 0x94 => b'"',
-        0x96 | 0x97 => b'-',
-        0xC0..=0xC5 => b'A',
-        0xC7 => b'C',
-        0xC8..=0xCB => b'E',
-        0xCC..=0xCF => b'I',
-        0xD1 => b'N',
-        0xD2..=0xD6 | 0xD8 => b'O',
-        0xD9..=0xDC => b'U',
-        0xE0..=0xE5 => b'a',
-        0xE7 => b'c',
-        0xE8..=0xEB => b'e',
-        0xEC..=0xEF => b'i',
-        0xF1 => b'n',
-        0xF2..=0xF6 | 0xF8 => b'o',
-        0xF9..=0xFC => b'u',
-        0xB0 => b'o',
-        _ => b'n',
-    };
-    table[(ascii - 32) as usize]
+fn char_width(b: u8, bold: bool) -> u16 {
+    match b {
+        32..=126 => (if bold { &HELV_BOLD } else { &HELV })[(b - 32) as usize],
+        0x80..=0xFF => (if bold { &HELV_BOLD_HIGH } else { &HELV_HIGH })[(b - 0x80) as usize],
+        _ => 0,
+    }
 }
 
 pub fn text_width(s: &str, size: f32, bold: bool) -> f32 {
-    win_ansi(s).iter().map(|&b| base_char_width(b, bold) as f32).sum::<f32>() * size / 1000.0
+    win_ansi(s).iter().map(|&b| char_width(b, bold) as f32).sum::<f32>() * size / 1000.0
+}
+
+/// Testo su una riga sola: se non sta in `width` punti si accorcia con i puntini.
+pub fn fit(s: &str, width: f32, size: f32, bold: bool) -> String {
+    if text_width(s, size, bold) <= width {
+        return s.to_string();
+    }
+    let mut out = String::new();
+    for c in s.chars() {
+        let next = format!("{}{}…", out, c);
+        if text_width(&next, size, bold) > width {
+            break;
+        }
+        out.push(c);
+    }
+    format!("{}…", out.trim_end())
 }
 
 /// Spezza un testo in righe che stanno in `width` punti.
@@ -280,6 +324,17 @@ impl Pdf {
         self.pages.len() + if self.has_page { 1 } else { 0 }
     }
 
+    /// Aggiunge qualcosa a una pagina già scritta (per esempio "pagina 1 di 3", che si sa
+    /// solo alla fine). `draw` non deve cambiare pagina.
+    pub fn on_page(&mut self, page: usize, draw: impl FnOnce(&mut Pdf)) {
+        if page >= self.pages.len() {
+            return draw(self);
+        }
+        std::mem::swap(&mut self.current, &mut self.pages[page]);
+        draw(self);
+        std::mem::swap(&mut self.current, &mut self.pages[page]);
+    }
+
     /// Testo con origine in alto a sinistra (y cresce verso il basso).
     pub fn text(&mut self, x: f32, y: f32, size: f32, bold: bool, s: &str, align: Align) {
         if s.is_empty() {
@@ -408,5 +463,35 @@ impl Pdf {
         }
         out.extend(format!("trailer\n<< /Size {} /Root 1 0 R /Info 5 0 R >>\nstartxref\n{}\n%%EOF\n", offsets.len() + 1, xref_pos).into_bytes());
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nomi_stranieri_e_segni_tipografici() {
+        assert_eq!(win_ansi("Łukasz Dvořák"), b"Lukasz Dvor\xE1k");
+        assert_eq!(win_ansi("Šárka – 10 €"), b"\x8A\xE1rka \x96 10 \x80");
+        assert_eq!(win_ansi("citta\u{0300} \u{200B}x\u{AD}y"), b"citt\xE0 xy");
+        assert_eq!(win_ansi("a → b\n"), b"a -> b ");
+        assert_eq!(win_ansi("日本"), b"??");
+        assert!((text_width("Š€à", 1000.0, false) - (667.0 + 556.0 + 556.0)).abs() < 0.01);
+    }
+
+    #[test]
+    fn testo_accorciato_e_pagine_gia_scritte() {
+        assert_eq!(fit("breve", 100.0, 8.0, false), "breve");
+        let f = fit("Una descrizione troppo lunga", 40.0, 8.0, false);
+        assert!(f.ends_with('…') && text_width(&f, 8.0, false) <= 40.0, "{}", f);
+        let mut p = Pdf::new("x");
+        p.text(10.0, 10.0, 8.0, false, "prima", Align::Left);
+        p.new_page();
+        p.text(10.0, 10.0, 8.0, false, "seconda", Align::Left);
+        p.on_page(0, |p| p.text(10.0, 20.0, 8.0, false, "aggiunta", Align::Left));
+        let s = String::from_utf8_lossy(&p.finish()).to_string();
+        let at = |t: &str| s.find(t).unwrap();
+        assert!(at("(prima)") < at("(aggiunta)") && at("(aggiunta)") < at("(seconda)"));
     }
 }

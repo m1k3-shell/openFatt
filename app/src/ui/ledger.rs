@@ -48,11 +48,20 @@ enum DueFilter {
     All,
 }
 
+/// Solleciti in preparazione, un po' alla volta: con molti clienti i PDF richiedono parecchi
+/// secondi, e intanto la finestra deve restare viva.
+struct Preparing {
+    queue: std::collections::VecDeque<ReminderCandidate>,
+    done: Vec<mailer::Compose>,
+}
+
 pub struct State {
     view: DuesView,
     rem_sel: BTreeSet<String>,
     rem_init: bool,
+    preparing: Option<Preparing>,
     attach_pdfs: bool,
+    attach_statement: bool,
     due_filter: DueFilter,
     only_open: bool,
     until: Option<NaiveDate>,
@@ -80,7 +89,9 @@ impl Default for State {
             view: DuesView::Dues,
             rem_sel: BTreeSet::new(),
             rem_init: false,
+            preparing: None,
             attach_pdfs: true,
+            attach_statement: false,
             due_filter: DueFilter::Receivable,
             only_open: true,
             until: None,
@@ -91,14 +102,14 @@ impl Default for State {
             confirm_cancel: None,
             rec_from: NaiveDate::from_ymd_opt(today.year(), 1, 1).unwrap(),
             rec_to: NaiveDate::from_ymd_opt(today.year(), 12, 31).unwrap(),
-            rec_grid: Grid::new("incassi-registrati"),
+            rec_grid: Grid::new("incassi-registrati").empty("Nessun incasso o pagamento registrato nel periodo"),
             cash_from: NaiveDate::from_ymd_opt(today.year(), 1, 1).unwrap(),
             cash_to: NaiveDate::from_ymd_opt(today.year(), 12, 31).unwrap(),
             cash_account: None,
             new_entry: None,
             acc: Default::default(),
             due_grid: Grid::new("scadenzario").soft(),
-            cash_grid: Grid::new("prima-nota"),
+            cash_grid: Grid::new("prima-nota").empty("Nessun movimento nel periodo"),
         }
     }
 }
@@ -231,28 +242,34 @@ pub fn show_dues(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
 
     let receivable_view = st.due_filter != DueFilter::Payable;
     ui.horizontal(|ui| {
-        ui.add(egui::TextEdit::singleline(&mut st.search).hint_text(format!("{}  Cliente, fornitore, documento", icon::MAGNIFYING_GLASS)).desired_width(240.0));
+        widgets::sized(ui, egui::TextEdit::singleline(&mut st.search).hint_text(format!("{}  {}, documento, importo", icon::MAGNIFYING_GLASS, match st.due_filter { DueFilter::All => "Nome", DueFilter::Receivable => "Cliente", DueFilter::Payable => "Fornitore" })), 240.0);
         ui.selectable_value(&mut st.due_filter, DueFilter::All, "Tutti");
         ui.selectable_value(&mut st.due_filter, DueFilter::Receivable, "Entrate");
         ui.selectable_value(&mut st.due_filter, DueFilter::Payable, "Uscite");
         ui.separator();
         ui.checkbox(&mut st.only_open, "solo da saldare");
         ui.separator();
-        ui.label("Fino al");
-        widgets::opt_date_field(ui, "due_until", &mut st.until);
+        widgets::opt_date(ui, "due_until", "fino al", &mut st.until);
     });
     let search = super::settled(&ctx, "due_search", &st.search);
     let (list, list_version) = super::memo(&ctx, "due_list_view", gen, (st.only_open, st.until, st.due_filter, search.clone()), || {
-        let q = search.trim().to_lowercase();
-        all.iter()
+        let q = openfatt_core::find::Query::new(&search);
+        let side: Vec<&DueRow> = all
+            .iter()
             .filter(|d| match st.due_filter {
                 DueFilter::Receivable => d.customer_side(),
                 DueFilter::Payable => !d.customer_side(),
                 DueFilter::All => true,
             })
-            .filter(|d| q.is_empty() || d.party_name.to_lowercase().contains(&q) || d.doc_label.to_lowercase().contains(&q))
-            .cloned()
-            .collect::<Vec<_>>()
+            .collect();
+        // anche per importo: chi legge un accredito in banca scrive la cifra e trova la scadenza
+        openfatt_core::find::strict_then_loose(&q, side.into_iter(), |d, loose| {
+            let number = d.doc_label.split(" del ").next().unwrap_or_default();
+            q.matches_numbered(loose, number, &[&d.party_name, &d.doc_label], &[d.amount, d.residual()])
+        })
+        .into_iter()
+        .cloned()
+        .collect::<Vec<_>>()
     });
     #[derive(Clone, Copy)]
     enum DueAction {
@@ -291,7 +308,7 @@ pub fn show_dues(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
             }
         }),
         Col::money("amount", "Importo", 95.0, |d: &DueRow| d.signed_amount()).total(),
-        Col::money("paid", "Pagato", 95.0, |d: &DueRow| d.paid * d.sign()).total(),
+        Col::money("paid", "Pagato", 95.0, |d: &DueRow| d.signed_paid()).total(),
         Col::new("paid_date", "Ultimo pagamento", 100.0, |d: &DueRow| Val::Date(d.paid_date)).hidden(),
         Col::money("res", "Residuo", 110.0, |d: &DueRow| d.signed_residual()).total().render(move |ui: &mut egui::Ui, d: &DueRow| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -329,13 +346,13 @@ pub fn show_dues(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
     // non c'è spazio); i dati si preparano prima, l'azione del pulsante si esegue dopo
     let visible: Vec<&DueRow> = list.iter().filter(|d| st.due_grid.accepts(&cols, d)).collect();
     // le note di credito aperte riducono il residuo
-    let overdue: Decimal = visible.iter().filter(|d| d.date < today && !d.is_credit()).map(|d| d.residual()).sum();
+    let overdue: Decimal = visible.iter().filter(|d| d.date < today && !d.is_credit()).map(|d| d.residual_eur()).sum();
     let total: Decimal = visible.iter().map(|d| d.signed_residual()).sum();
-    let credits: Decimal = visible.iter().filter(|d| d.is_credit()).map(|d| d.residual()).sum();
+    let credits: Decimal = visible.iter().filter(|d| d.is_credit()).map(|d| d.residual_eur()).sum();
     drop(visible);
     let verb = if receivable_view { "Registra incasso" } else { "Registra pagamento" };
     let payable: Vec<&&DueRow> = ticked.iter().filter(|d| d.residual() > Decimal::ZERO && !d.draft).collect();
-    let label = if payable.is_empty() { verb.to_string() } else { format!("{} su {} spuntate", verb, payable.len()) };
+    let label = if payable.is_empty() { verb.to_string() } else { format!("{} su {}", verb, widgets::count(payable.len(), "spuntata", "spuntate")) };
     let mut register = false;
     super::theme::split_row(ui, "ledger:scadenze", |ui| {
         register = theme::primary(ui, icon::HAND_COINS, &label).on_hover_text("Un incasso (anche un acconto) su una o più fatture dello stesso cliente: si sceglie modalità, conto e riferimento, e quanto resta da saldare").clicked();
@@ -368,6 +385,13 @@ pub fn show_dues(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
     }
     let avail = ui.available_height() - 4.0;
     st.due_grid.version = list_version;
+    st.due_grid.empty = if !search.trim().is_empty() || st.until.is_some() {
+        "Nessuna scadenza trovata"
+    } else if st.only_open {
+        "Niente da saldare: nessuna scadenza aperta"
+    } else {
+        "Nessuna scadenza"
+    };
     let ev = st.due_grid.show(ui, cx.store, &cols, &list, |d| d.id, avail, true, 24.0);
     if let Some(d) = ev.opened.and_then(|id| list.iter().find(|d| d.id == id)) {
         cx.nav.push(Nav::OpenDocument(d.document_id));
@@ -503,14 +527,27 @@ fn reminders(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, list: &[ReminderCa
         });
         return;
     }
+    if let Some(p) = &mut st.preparing {
+        let start = std::time::Instant::now();
+        while start.elapsed().as_millis() < 80 {
+            let Some(c) = p.queue.pop_front() else { break };
+            p.done.push(mailer::for_reminder(cx.store, &c, c.next_level, st.attach_pdfs, st.attach_statement));
+        }
+        if p.queue.is_empty() {
+            cx.nav.push(Nav::Mail(std::mem::take(&mut p.done)));
+            st.preparing = None;
+        } else {
+            widgets::working(ui.ctx(), "Preparazione dei solleciti", &format!("Pronti {} di {}", p.done.len(), p.done.len() + p.queue.len()));
+        }
+    }
     let selected: Vec<&ReminderCandidate> = list.iter().filter(|c| st.rem_sel.contains(&rem_key(c))).collect();
     ui.horizontal(|ui| {
         let n = selected.len();
         if theme::primary_enabled(ui, n > 0, icon::PAPER_PLANE_TILT, &format!("Prepara {} {}", n, if n == 1 { "sollecito" } else { "solleciti" })).clicked() {
-            let msgs: Vec<_> = selected.iter().map(|c| mailer::for_reminder(cx.store, c, c.next_level, st.attach_pdfs)).collect();
-            cx.nav.push(Nav::Mail(msgs));
+            st.preparing = Some(Preparing { queue: selected.iter().map(|c| (*c).clone()).collect(), done: Vec::new() });
         }
         ui.checkbox(&mut st.attach_pdfs, "allega i PDF delle fatture scadute");
+        ui.checkbox(&mut st.attach_statement, "allega l'estratto conto").on_hover_text("Tutti i movimenti con il saldo e il codice QR per pagare lo scaduto con un solo bonifico");
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if theme::ghost(ui, true, icon::GEAR, "Testi e tolleranza").clicked() {
                 cx.nav.push(Nav::MailSettings);
@@ -546,9 +583,15 @@ fn reminders(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, list: &[ReminderCa
             .column(Column::initial(150.0))
             .column(Column::initial(120.0))
             .header(30.0, |mut h| {
-                for t in ["", "Cliente", "Indirizzo", "Scadenze", "Scaduto", "Ritardo", "Ultimo sollecito", "Prossimo", ""] {
-                    h.col(|ui| {
-                        ui.label(theme::medium(t).size(13.0).color(theme::MUTED));
+                for t in ["", "Cliente", "Indirizzo", ">Scadenze", ">Scaduto", ">Ritardo", "Ultimo sollecito", "Prossimo", ""] {
+                    let name = |t: &str| theme::medium(t).size(13.0).color(theme::MUTED);
+                    h.col(|ui| match t.strip_prefix('>') {
+                        Some(t) => {
+                            widgets::right(ui, name(t));
+                        }
+                        None => {
+                            ui.label(name(t));
+                        }
                     });
                 }
             })
@@ -583,20 +626,20 @@ fn reminders(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, list: &[ReminderCa
                         }
                     });
                     row.col(|ui| {
-                        let tip: Vec<String> = c.dues.iter().map(|d| format!("{} - scad. {} - € {}", d.doc_label, d.date.format("%d/%m/%Y"), eur(d.residual()))).collect();
-                        ui.label(c.dues.len().to_string()).on_hover_text(tip.join("\n"));
+                        let tip: Vec<String> = c.dues.iter().map(|d| format!("{} - scad. {} - € {}", d.doc_label, d.date.format("%d/%m/%Y"), eur(d.residual_eur()))).collect();
+                        widgets::right(ui, c.dues.len().to_string()).on_hover_text(tip.join("\n"));
                     });
                     row.col(|ui| {
-                        ui.label(theme::medium(format!("€ {}", eur(c.overdue_total))));
+                        widgets::right(ui, theme::medium(format!("€ {}", eur(c.overdue_total))));
                     });
                     row.col(|ui| {
-                        ui.label(RichText::new(format!("{} gg", c.days_late)).color(if c.days_late > 60 { theme::NEGATIVE } else { theme::INK }));
+                        widgets::right(ui, RichText::new(format!("{} gg", c.days_late)).color(if c.days_late > 60 { theme::NEGATIVE } else { theme::INK }));
                     });
                     row.col(|ui| match c.last_reminder {
                         Some((ts, lvl)) => {
                             let days = (today - ts.date()).num_days();
                             ui.label(RichText::new(format!("{} · {}", ts.format("%d/%m/%Y"), mailtext::reminder_level_label(lvl).to_lowercase())).color(if c.recently_reminded { theme::WARNING } else { theme::INK }))
-                                .on_hover_text(if c.recently_reminded { format!("{} giorni fa: ancora presto per un nuovo sollecito", days) } else { format!("{} giorni fa", days) });
+                                .on_hover_text(format!("{}{}", match days { ..=0 => "oggi".to_string(), 1 => "ieri".to_string(), n => format!("{} giorni fa", n) }, if c.recently_reminded { ": ancora presto per un nuovo sollecito" } else { "" }));
                         }
                         None => {
                             ui.label(theme::muted("mai"));
@@ -628,7 +671,7 @@ fn reminders(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State, list: &[ReminderCa
     }
     if let Some(k) = single {
         if let Some(c) = list.iter().find(|c| rem_key(c) == k) {
-            cx.nav.push(Nav::Mail(vec![mailer::for_reminder(cx.store, c, c.next_level, st.attach_pdfs)]));
+            cx.nav.push(Nav::Mail(vec![mailer::for_reminder(cx.store, c, c.next_level, st.attach_pdfs, st.attach_statement)]));
         }
     }
 }
@@ -638,56 +681,55 @@ fn ui_text() -> egui::Color32 {
 }
 
 pub fn show_cash(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
-    super::title(ui, "Prima nota");
     let gen = cx.store.generation();
     let ctx = ui.ctx().clone();
     let (accounts, _) = super::memo(&ctx, "accounts", gen, (), || cx.store.accounts().unwrap_or_default());
+    theme::title_row(ui, &[], "Prima nota", None, |ui| {
+        if theme::primary(ui, icon::PLUS, "Movimento").on_hover_text("Entrata o uscita scritta a mano").clicked() {
+            st.new_entry = Some((CashEntry::default(), false));
+        }
+        super::accounting::toolbar(ui, cx, &mut st.acc, &accounts);
+    });
 
     let mut close = false;
     if let Some((e, is_out)) = &mut st.new_entry {
-        crate::ui::theme::window("Nuovo movimento").collapsible(false).show(ui.ctx(), |ui| {
-            egui::Grid::new("cash_new").num_columns(2).show(ui, |ui| {
+        crate::ui::theme::window("Nuovo movimento").resizable(false).show(ui.ctx(), |ui| {
+            egui::Grid::new("cash_new").num_columns(2).spacing([12.0, 7.0]).show(ui, |ui| {
                 ui.label("Data");
                 widgets::date_field(ui, "ce_date", &mut e.date);
                 ui.end_row();
                 ui.label("Tipo");
                 ui.horizontal(|ui| {
-                    ui.radio_value(is_out, false, "Entrata");
-                    ui.radio_value(is_out, true, "Uscita");
+                    theme::choice(ui, is_out, false, "Entrata");
+                    theme::choice(ui, is_out, true, "Uscita");
                 });
                 ui.end_row();
                 ui.label("Descrizione");
-                ui.add(egui::TextEdit::singleline(&mut e.description).desired_width(300.0));
+                widgets::sized(ui, egui::TextEdit::singleline(&mut e.description), 300.0);
                 ui.end_row();
                 ui.label("Importo");
-                widgets::dec_field(ui, "ce_amount", &mut e.amount, 100.0, 2);
+                widgets::money_field(ui, "ce_amount", &mut e.amount, 100.0, 2);
                 ui.end_row();
                 ui.label("Conto");
-                ui.horizontal(|ui| {
-                    egui::ComboBox::from_id_salt("ce_acc").selected_text(e.account.clone()).show_ui(ui, |ui| {
-                        for a in accounts.iter() {
-                            ui.selectable_value(&mut e.account, a.clone(), a);
-                        }
-                    });
-                    ui.add(egui::TextEdit::singleline(&mut e.account).desired_width(120.0).hint_text("o nuovo conto"));
-                });
+                widgets::account_field(ui, &mut e.account, &accounts, 200.0);
                 ui.end_row();
                 ui.label("Voce");
                 ui.horizontal(|ui| {
-                    ui.add(egui::TextEdit::singleline(&mut e.category).desired_width(200.0).hint_text("es. Affitto, Utenze"));
+                    widgets::sized(ui, egui::TextEdit::singleline(&mut e.category).hint_text("es. Affitto, Utenze"), 200.0);
                     super::accounting::category_menu(ui, cx.store, &mut e.category);
                 });
                 ui.end_row();
             });
+            ui.add_space(8.0);
             ui.horizontal(|ui| {
-                if ui.button("Registra").clicked() {
+                if theme::primary(ui, icon::CHECK, "Registra").clicked() {
                     let mut entry = e.clone();
                     entry.amount = if *is_out { -entry.amount.abs() } else { entry.amount.abs() };
                     if cx.msgs.check(cx.store.add_cash_entry(&entry), "Movimento registrato").is_some() {
                         close = true;
                     }
                 }
-                if ui.button("Annulla").clicked() {
+                if theme::button(ui, icon::X, "Annulla").clicked() {
                     close = true;
                 }
             });
@@ -698,31 +740,28 @@ pub fn show_cash(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
     }
 
     super::accounting::windows(ui.ctx(), cx, &mut st.acc, &accounts);
+    let (balances, _) = super::memo(&ctx, "account_balances", gen, (), || cx.store.account_balances().unwrap_or_default());
+    // periodo e conto, poi il saldo di ogni conto a oggi: nome e importo vanno a capo insieme
     ui.horizontal_wrapped(|ui| {
-        super::accounting::toolbar(ui, cx, &mut st.acc, &accounts);
-    });
-    ui.horizontal(|ui| {
-        if ui.button("\u{E3D4} Movimento").clicked() {
-            st.new_entry = Some((CashEntry::default(), false));
-        }
         ui.label("Dal");
         widgets::date_field(ui, "cash_from", &mut st.cash_from);
         ui.label("al");
         widgets::date_field(ui, "cash_to", &mut st.cash_to);
-        egui::ComboBox::from_id_salt("cash_acc_f").selected_text(st.cash_account.clone().unwrap_or_else(|| "Tutti i conti".into())).show_ui(ui, |ui| {
+        egui::ComboBox::from_id_salt("cash_acc_f").width(150.0).selected_text(st.cash_account.clone().unwrap_or_else(|| "Tutti i conti".into())).show_ui(ui, |ui| {
             ui.selectable_value(&mut st.cash_account, None, "Tutti i conti");
             for a in accounts.iter() {
                 ui.selectable_value(&mut st.cash_account, Some(a.clone()), a);
             }
         });
-    });
-    let (balances, _) = super::memo(&ctx, "account_balances", gen, (), || cx.store.account_balances().unwrap_or_default());
-    ui.horizontal_wrapped(|ui| {
         for b in balances.iter() {
-            ui.label(RichText::new(format!("{}: € {}", b.account, eur(b.balance))).strong().color(if b.balance.is_sign_negative() { RED } else { GREEN }));
-            ui.separator();
+            let mut j = theme::subline(&[(&format!("{}  ", b.account), false)]);
+            let color = if b.balance.is_sign_negative() { theme::NEGATIVE } else { theme::INK };
+            j.append(&format!("€ {}", eur(b.balance)), 0.0, egui::TextFormat { font_id: egui::FontId::new(14.0, theme::medium_family()), color, valign: egui::Align::Center, ..Default::default() });
+            ui.add_space(10.0);
+            ui.add(egui::Label::new(j).extend()).on_hover_text("Saldo del conto a oggi, con il saldo iniziale");
         }
     });
+    ui.add_space(4.0);
     let (list, list_version) = super::memo(&ctx, "cash_entries", gen, (st.cash_from, st.cash_to, st.cash_account.clone()), || cx.store.cash_entries(Some(st.cash_from), Some(st.cash_to), st.cash_account.as_deref()).unwrap_or_default());
     let delete_req = std::cell::Cell::new(None);
     let open_req = std::cell::Cell::new(None);
@@ -746,7 +785,7 @@ pub fn show_cash(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
         Col::money("in", "Entrate", 100.0, |e: &CashEntry| e.amount.max(Decimal::ZERO)).total(),
         Col::money("out", "Uscite", 100.0, |e: &CashEntry| (-e.amount).max(Decimal::ZERO)).total(),
         Col::text("act", "", 34.0, |_: &CashEntry| String::new()).render(move |ui: &mut egui::Ui, e: &CashEntry| {
-            if e.due_date_id.is_none() && e.payment_id.is_none() && ui.small_button("\u{E4A6}").clicked() {
+            if e.due_date_id.is_none() && e.payment_id.is_none() && theme::row_button(ui, icon::TRASH, "Elimina").clicked() {
                 delete_ref.set(Some(e.id));
             }
         }),
@@ -765,8 +804,47 @@ pub fn show_cash(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut State) {
     if let Some(d) = open_req.get() {
         cx.nav.push(Nav::OpenDocument(d));
     }
-    let delete = delete_req.get();
-    if let Some(id) = delete {
+    let ask = delete_req.get().and_then(|id| list.iter().find(|e| e.id == id)).map(|e| (e.id, format!("Eliminare il movimento del {} «{}» di € {}?", e.date.format("%d/%m/%Y"), widgets::truncate(&e.description, 80), eur(e.amount))));
+    if let Some(id) = widgets::ask_first(&ctx, "Elimina movimento", ask) {
         cx.msgs.check(cx.store.delete_cash_entry_linked(id), "Movimento eliminato");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::headless::Headless;
+
+    /// Chi legge un accredito in banca scrive la cifra e trova la scadenza; con il numero del
+    /// documento si trova quel documento e non tutti quelli che contengono la cifra.
+    #[test]
+    fn scadenza_cercata_per_importo_e_numero() {
+        let s = openfatt_store::Store::open_in_memory().unwrap();
+        crate::demo::populate(&s).unwrap();
+        let open = s.due_list(true, None).unwrap();
+        let mut st = State { due_filter: DueFilter::All, ..Default::default() };
+        let (mut nav, mut msgs) = (Vec::new(), crate::ui::Msgs::default());
+        let mut x = Headless::new();
+        macro_rules! shown {
+            ($text:expr) => {{
+                st.search = $text;
+                for _ in 0..2 {
+                    x.settle(&mut |c: &egui::Context| {
+                        egui::CentralPanel::default().show(c, |ui| show_dues(ui, &mut Ctx { store: &s, msgs: &mut msgs, nav: &mut nav }, &mut st));
+                    });
+                }
+                open.iter().filter(|d| x.shows(&d.doc_label)).map(|d| d.doc_label.clone()).collect::<BTreeSet<_>>()
+            }};
+        }
+        let everything = shown!(String::new());
+        assert!(everything.len() > 2, "{:?}", everything);
+        let one = open.iter().find(|d| open.iter().filter(|x| x.residual() == d.residual() || x.amount == d.residual()).count() == 1).unwrap();
+        assert_eq!(shown!(eur(one.residual())), BTreeSet::from([one.doc_label.clone()]));
+        // per nome, con le parole al contrario e senza badare alle maiuscole
+        let words: Vec<&str> = one.party_name.split_whitespace().collect();
+        let back = words.iter().rev().copied().collect::<Vec<_>>().join(" ").to_uppercase();
+        let found = shown!(back.clone());
+        assert!(found.contains(&one.doc_label) && open.iter().filter(|d| found.contains(&d.doc_label)).all(|d| d.party_name == one.party_name), "{}: {:?}", back, found);
+        assert!(shown!("nessuno si chiama così".into()).is_empty());
     }
 }

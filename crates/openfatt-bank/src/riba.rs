@@ -135,7 +135,7 @@ pub fn riba_file(c: &Company, created: NaiveDate, support: &str, items: &[RibaIt
         let zip: String = it.debtor_zip.trim().chars().filter(|c| c.is_ascii_digit()).collect();
         let city = riba_text(&it.debtor_city).chars().take(22).collect::<String>();
         let city_prov = format!("{:<22} {:<2}", city, riba_text(&it.debtor_province).chars().take(2).collect::<String>());
-        lines.push(format!(" 40{}{}{}{}{}", n, fit(&it.debtor_address, 30), format!("{:0>5}", zip.chars().take(5).collect::<String>()), city_prov, fit(&it.debtor_bank, 50)));
+        lines.push(format!(" 40{}{}{:0>5}{}{}", n, fit(&it.debtor_address, 30), zip.chars().take(5).collect::<String>(), city_prov, fit(&it.debtor_bank, 50)));
         // 50: riferimento al debito
         lines.push(format!(" 50{}{}{}{}{}", n, fit(&it.description, 80), " ".repeat(10), fit(&c.tax_id, 16), " ".repeat(4)));
         // 51: numero ricevuta attribuito dal creditore

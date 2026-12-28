@@ -1,6 +1,6 @@
 //! Fatturazione differita: i DDT non ancora fatturati di un periodo, di un cliente o di tutti
-//! (fine mese), diventano una fattura per cliente e condizione di pagamento, con i
-//! riferimenti ai DDT (TD24 e DatiDDT nella fattura elettronica).
+//! (fine mese), diventano una fattura per cliente, condizione di pagamento e mese di consegna,
+//! con i riferimenti ai DDT (TD24 e DatiDDT nella fattura elettronica).
 
 use std::collections::BTreeSet;
 
@@ -108,14 +108,13 @@ impl Window {
         let mut close = false;
         crate::ui::theme::window("Fatturazione differita dei DDT")
             .open(&mut open)
-            .collapsible(false)
             .default_width(820.0)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
-                ui.label(theme::muted("I DDT emessi e non ancora fatturati (anche in parte) diventano una fattura per cliente e condizione di pagamento, con i riferimenti ai DDT. La fattura differita va emessa entro il 15 del mese successivo alle consegne."));
+                ui.label(theme::muted("I DDT emessi e non ancora fatturati (anche in parte) diventano una fattura per ogni cliente, condizione di pagamento e mese di consegna, con i riferimenti ai DDT. La fattura differita va emessa entro il 15 del mese successivo alle consegne: per questo i DDT di mesi diversi restano in fatture separate."));
                 ui.add_space(6.0);
                 // ---- periodo e cliente ----
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label("DDT dal");
                     if widgets::date_field(ui, "diff_from", &mut self.from) {
                         self.stale = true;
@@ -140,7 +139,7 @@ impl Window {
                         self.date = today;
                         self.stale = true;
                     }
-                    ui.add_space(12.0);
+                    theme::room_for(ui, 320.0);
                     ui.label("Cliente");
                     let mut names: Vec<(i64, String)> = Vec::new();
                     for d in &self.list {
@@ -260,7 +259,7 @@ impl Window {
                     ui.add_space(4.0);
                     egui::Frame::new().fill(theme::RAISED).corner_radius(6).inner_margin(8).show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.label(theme::medium(format!("{} fatture create{}", r.created.len(), if r.issued > 0 { format!(", {} emesse", r.issued) } else { " in bozza".into() })));
+                        ui.label(theme::medium(format!("{}{}", widgets::count(r.created.len(), "fattura creata", "fatture create"), if r.issued > 0 { format!(", {}", widgets::count(r.issued, "emessa", "emesse")) } else { " in bozza".into() })));
                         egui::ScrollArea::vertical().id_salt("diff_done").max_height(110.0).show(ui, |ui| {
                             for d in &r.created {
                                 ui.horizontal(|ui| {
@@ -309,9 +308,9 @@ impl Window {
                         match cx.store.deferred_invoices(&ids, self.date, self.issue) {
                             Ok(r) => {
                                 if r.errors.is_empty() {
-                                    cx.msgs.ok(format!("{} fatture differite create", r.created.len()));
+                                    cx.msgs.ok(widgets::count(r.created.len(), "fattura differita creata", "fatture differite create"));
                                 } else {
-                                    cx.msgs.warn(format!("{} fatture create, {} clienti non fatturati", r.created.len(), r.errors.len()));
+                                    cx.msgs.warn(format!("{}, {}", widgets::count(r.created.len(), "fattura creata", "fatture create"), widgets::count(r.errors.len(), "cliente non fatturato", "clienti non fatturati")));
                                 }
                                 self.result = Some(r);
                                 self.stale = true;

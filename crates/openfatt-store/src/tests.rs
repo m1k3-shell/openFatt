@@ -142,15 +142,19 @@ fn f11_duplicate_notification_is_ignored() {
     let t = openfatt_core::calc::compute(&doc).unwrap();
     let g = openfatt_fatturapa::generate(&company, &doc, &t, &openfatt_fatturapa::BuildOptions { progressivo: "00001".into(), ..Default::default() }).unwrap();
     assert!(g.is_sendable(), "{:?}", g.issues);
+    assert_eq!(s.documents_without_einvoice().unwrap(), [doc.id], "manca il file");
     let e = s.create_outgoing_einvoice(&doc, "IT06363391001_00001.xml", &g.xml, &g.fattura).unwrap();
+    // con il file pronto la fattura è fra quelle da inviare, non fra quelle da generare
+    assert_eq!((s.documents_without_einvoice().unwrap().len(), s.einvoice_count(Direction::Out, EInvoiceStatus::ToSend).unwrap()), (0, 1));
     s.mark_einvoice_sent(e.id, "PEC").unwrap();
     // il documento trasmesso non è più modificabile
     assert!(s.document_lock_reason(doc.id).unwrap().is_some());
     let rc = r#"<?xml version="1.0"?><types:RicevutaConsegna xmlns:types="http://www.fatturapa.gov.it/sdi/messaggi/v1.0" versione="1.0">
       <IdentificativoSdI>999</IdentificativoSdI><NomeFile>IT06363391001_00001.xml</NomeFile>
       <DataOraRicezione>2026-05-01T10:00:00Z</DataOraRicezione><DataOraConsegna>2026-05-01T10:05:00Z</DataOraConsegna>
-      <MessageId>1</MessageId></types:RicevutaConsegna>"#;
-    let n = openfatt_fatturapa::notify::parse_notification(rc).unwrap();
+      <MessageId>1</MessageId></types:RicevutaConsegna>"#
+        .replace("2026-05-01", &now().format("%Y-%m-%d").to_string());
+    let n = openfatt_fatturapa::notify::parse_notification(&rc).unwrap();
     assert_eq!(s.apply_notification("IT06363391001_00001_RC_001.xml", &n, rc.as_bytes()).unwrap(), Some(e.id));
     assert_eq!(s.apply_notification("IT06363391001_00001_RC_001.xml", &n, rc.as_bytes()).unwrap(), None);
     let e = s.einvoice(e.id).unwrap();

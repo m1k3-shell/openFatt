@@ -212,7 +212,11 @@ impl Database {
         let api = load_api(engine_dir)?;
         let mut d = Database { api, status: [0; 20], db: 0, tr: 0 };
         // DPB: versione 1, utente SYSDBA (l'accesso al motore incorporato è dato dal file)
-        let dpb: Vec<u8> = vec![1, 28, 6, b'S', b'Y', b'S', b'D', b'B', b'A'];
+        let mut dpb: Vec<u8> = vec![1, 28, 6, b'S', b'Y', b'S', b'D', b'B', b'A'];
+        // cartelle con lettere accentate (il nome dell'utente di Windows): il percorso è in UTF-8
+        if !file.is_ascii() {
+            dpb.extend([77, 0]);
+        }
         let name = file.as_bytes();
         let rc = unsafe { (d.api.attach)(d.status.as_mut_ptr(), name.len() as i16, name.as_ptr(), &mut d.db, dpb.len() as i16, dpb.as_ptr()) };
         d.check(rc, "apertura dell'archivio")?;

@@ -159,7 +159,7 @@ impl Store {
                                 e.0 += a.taxable;
                                 e.1 += a.tax;
                             }
-                            None => warn.push(format!("Aliquota {}% non prevista nel quadro VE ({} {})", a.rate.normalize(), r.kind_label, r.number)),
+                            None => warn.push(format!("Aliquota {}% non prevista nel quadro VE ({} {})", openfatt_core::money::fmt_it_trim(a.rate, 0, 2), r.kind_label, r.number)),
                         }
                         if consumer {
                             vt_cons.0 += a.taxable;
@@ -269,13 +269,16 @@ impl Store {
                 e.0 += t;
                 e.1 += tax;
             }
-            None => warn.push(format!("Aliquota {}% non prevista nel quadro VF ({})", rate.normalize(), who)),
+            None => warn.push(format!("Aliquota {}% non prevista nel quadro VF ({})", openfatt_core::money::fmt_it_trim(rate, 0, 2), who)),
         };
+        // le fatture estere e in reverse charge integrate da un'autofattura sono già in quella
+        let integrated: std::collections::HashSet<i64> = purchases.iter().flat_map(|r| r.integrates.iter().copied()).collect();
         for r in purchases.iter().filter(|r| !excluded_fe(&r.fe_type)) {
             let who = format!("{} {}", r.kind_label, r.number);
             if r.reverse_charge {
                 // integrazione: imposta a debito (VJ) e a credito (VF)
                 let code = match r.fe_type.as_str() {
+                    "TD19" if r.party_vat.starts_with("SM") => "VJ1",
                     "TD17" | "TD19" => "VJ3",
                     "TD18" => "VJ9",
                     "TD28" => "VJ9b",
@@ -293,7 +296,7 @@ impl Store {
                 match a.natura.as_deref() {
                     None => add_vf(a.rate, a.taxable, a.tax, &mut warn, &who),
                     // la fattura del fornitore in reverse charge è integrata dall'autofattura
-                    Some(n) if n.starts_with("N6") => {}
+                    Some(n) if n.starts_with("N6") || (n != "N1" && integrated.contains(&r.document_id)) => {}
                     Some("N4") => vf18_2 += a.taxable,
                     Some("N2.2") => vf19 += a.taxable,
                     Some(_) => vf18_1 += a.taxable,
@@ -310,7 +313,7 @@ impl Store {
             vf_calc += calc;
             vf_reg += tax;
             if !t.is_zero() || tenths == 40 || tenths == 50 || tenths == 100 || tenths == 220 {
-                vf.righi.push(Rigo::new(code, &format!("Acquisti imponibili al {}%", rate.normalize().to_string().replace('.', ",")), &[("Imponibile", round2(t)), ("Imposta", calc)]));
+                vf.righi.push(Rigo::new(code, &format!("Acquisti imponibili al {}%", openfatt_core::money::fmt_it_trim(rate, 0, 2)), &[("Imponibile", round2(t)), ("Imposta", calc)]));
             }
         }
         vf.righi.push(Rigo::new("VF18", "Acquisti non imponibili, non soggetti (campo 1) ed esenti (campo 2)", &[("Campo 1", round2(vf18_1)), ("Campo 2", round2(vf18_2))]));
@@ -321,12 +324,19 @@ impl Store {
         vf.righi.push(Rigo::new("VF26", "Variazioni e arrotondamenti d'imposta", &[("Imposta", vf26)]));
         let vf27 = vf_calc + vf26;
         vf.righi.push(Rigo::new("VF27", "Totale imposta sugli acquisti imponibili", &[("Imposta", vf27)]));
-        vf.righi.push(Rigo::new("VF71", "IVA ammessa in detrazione", &[("Imposta", vf27)]));
+        // un forfettario non detrae l'IVA e non presenta la dichiarazione
+        let flat = self.flat_year(year)?;
+        let deductible = if flat { Decimal::ZERO } else { vf27 };
+        if flat {
+            warn.insert(0, "Regime forfettario: la dichiarazione IVA non si presenta e l'IVA degli acquisti non si detrae. Quella degli acquisti in reverse charge si versa ogni trimestre (scheda Liquidazione)".into());
+        }
+        vf.righi.push(Rigo::new("VF71", "IVA ammessa in detrazione", &[("Imposta", deductible)]));
         warn.push("VF21-VF22 (acquisti con detrazione esclusa o ridotta), VF29 (ripartizione degli acquisti) e pro-rata non sono gestiti: il prospetto considera detraibile tutta l'IVA registrata".into());
 
         let mut vjq = Quadro { code: "VJ".into(), title: "Imposta relativa a particolari tipologie di operazioni".into(), righi: vec![] };
         let mut vj19 = Decimal::ZERO;
         for (code, label) in [
+            ("VJ1", "Acquisti di beni da San Marino e dalla Città del Vaticano senza IVA (art. 71, comma 2): TD19"),
             ("VJ3", "Acquisti da soggetti non residenti (art. 17, comma 2): TD17 e TD19"),
             ("VJ6-17", "Acquisti interni in reverse charge (TD16): da ripartire tra i righi VJ6-VJ17 secondo il tipo di operazione"),
             ("VJ9", "Acquisti intracomunitari di beni (TD18): rigo del modello IVA ordinario"),
@@ -340,18 +350,27 @@ impl Store {
         vjq.righi.push(Rigo::new("VJ19", "Totale imposta", &[("Imposta", round2(vj19))]));
 
         // ------------------------------------------------------------- VL
-        let liqs = self.vat_liquidations(year, if self.vat_settings()?.periodicity == openfatt_core::vat::Periodicity::Monthly { 12 } else { 4 })?;
-        let periodic_due: Decimal = liqs.iter().map(|(_, l)| l.to_pay).sum();
+        let quarterly = self.vat_settings()?.periodicity == openfatt_core::vat::Periodicity::Quarterly;
+        let liqs = self.vat_liquidations(year, if quarterly { 4 } else { 12 })?;
+        // importi da versare nell'anno e acconto: quelli sotto soglia passano al periodo dopo, il
+        // quarto trimestre è il saldo di questa dichiarazione
+        let periodic_due: Decimal = liqs.iter().map(|(_, l)| if l.pay_now { l.to_pay } else { Decimal::ZERO } + l.inputs.advance).sum();
         let interest: Decimal = liqs.iter().map(|(_, l)| l.interest).sum();
-        let paid: Decimal = -self
+        // versamenti registrati dalla liquidazione (in prima nota) e con il modello F24
+        let from_ledger: Decimal = -self
             .cash_entries(Some(from), Some(NaiveDate::from_ymd_opt(year + 1, 1, 31).unwrap()), None)?
             .iter()
             .filter(|e| e.description.starts_with("Versamento IVA") && e.description.contains(&year.to_string()))
             .map(|e| e.amount)
             .sum::<Decimal>();
+        let mut f24 = self.f24_payments(year)?;
+        f24.extend(self.f24_payments(year + 1)?);
+        let periodic = |code: &str| matches!(code, "6013" | "6035") || openfatt_core::vat::Period::from_f24(code, year).is_some_and(|p| !(p.quarterly && p.index == 4));
+        let from_f24: Decimal = f24.iter().flat_map(|p| &p.items).filter(|i| i.year == year && periodic(i.code.trim())).map(|i| i.amount).sum();
+        let paid = from_ledger + from_f24;
         let prev_credit = self.vat_settings()?.prev_year_credit;
         let vl1 = round2(ve26 + vj19);
-        let vl2 = round2(vf27);
+        let vl2 = round2(deductible);
         let mut vl = Quadro { code: "VL".into(), title: "Liquidazione dell'imposta annuale".into(), righi: vec![] };
         vl.righi.push(Rigo::new("VL1", "IVA a debito (VE26 + VJ19)", &[("Debiti", vl1)]));
         vl.righi.push(Rigo::new("VL2", "IVA detraibile (VF71)", &[("Crediti", vl2)]));
@@ -361,12 +380,19 @@ impl Store {
             vl.righi.push(Rigo::new("VL4", "Imposta a credito (VL2 - VL1)", &[("Crediti", vl2 - vl1)]));
         }
         vl.righi.push(Rigo::new("VL8", "Credito risultante dalla dichiarazione precedente", &[("Crediti", prev_credit)]));
-        vl.righi.push(Rigo::new("VL30", "IVA periodica dovuta (campo 2) e versata (campo 3)", &[("Dovuta", round2(periodic_due)), ("Versata", round2(paid))]));
-        vl.righi.push(Rigo::new("VL36", "Interessi dovuti per le liquidazioni trimestrali", &[("Debiti", round2(interest))]));
-        let balance = round2(vl1 - vl2 - prev_credit - paid + interest);
+        if quarterly {
+            vl.righi.push(Rigo::new("VL23", "Interessi dovuti per le liquidazioni trimestrali", &[("Debiti", round2(interest))]));
+        }
+        vl.righi.push(Rigo::new("VL30", "IVA periodica dovuta (campo 2) e versata (campo 3), acconto e interessi trimestrali compresi", &[("Dovuta", round2(periodic_due)), ("Versata", round2(paid))]));
+        let mut balance = round2(vl1 - vl2 - prev_credit - paid + interest);
+        if quarterly && balance > Decimal::ZERO {
+            let annual = round2(balance / Decimal::ONE_HUNDRED);
+            vl.righi.push(Rigo::new("VL36", "Interessi dovuti in sede di dichiarazione annuale (1%)", &[("Debiti", annual)]));
+            balance += annual;
+        }
         vl.righi.push(Rigo::new(if balance >= Decimal::ZERO { "VL38" } else { "VL39" }, if balance >= Decimal::ZERO { "Stima del saldo IVA a debito (da verificare)" } else { "Stima del saldo IVA a credito (da verificare)" }, &[("Importo", balance.abs())]));
         if !paid.is_zero() && (paid - periodic_due).abs() > Decimal::ONE {
-            warn.push(format!("I versamenti periodici registrati in prima nota (€ {}) non coincidono con l'IVA periodica dovuta (€ {})", openfatt_core::money::fmt_it(paid, 2), openfatt_core::money::fmt_it(periodic_due, 2)));
+            warn.push(format!("I versamenti periodici registrati (€ {}) non coincidono con l'IVA periodica dovuta, acconto compreso (€ {})", openfatt_core::money::fmt_it(paid, 2), openfatt_core::money::fmt_it(periodic_due, 2)));
         }
 
         // ------------------------------------------------------------- VT

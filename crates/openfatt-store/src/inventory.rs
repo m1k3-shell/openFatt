@@ -5,14 +5,14 @@
 //! riga contata si registra la differenza fra quantità contata e giacenza alla data
 //! dell'inventario; le rettifiche sono collegate alla sessione e si annullano riaprendola.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::str::FromStr;
 
 use chrono::NaiveDate;
 use rusqlite::{params, OptionalExtension};
 use rust_decimal::Decimal;
 
-use openfatt_core::model::{StockMove, Tracking};
+use openfatt_core::model::{StockMove, Tracking, VariantSpec};
 
 use crate::{date_from_sql, date_to_sql, dec_from_sql, dec_to_sql, now_sql, Result, Store, StoreError};
 
@@ -70,6 +70,41 @@ pub struct InventoryTotals {
     pub minus_value: Decimal,
     /// Valore al costo della merce contata (o teorica se non contata)
     pub stock_value: Decimal,
+}
+
+impl InventoryTotals {
+    /// Totali di righe già lette.
+    pub fn of(lines: &[InventoryLine]) -> Self {
+        let mut t = InventoryTotals::default();
+        for l in lines {
+            t.lines += 1;
+            if let Some(d) = l.difference() {
+                t.counted += 1;
+                t.with_difference += !d.is_zero() as usize;
+                if d > Decimal::ZERO {
+                    t.plus_value += d * l.cost;
+                } else {
+                    t.minus_value += -d * l.cost;
+                }
+            }
+            t.stock_value += l.counted.unwrap_or(l.expected) * l.cost;
+        }
+        t
+    }
+}
+
+/// I soli dati dell'articolo che servono a una riga: leggere tutta la scheda di migliaia di
+/// articoli a ogni conteggio farebbe aspettare chi usa la pistola.
+#[derive(serde::Deserialize, Default)]
+#[serde(default)]
+struct LineProduct {
+    code: String,
+    description: String,
+    category: String,
+    unit: String,
+    barcode: String,
+    cost: Decimal,
+    variants: VariantSpec,
 }
 
 /// Esito dell'applicazione dei conteggi importati da file.
@@ -178,7 +213,7 @@ impl Store {
                 )?;
             }
         }
-        self.audit("inventory", sid, "create", &format!("n. {} magazzino {}", number, wh))?;
+        self.audit("inventory", sid, "create", &format!("n. {}, magazzino {}", number, wh))?;
         tx.commit()?;
         Ok(sid)
     }
@@ -204,12 +239,24 @@ impl Store {
         self.inventory_sessions()?.into_iter().find(|s| s.id == id).ok_or_else(|| StoreError::NotFound("inventario".into()))
     }
 
+    /// Righe di ogni inventario: quante sono e quante sono già contate.
+    pub fn inventory_progress(&self) -> Result<HashMap<i64, (usize, usize)>> {
+        let mut st = self.conn().prepare("SELECT session_id, COUNT(*), COUNT(counted) FROM inventory_lines GROUP BY session_id")?;
+        let rows = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, (r.get::<_, i64>(1)? as usize, r.get::<_, i64>(2)? as usize))))?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
     pub fn inventory_lines(&self, session_id: i64) -> Result<Vec<InventoryLine>> {
-        let mut st = self.conn().prepare(
-            "SELECT l.id, l.product_id, l.variant, l.lot, l.expiry, l.serial, l.expected, l.counted, l.note, p.data
-             FROM inventory_lines l JOIN products p ON p.id = l.product_id WHERE l.session_id = ?1 ORDER BY l.position, l.id",
-        )?;
-        let rows = st.query_map([session_id], |r| {
+        self.lines_where("l.session_id = ?1", [session_id])
+    }
+
+    fn lines_where(&self, cond: &str, params: impl rusqlite::Params) -> Result<Vec<InventoryLine>> {
+        let mut st = self.conn().prepare_cached(&format!(
+            "SELECT l.id, l.product_id, l.variant, l.lot, l.expiry, l.serial, l.expected, l.counted, l.note, l.session_id, p.data
+             FROM inventory_lines l JOIN products p ON p.id = l.product_id WHERE {} ORDER BY l.position, l.id",
+            cond
+        ))?;
+        let rows = st.query_map(params, |r| {
             Ok((
                 r.get::<_, i64>(0)?,
                 r.get::<_, i64>(1)?,
@@ -220,22 +267,23 @@ impl Store {
                 r.get::<_, String>(6)?,
                 r.get::<_, Option<String>>(7)?,
                 r.get::<_, Option<String>>(8)?,
-                r.get::<_, String>(9)?,
+                r.get::<_, i64>(9)?,
+                r.get::<_, String>(10)?,
             ))
         })?;
         let mut out = Vec::new();
         for r in rows {
-            let (id, pid, v, l, e, s, exp, cnt, note, pdata) = r?;
-            let p: openfatt_core::model::Product = serde_json::from_str(&pdata)?;
+            let (id, pid, v, l, e, s, exp, cnt, note, session_id, pdata) = r?;
+            let p: LineProduct = serde_json::from_str(&pdata)?;
             out.push(InventoryLine {
                 id,
                 session_id,
                 product_id: pid,
-                code: p.code.clone(),
-                description: p.description.clone(),
-                category: p.category.clone(),
-                unit: p.unit.clone(),
-                barcode: if v.is_empty() { p.barcode.clone() } else { p.variants.barcode_for(&v).unwrap_or("").to_string() },
+                barcode: if v.is_empty() { p.barcode } else { p.variants.barcode_for(&v).unwrap_or("").to_string() },
+                code: p.code,
+                description: p.description,
+                category: p.category,
+                unit: p.unit,
                 cost: p.cost,
                 variant: v,
                 lot: l,
@@ -285,8 +333,8 @@ impl Store {
         if p.tracking == Tracking::Serial && serial.trim().is_empty() {
             return Err(StoreError::Invalid(format!("{} è gestito a numeri di serie: indicare il seriale", p.code)));
         }
-        let lines = self.inventory_lines(session_id)?;
-        if lines.iter().any(|l| l.product_id == product_id && l.variant == variant.trim() && l.lot == lot.trim() && l.serial == serial.trim()) {
+        let lines = self.lines_where("l.session_id = ?1 AND l.product_id = ?2", [session_id, product_id])?;
+        if lines.iter().any(|l| l.variant == variant.trim() && l.lot == lot.trim() && l.serial == serial.trim()) {
             return Err(StoreError::Invalid("La riga è già presente nell'inventario".into()));
         }
         let expected = self.stock_at(product_id, &s.warehouse, s.date, Some(variant.trim()), Some(lot.trim()), Some(serial.trim()))?;
@@ -301,9 +349,20 @@ impl Store {
     /// Lettura di un codice a barre durante il conteggio: aggiunge `qty` alla riga corrispondente.
     /// Restituisce la riga aggiornata.
     pub fn inventory_scan(&self, session_id: i64, code: &str, qty: Decimal) -> Result<InventoryLine> {
+        // tutto insieme: due persone che contano lo stesso articolo da due computer non si
+        // perdono una lettura
+        let tx = self.begin()?;
+        let line = self.scan_line(session_id, code, qty)?;
+        tx.commit()?;
+        Ok(line)
+    }
+
+    fn scan_line(&self, session_id: i64, code: &str, qty: Decimal) -> Result<InventoryLine> {
         self.require_open(session_id)?;
+        let line = |id: i64| self.lines_where("l.id = ?1", [id])?.pop().ok_or_else(|| StoreError::NotFound("riga dell'inventario".into()));
         // il codice letto può essere il numero di serie di un'unità: conta 1
-        if let Some(l) = self.inventory_lines(session_id)?.into_iter().find(|l| !l.serial.is_empty() && l.serial.eq_ignore_ascii_case(code.trim())) {
+        let serial = "l.session_id = ?1 AND l.serial <> '' AND l.serial = ?2 COLLATE NOCASE";
+        if let Some(l) = self.lines_where(serial, params![session_id, code.trim()])?.into_iter().next() {
             self.set_inventory_count(l.id, Some(Decimal::ONE), None)?;
             return Ok(InventoryLine { counted: Some(Decimal::ONE), ..l });
         }
@@ -312,26 +371,23 @@ impl Store {
         let qty = hit.qty(qty);
         let (p, variant) = (hit.product, hit.variant);
         let (lot, expiry, serial) = hit.scan.map(|s| (s.lot, s.expiry, s.serial)).unwrap_or_default();
+        let lines = self.lines_where("l.session_id = ?1 AND l.product_id = ?2", [session_id, p.id])?;
         if p.tracking == Tracking::Serial {
             if !serial.is_empty() {
-                let id = match self.inventory_lines(session_id)?.into_iter().find(|l| l.product_id == p.id && l.serial.eq_ignore_ascii_case(&serial)) {
+                let id = match lines.into_iter().find(|l| l.serial.eq_ignore_ascii_case(&serial)) {
                     Some(l) => l.id,
                     None => self.add_inventory_line(session_id, p.id, &variant, "", None, &serial, None)?,
                 };
                 self.set_inventory_count(id, Some(Decimal::ONE), None)?;
-                return self.inventory_lines(session_id)?.into_iter().find(|l| l.id == id).ok_or_else(|| StoreError::NotFound("riga dell'inventario".into()));
+                return line(id);
             }
             // per i seriali il codice letto può essere il seriale stesso
             return Err(StoreError::Invalid(format!("{} è gestito a numeri di serie: leggere o indicare il seriale nella riga", p.code)));
         }
         let lot = if p.tracking == Tracking::Lot { lot } else { String::new() };
-        let lines = self.inventory_lines(session_id)?;
-        let candidates: Vec<&InventoryLine> = lines.iter().filter(|l| l.product_id == p.id && (variant.is_empty() || l.variant == variant) && (lot.is_empty() || l.lot.eq_ignore_ascii_case(&lot))).collect();
+        let candidates: Vec<&InventoryLine> = lines.iter().filter(|l| (variant.is_empty() || l.variant == variant) && (lot.is_empty() || l.lot.eq_ignore_ascii_case(&lot))).collect();
         let line = match candidates.as_slice() {
-            [] => {
-                let id = self.add_inventory_line(session_id, p.id, &variant, &lot, if lot.is_empty() { None } else { expiry }, "", None)?;
-                self.inventory_lines(session_id)?.into_iter().find(|l| l.id == id).unwrap()
-            }
+            [] => line(self.add_inventory_line(session_id, p.id, &variant, &lot, if lot.is_empty() { None } else { expiry }, "", None)?)?,
             [one] => (*one).clone(),
             many => {
                 // più righe (lotti o varianti): si usa la prima ancora da completare
@@ -402,24 +458,7 @@ impl Store {
     }
 
     pub fn inventory_totals(&self, session_id: i64) -> Result<InventoryTotals> {
-        let mut t = InventoryTotals::default();
-        for l in self.inventory_lines(session_id)? {
-            t.lines += 1;
-            if let Some(c) = l.counted {
-                t.counted += 1;
-                let d = c - l.expected;
-                if !d.is_zero() {
-                    t.with_difference += 1;
-                    if d > Decimal::ZERO {
-                        t.plus_value += d * l.cost;
-                    } else {
-                        t.minus_value += -d * l.cost;
-                    }
-                }
-            }
-            t.stock_value += l.counted.unwrap_or(l.expected) * l.cost;
-        }
-        Ok(t)
+        Ok(InventoryTotals::of(&self.inventory_lines(session_id)?))
     }
 
     /// Chiude l'inventario registrando le rettifiche. Le righe non contate restano invariate,
@@ -428,6 +467,7 @@ impl Store {
         let _g = self.need(crate::Area::Stock)?;
         let s = self.require_open(session_id)?;
         let lines = self.inventory_lines(session_id)?;
+        let split = Split::of(&lines);
         let mut out = InventoryApplied::default();
         let tx = self.begin()?;
         let reason = format!("Inventario n. {} del {}", s.number, s.date.format("%d/%m/%Y"));
@@ -438,7 +478,7 @@ impl Store {
                 (None, false) => continue,
             };
             // differenza rispetto alla giacenza alla data, ricalcolata ora
-            let current = self.stock_at(l.product_id, &s.warehouse, s.date, Some(&l.variant), Some(&l.lot), Some(&l.serial))?;
+            let current = split.stock(self, &s, l)?;
             let diff = counted - current;
             if diff.is_zero() {
                 continue;
@@ -478,7 +518,7 @@ impl Store {
             }
         }
         self.conn().execute("UPDATE inventory_sessions SET status = 'CHIUSO', closed_at = ?1 WHERE id = ?2", params![now_sql(), session_id])?;
-        self.audit("inventory", session_id, "close", &format!("{} rettifiche", out.adjustments))?;
+        self.audit("inventory", session_id, "close", &openfatt_core::count(out.adjustments, "rettifica", "rettifiche"))?;
         tx.commit()?;
         Ok(out)
     }
@@ -508,8 +548,9 @@ impl Store {
     pub fn delete_inventory(&self, session_id: i64) -> Result<()> {
         let _g = self.need(crate::Area::Stock)?;
         self.require_open(session_id)?;
+        let name = self.text_of("SELECT 'n. ' || number || ', magazzino ' || warehouse FROM inventory_sessions WHERE id = ?1", session_id);
         self.conn().execute("DELETE FROM inventory_sessions WHERE id = ?1", [session_id])?;
-        self.audit("inventory", session_id, "delete", "")?;
+        self.audit("inventory", session_id, "delete", &name)?;
         Ok(())
     }
 
@@ -518,14 +559,38 @@ impl Store {
         let _g = self.need(crate::Area::Stock)?;
         let s = self.require_open(session_id)?;
         let mut changed = 0;
-        for l in self.inventory_lines(session_id)? {
-            let v = self.stock_at(l.product_id, &s.warehouse, s.date, Some(&l.variant), Some(&l.lot), Some(&l.serial))?;
+        let lines = self.inventory_lines(session_id)?;
+        let split = Split::of(&lines);
+        for l in &lines {
+            let v = split.stock(self, &s, l)?;
             if v != l.expected {
                 self.conn().execute("UPDATE inventory_lines SET expected = ?1 WHERE id = ?2", params![dec_to_sql(v), l.id])?;
                 changed += 1;
             }
         }
         Ok(changed)
+    }
+}
+
+/// Quali articoli hanno nell'inventario righe distinte per variante, lotto o seriale. La riga
+/// senza lotto di un articolo che non li gestisce (più) vale per tutta la merce, anche per quella
+/// caricata quando li gestiva: così si apre l'inventario e così va confrontato il conteggio.
+struct Split<'a> {
+    variants: HashSet<i64>,
+    lots: HashSet<(i64, &'a str)>,
+    serials: HashSet<(i64, &'a str)>,
+}
+
+impl<'a> Split<'a> {
+    fn of(lines: &'a [InventoryLine]) -> Split<'a> {
+        let own = |v: fn(&InventoryLine) -> &str| lines.iter().filter(|l| !v(l).is_empty()).map(|l| (l.product_id, l.variant.as_str())).collect();
+        Split { variants: lines.iter().filter(|l| !l.variant.is_empty()).map(|l| l.product_id).collect(), lots: own(|l| &l.lot), serials: own(|l| &l.serial) }
+    }
+
+    fn stock(&self, store: &Store, s: &InventorySession, l: &'a InventoryLine) -> Result<Decimal> {
+        let key = (l.product_id, l.variant.as_str());
+        let pick = |v: &'a str, split: bool| Some(v).filter(|v| split || !v.is_empty());
+        store.stock_at(l.product_id, &s.warehouse, s.date, pick(&l.variant, self.variants.contains(&l.product_id)), pick(&l.lot, self.lots.contains(&key)), pick(&l.serial, self.serials.contains(&key)))
     }
 }
 
@@ -614,6 +679,60 @@ mod tests {
     }
 
     const DEFAULT_WAREHOUSE_NAME: &str = crate::DEFAULT_WAREHOUSE;
+
+    /// Letture con la pistola: seriale, lotto e variante trovano la loro riga, un codice sconosciuto
+    /// non lascia niente a metà, e l'avanzamento di ogni inventario si legge senza le righe.
+    #[test]
+    fn letture_e_avanzamento() {
+        let s = Store::open_in_memory().unwrap();
+        let ean = |x: &str| format!("{}{}", x, ean13_check_digit(x).unwrap());
+        let (chair, pump) = (ean("800123456789"), ean("800123456788"));
+        let a = s.save_product(&Product { code: "SED".into(), description: "Sedia".into(), barcode: chair.clone(), cost: dec!(3), ..Default::default() }).unwrap();
+        let p = s.save_product(&Product { code: "POM".into(), description: "Pompa".into(), barcode: pump.clone(), tracking: Tracking::Serial, ..Default::default() }).unwrap();
+        s.add_manual_stock_move(&StockMove { product_id: p.id, qty: dec!(1), serial: "sn-1".into(), date: d(1), ..Default::default() }).unwrap();
+        let sid = s.create_inventory(d(15), "", "", None).unwrap();
+        assert_eq!(s.inventory_scan(sid, &chair, dec!(1)).unwrap().counted, Some(dec!(1)));
+        assert_eq!(s.inventory_scan(sid, &chair, dec!(4)).unwrap().counted, Some(dec!(5)));
+        let l = s.inventory_scan(sid, " SN-1 ", dec!(1)).unwrap();
+        assert_eq!((l.product_id, l.counted, l.serial.as_str()), (p.id, Some(dec!(1)), "sn-1"));
+        // il codice di un articolo a matricole da solo non basta; un codice sconosciuto non conta
+        assert!(s.inventory_scan(sid, &pump, dec!(1)).is_err());
+        assert!(matches!(s.inventory_scan(sid, "96385074", dec!(1)), Err(StoreError::NotFound(_))));
+        // un articolo creato dopo l'inventario si aggiunge da solo quando si legge
+        let late = ean("800123456780");
+        s.save_product(&Product { code: "NEW".into(), description: "Nuovo".into(), barcode: late.clone(), ..Default::default() }).unwrap();
+        assert_eq!(s.inventory_scan(sid, &late, dec!(2)).unwrap().counted, Some(dec!(2)));
+        assert_eq!(s.inventory_progress().unwrap().get(&sid), Some(&(3, 3)));
+        let lines = s.inventory_lines(sid).unwrap();
+        assert_eq!(InventoryTotals::of(&lines), s.inventory_totals(sid).unwrap());
+        assert_eq!(lines.iter().find(|l| l.product_id == a.id).unwrap().counted, Some(dec!(5)));
+    }
+
+    /// Un articolo gestiva i lotti e non li gestisce più: la merce caricata allora c'è ancora, e
+    /// contarla non deve raddoppiarla. Rinominare il magazzino non stacca l'inventario aperto.
+    #[test]
+    fn lotti_spenti_e_magazzino_rinominato() {
+        let s = Store::open_in_memory().unwrap();
+        let mut p = s.save_product(&Product { code: "L".into(), description: "Farina".into(), tracking: Tracking::Lot, ..Default::default() }).unwrap();
+        for (lot, q) in [("A1", dec!(6)), ("A2", dec!(4))] {
+            s.add_manual_stock_move(&StockMove { product_id: p.id, qty: q, lot: lot.into(), date: d(1), ..Default::default() }).unwrap();
+        }
+        p.tracking = Tracking::None;
+        s.save_product(&p).unwrap();
+        let sid = s.create_inventory(d(15), "", "", None).unwrap();
+        let l = s.inventory_lines(sid).unwrap().remove(0);
+        assert_eq!((l.lot.as_str(), l.expected), ("", dec!(10)));
+        assert_eq!(s.refresh_inventory_expected(sid).unwrap(), 0, "la giacenza teorica resta 10");
+        s.set_inventory_count(l.id, Some(dec!(9)), None).unwrap();
+        let mut w = s.warehouses().unwrap().remove(0);
+        w.name = "Sede".into();
+        s.save_warehouse(&w).unwrap();
+        assert_eq!(s.inventory_session(sid).unwrap().warehouse, "Sede");
+        let done = s.close_inventory(sid, false).unwrap();
+        assert_eq!((done.adjustments, done.minus_qty), (1, dec!(1)));
+        assert_eq!(s.stock_of(p.id).unwrap(), dec!(9));
+        assert_eq!(s.stock_by_warehouse(p.id).unwrap(), vec![("Sede".to_string(), dec!(9))]);
+    }
 
     #[test]
     fn etichette_bilancia_e_gs1_128() {

@@ -220,7 +220,7 @@ fn collaudo_completo() {
             today.format("%Y-%m-%d")
         );
         r.file("banca", "estratto_conto.camt053.xml", camt.as_bytes());
-        let st = openfatt_bank::camt::parse_statement(&camt).unwrap();
+        let st = openfatt_bank::movements::parse_statement(&camt).unwrap();
         let rec = s.reconcile("Banca", &st.lines).unwrap();
         assert!(matches!(rec[0].matched, openfatt_store::ReconMatch::Dues(_)), "{:?}", rec[0]);
         let n = s.apply_reconciliation("Banca", &rec).unwrap();
@@ -443,7 +443,7 @@ fn collaudo_completo() {
     for e in s.einvoices(openfatt_store::Direction::Out, "", Some(year)).unwrap() {
         if e.status == openfatt_store::EInvoiceStatus::ToSend {
             s.mark_einvoice_sent(e.id, "collaudo").unwrap();
-            let rc = format!(r#"<?xml version="1.0"?><types:RicevutaConsegna xmlns:types="http://www.fatturapa.gov.it/sdi/messaggi/v1.0" versione="1.0"><IdentificativoSdI>{}</IdentificativoSdI><NomeFile>{}</NomeFile><DataOraRicezione>2026-01-01T10:00:00Z</DataOraRicezione><DataOraConsegna>2026-01-01T10:01:00Z</DataOraConsegna><MessageId>9</MessageId></types:RicevutaConsegna>"#, e.id, e.file_name);
+            let rc = format!(r#"<?xml version="1.0"?><types:RicevutaConsegna xmlns:types="http://www.fatturapa.gov.it/sdi/messaggi/v1.0" versione="1.0"><IdentificativoSdI>{}</IdentificativoSdI><NomeFile>{}</NomeFile><DataOraRicezione>{today}T10:00:00Z</DataOraRicezione><DataOraConsegna>{today}T10:01:00Z</DataOraConsegna><MessageId>9</MessageId></types:RicevutaConsegna>"#, e.id, e.file_name, today = chrono::Local::now().format("%Y-%m-%d"));
             let mut sum = crate::services::InboundSummary::default();
             crate::services::import_file(&s, &e.file_name.replace(".xml", "_RC_001.xml"), rc.as_bytes(), &mut sum);
         }

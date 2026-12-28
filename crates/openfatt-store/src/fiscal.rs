@@ -1,7 +1,9 @@
 //! Regimi fiscali e ritenute.
 //!
 //! - Regime forfettario (RF19): nei nuovi documenti di vendita l'aliquota proposta è N2.2
-//!   (art. 1 c. 54-89 L. 190/2014), il bollo resta automatico e non si applicano ritenute.
+//!   (art. 1 c. 54-89 L. 190/2014), il bollo resta automatico e non si applicano ritenute
+//!   d'acconto. I contributi trattenuti in fattura (Enasarco) restano, e così le nature scelte
+//!   per somme escluse, operazioni con l'estero ed esportazioni.
 //! - IVA per cassa (RF17, art. 32-bis DL 83/2012): esigibilità differita ("D") nelle vendite
 //!   e negli acquisti, con la dicitura obbligatoria; la scissione dei pagamenti prevale.
 //! - Contributo Enasarco (RT04) dell'agente di commercio: 8,5% a carico dell'agente
@@ -61,6 +63,45 @@ fn add_line(text: &mut String, line: &str) {
     text.push_str(line);
 }
 
+/// Scissione dei pagamenti (art. 17-ter d.P.R. 633/1972): spetta sulle fatture alla Pubblica
+/// Amministrazione, non su quelle dei forfettari né sui compensi con ritenuta d'acconto.
+pub fn split_payment_due(regime: Regime, doc: &Document) -> bool {
+    doc.party.is_pa && doc.kind.is_fiscal() && doc.kind != DocKind::SelfInvoice && regime != Regime::Flat && !doc.split_excluded()
+}
+
+/// Codice IVA con la stessa aliquota e la scissione dei pagamenti, se in archivio c'è.
+pub fn split_vat(v: VatRef, vats: &[VatCode]) -> VatRef {
+    if v.rate.is_zero() || v.split {
+        return v;
+    }
+    vats.iter().find(|x| x.active && x.split_payment && x.rate == v.rate).map(VatRef::from_code).unwrap_or(v)
+}
+
+/// Mette la scissione dei pagamenti a una fattura in bozza per la Pubblica Amministrazione, o la
+/// toglie se non spetta, e allinea i codici IVA delle righe. La scissione scelta a mano per un
+/// cliente che non è una PA (società controllate) resta.
+pub fn propose_split(regime: Regime, doc: &mut Document, vats: &[VatCode]) {
+    if doc.status == DocStatus::Draft && doc.party.is_pa && doc.kind.is_fiscal() && doc.kind != DocKind::SelfInvoice {
+        if !split_payment_due(regime, doc) {
+            if doc.vat_liability == "S" {
+                doc.vat_liability = "I".into();
+            }
+        } else if matches!(doc.vat_liability.as_str(), "" | "I" | "D") {
+            doc.vat_liability = "S".into();
+        }
+    }
+    let want = doc.party.is_pa && doc.kind.is_fiscal() && doc.vat_liability == "S";
+    for l in doc.lines.iter_mut() {
+        if want {
+            l.vat = split_vat(std::mem::take(&mut l.vat), vats);
+        } else if l.vat.split {
+            if let Some(x) = vats.iter().find(|x| x.active && !x.split_payment && x.rate == l.vat.rate && x.natura.is_none()) {
+                l.vat = VatRef::from_code(x);
+            }
+        }
+    }
+}
+
 /// Imposta un documento nuovo (o appena cambiato di soggetto) secondo il regime
 /// dell'azienda. Non tocca i documenti emessi.
 pub fn apply_regime(regime: Regime, doc: &mut Document, vats: &[VatCode]) {
@@ -74,14 +115,14 @@ pub fn apply_regime(regime: Regime, doc: &mut Document, vats: &[VatCode]) {
             if !doc.kind.is_sale() || doc.kind == DocKind::SelfInvoice {
                 return;
             }
-            doc.withholdings.clear();
+            doc.withholdings.retain(|w| !matches!(w.kind.as_str(), "RT01" | "RT02"));
+            let contribution = !doc.withholdings.is_empty();
             doc.vat_liability = "I".into();
-            if let Some(v) = flat_vat(vats) {
-                for l in doc.lines.iter_mut().filter(|l| l.kind != LineKind::Text) {
-                    l.vat = v.clone();
-                    l.withholding = false;
-                }
+            for l in doc.lines.iter_mut().filter(|l| l.kind != LineKind::Text) {
+                // la base del contributo sono le righe segnate; senza contributo non serve
+                l.withholding &= contribution;
             }
+            flat_lines(doc, vats);
             if doc.kind == DocKind::Fee && !doc.party.vat_number.trim().is_empty() {
                 add_line(&mut doc.causale, FLAT_NO_WITHHOLDING_NOTE);
             }
@@ -120,6 +161,31 @@ fn remove_line(text: &mut String, line: &str) {
 /// Aliquota dei forfettari: N2.2 (o la prima attiva con natura N2.2).
 pub fn flat_vat(vats: &[VatCode]) -> Option<VatRef> {
     vats.iter().filter(|v| v.active).find(|v| v.natura.as_deref() == Some("N2.2")).map(VatRef::from_code)
+}
+
+/// Aliquota di una vendita in regime forfettario: senza IVA (N2.2), salvo le operazioni che
+/// hanno già una loro natura (escluse, fuori campo per territorio, esportazioni).
+pub fn vat_in_flat_regime(v: VatRef, vats: &[VatCode]) -> VatRef {
+    let own = v.rate.is_zero() && v.natura.as_deref().is_some_and(|n| n == "N1" || n.starts_with("N2") || n.starts_with("N3"));
+    if own {
+        v
+    } else {
+        flat_vat(vats).unwrap_or(v)
+    }
+}
+
+/// Un forfettario non addebita IVA in nessun documento di vendita: nemmeno sulle righe aggiunte
+/// a una bozza già salvata o riprese da un preventivo fatto prima di entrare nel regime.
+pub(crate) fn flat_lines(doc: &mut Document, vats: &[VatCode]) {
+    if doc.status != DocStatus::Draft || !doc.kind.is_sale() || doc.kind.is_internal() || doc.kind == DocKind::SelfInvoice {
+        return;
+    }
+    for l in doc.lines.iter_mut().filter(|l| l.kind != LineKind::Text) {
+        l.vat = vat_in_flat_regime(std::mem::take(&mut l.vat), vats);
+    }
+    if let Some(pf) = doc.pension_fund.as_mut() {
+        pf.vat = vat_in_flat_regime(std::mem::take(&mut pf.vat), vats);
+    }
 }
 
 /// Valori Enasarco di un anno.
@@ -199,7 +265,8 @@ pub struct EnasarcoUsage {
     pub year_known: bool,
 }
 
-/// Riga del riepilogo delle ritenute: una per ritenuta di ogni documento.
+/// Riga del riepilogo delle ritenute: una per ritenuta di ogni pagamento del documento (la
+/// ritenuta si opera quando si paga, in proporzione a quanto si paga).
 #[derive(Debug, Clone, PartialEq)]
 pub struct WithholdingRow {
     pub document_id: i64,
@@ -208,9 +275,9 @@ pub struct WithholdingRow {
     pub tax_code: String,
     pub doc_label: String,
     pub date: NaiveDate,
-    /// Data del pagamento completo (ultimo incasso/pagamento), se pagato.
+    /// Data del pagamento; vuota per la parte ancora da pagare.
     pub paid_on: Option<NaiveDate>,
-    /// Compenso (imponibile del documento).
+    /// Compenso (imponibile del documento), per la parte pagata quel giorno.
     pub fee: Decimal,
     /// RT01...RT06
     pub kind: String,
@@ -312,8 +379,9 @@ impl Store {
     }
 
     /// Ritenute dei documenti per l'anno del pagamento. `purchases` = compensi pagati
-    /// (acquisti), altrimenti ritenute subite (vendite). I documenti dell'anno non ancora
-    /// pagati compaiono con `paid_on` vuoto.
+    /// (acquisti), altrimenti ritenute subite (vendite). Un documento pagato in più volte ha
+    /// una riga per ogni pagamento, con la sua parte di ritenuta; quello che resta da pagare
+    /// dei documenti dell'anno compare con `paid_on` vuoto.
     pub fn withholding_rows(&self, year: i32, purchases: bool) -> Result<Vec<WithholdingRow>> {
         let kinds: &[DocKind] = if purchases {
             &[DocKind::PurchaseInvoice, DocKind::PurchaseCreditNote]
@@ -322,72 +390,118 @@ impl Store {
         };
         let marks: Vec<String> = kinds.iter().map(|k| format!("'{}'", k.code())).collect();
         let ids: Vec<i64> = {
+            // anche i documenti di anni prima, se pagati (del tutto o in parte) da quest'anno, e
+            // quelli dei primi giorni dell'anno dopo, se il compenso è stato pagato in anticipo
             let mut st = self.conn().prepare(&format!(
-                "SELECT id FROM documents WHERE status = ?1 AND kind IN ({}) AND date >= ?2 AND date <= ?3 AND json_array_length(data, '$.withholdings') > 0 ORDER BY date, id",
+                "SELECT id FROM documents d WHERE status = ?1 AND kind IN ({}) AND json_array_length(data, '$.withholdings') > 0
+                 AND (date BETWEEN ?2 AND ?3
+                      OR (date < ?2 AND EXISTS (SELECT 1 FROM due_dates s WHERE s.document_id = d.id AND s.paid_date >= ?2))
+                      OR (date > ?3 AND EXISTS (SELECT 1 FROM due_dates s LEFT JOIN payment_allocations a ON a.due_id = s.id LEFT JOIN payments p ON p.id = a.payment_id
+                                                 WHERE s.document_id = d.id AND COALESCE(p.date, s.paid_date) BETWEEN ?2 AND ?3))) ORDER BY date, id",
                 marks.join(",")
             ))?;
-            let rows = st.query_map(rusqlite::params![DocStatus::Issued.code(), format!("{:04}-01-01", year - 1), format!("{:04}-12-31", year)], |r| r.get(0))?;
+            let rows = st.query_map(rusqlite::params![DocStatus::Issued.code(), format!("{:04}-01-01", year), format!("{:04}-12-31", year)], |r| r.get(0))?;
             rows.collect::<std::result::Result<_, _>>()?
         };
         let mut out = Vec::new();
         for id in ids {
             let d = self.document(id)?;
             let Ok(t) = calc::compute(&d) else { continue };
-            let paid_on = self.paid_on(id)?;
-            let in_year = match paid_on {
-                Some(p) => p.year() == year,
-                None => d.date.year() == year,
-            };
-            if !in_year {
-                continue;
-            }
             let sign = if d.kind.is_credit() { Decimal::NEGATIVE_ONE } else { Decimal::ONE };
             let fee = d.to_eur(t.lines.iter().filter(|l| !l.is_text).map(|l| l.total).sum::<Decimal>()) * sign;
+            let parts = self.payment_shares(id)?;
             for w in &t.withholdings {
-                out.push(WithholdingRow {
-                    document_id: d.id,
-                    party_id: d.party_id,
-                    party_name: d.party.display_name(),
-                    tax_code: if d.party.tax_code.trim().is_empty() { d.party.vat_number.clone() } else { d.party.tax_code.clone() },
-                    doc_label: format!("{} {}{}", d.kind.label(), d.number_label(), if d.external_number.is_empty() { String::new() } else { format!(" (n. {})", d.external_number) }),
-                    date: d.date,
-                    paid_on,
-                    fee,
-                    kind: w.kind.clone(),
-                    reason: w.payment_reason.clone(),
-                    rate: w.rate,
-                    base: d.to_eur(w.base) * sign,
-                    amount: d.to_eur(w.amount) * sign,
-                });
+                let (base, amount) = (d.to_eur(w.base) * sign, d.to_eur(w.amount) * sign);
+                let split = |v: Decimal| split_by(v, &parts);
+                for (((paid_on, _), fee), (base, amount)) in parts.iter().zip(split(fee)).zip(split(base).into_iter().zip(split(amount))) {
+                    if paid_on.unwrap_or(d.date).year() != year {
+                        continue;
+                    }
+                    out.push(WithholdingRow {
+                        document_id: d.id,
+                        party_id: d.party_id,
+                        party_name: d.party.display_name(),
+                        tax_code: if d.party.tax_code.trim().is_empty() { d.party.vat_number.clone() } else { d.party.tax_code.clone() },
+                        doc_label: format!("{} {}{}", d.kind.label(), d.number_label(), if d.external_number.is_empty() || d.external_number.trim() == d.number_label() { String::new() } else { format!(" (n. {})", d.external_number) }),
+                        date: d.date,
+                        paid_on: *paid_on,
+                        fee,
+                        kind: w.kind.clone(),
+                        reason: w.payment_reason.clone(),
+                        rate: w.rate,
+                        base,
+                        amount,
+                    });
+                }
             }
         }
         Ok(out)
     }
 
-    /// Data del pagamento completo di un documento (ultima data registrata), se pagato.
-    fn paid_on(&self, doc_id: i64) -> Result<Option<NaiveDate>> {
-        let mut st = self.conn().prepare_cached("SELECT amount, paid, writeoff, paid_date FROM due_dates WHERE document_id = ?1")?;
-        let rows: Vec<(Decimal, Decimal, Decimal, Option<String>)> = st
-            .query_map([doc_id], |r| Ok((dec_from_sql(Some(r.get::<_, String>(0)?)), dec_from_sql(Some(r.get::<_, String>(1)?)), dec_from_sql(Some(r.get::<_, String>(2)?)), r.get(3)?)))?
-            .collect::<std::result::Result<_, _>>()?;
-        if rows.is_empty() {
-            return Ok(None);
+    /// Come è stato pagato un documento: giorno e parte del dovuto (da 0 a 1), in ordine di
+    /// data; quello che manca sta in fondo, senza giorno. Un abbuono chiude la scadenza: la
+    /// sua parte va con l'ultimo pagamento.
+    fn payment_shares(&self, doc_id: i64) -> Result<Vec<(Option<NaiveDate>, Decimal)>> {
+        type Due = (i64, Decimal, Decimal, Decimal, Option<String>);
+        let mut st = self.conn().prepare_cached("SELECT id, amount, paid, writeoff, paid_date FROM due_dates WHERE document_id = ?1")?;
+        let sum = |r: &rusqlite::Row, i: usize| -> rusqlite::Result<Decimal> { Ok(dec_from_sql(r.get::<_, Option<String>>(i)?).abs()) };
+        let dues: Vec<Due> = st.query_map([doc_id], |r| Ok((r.get(0)?, sum(r, 1)?, sum(r, 2)?, sum(r, 3)?, r.get(4)?)))?.collect::<std::result::Result<_, _>>()?;
+        let total: Decimal = dues.iter().map(|d| d.1).sum();
+        if total.is_zero() {
+            return Ok(vec![(None, Decimal::ONE)]);
         }
-        if rows.iter().any(|(a, p, w, _)| (a.abs() - p.abs() - w.abs()) > Decimal::new(1, 2)) {
-            return Ok(None);
+        let mut st = self.conn().prepare_cached("SELECT p.date, a.amount FROM payment_allocations a JOIN payments p ON p.id = a.payment_id WHERE a.due_id = ?1")?;
+        let mut days: BTreeMap<NaiveDate, Decimal> = BTreeMap::new();
+        for (id, _, paid, _, paid_date) in &dues {
+            let mut left = *paid;
+            for row in st.query_map([id], |r| Ok((r.get::<_, String>(0)?, sum(r, 1)?)))? {
+                let (day, amount) = row?;
+                *days.entry(date_from_sql(&day)).or_default() += amount;
+                left -= amount;
+            }
+            // scadenze importate già pagate, senza la registrazione del pagamento
+            if let Some(day) = paid_date.as_deref().filter(|_| left > Decimal::new(1, 2)) {
+                *days.entry(date_from_sql(day)).or_default() += left;
+            }
         }
-        Ok(rows.iter().filter_map(|(_, _, _, d)| d.as_deref().map(date_from_sql)).max())
+        let closed = dues.iter().all(|(_, amount, paid, writeoff, _)| *amount - *paid - *writeoff <= Decimal::new(1, 2));
+        let mut out: Vec<(Option<NaiveDate>, Decimal)> = days.into_iter().filter(|(_, a)| !a.is_zero()).map(|(d, a)| (Some(d), a / total)).collect();
+        let rest = Decimal::ONE - out.iter().map(|p| p.1).sum::<Decimal>();
+        match out.last_mut().filter(|_| closed) {
+            Some(last) => last.1 += rest,
+            None if rest > Decimal::ZERO => out.push((None, rest)),
+            None => {}
+        }
+        Ok(out)
     }
 }
 
-/// Totali per percipiente delle righe pagate; i documenti non pagati si contano a parte.
+/// Divide un importo nelle parti indicate, al centesimo: l'ultima prende quello che resta, così
+/// la somma torna.
+fn split_by(amount: Decimal, parts: &[(Option<NaiveDate>, Decimal)]) -> Vec<Decimal> {
+    let mut left = amount;
+    parts
+        .iter()
+        .enumerate()
+        .map(|(i, (_, share))| {
+            let x = if i + 1 == parts.len() { left } else { openfatt_core::money::round2(amount * share) };
+            left -= x;
+            x
+        })
+        .collect()
+}
+
+/// Totali per percipiente delle righe pagate; i documenti ancora da pagare, anche in parte, si
+/// contano a parte.
 pub fn percipient_totals(rows: &[WithholdingRow]) -> Vec<PercipientTotal> {
     let mut map: BTreeMap<String, PercipientTotal> = BTreeMap::new();
-    let mut seen: std::collections::HashSet<i64> = Default::default();
+    // il compenso è di un pagamento, non di ogni ritenuta (d'acconto e contributo) che ha
+    let mut seen: std::collections::HashSet<(i64, Option<NaiveDate>)> = Default::default();
+    let mut counted: std::collections::HashSet<i64> = Default::default();
     for r in rows {
         let key = if r.tax_code.trim().is_empty() { r.party_name.to_uppercase() } else { r.tax_code.trim().to_uppercase() };
         let t = map.entry(key).or_insert_with(|| PercipientTotal { party_id: r.party_id, party_name: r.party_name.clone(), tax_code: r.tax_code.clone(), ..Default::default() });
-        let first = seen.insert(r.document_id);
+        let first = seen.insert((r.document_id, r.paid_on));
         if r.paid_on.is_none() {
             if first {
                 t.unpaid += 1;
@@ -395,8 +509,10 @@ pub fn percipient_totals(rows: &[WithholdingRow]) -> Vec<PercipientTotal> {
             continue;
         }
         if first {
-            t.documents += 1;
             t.fee += r.fee;
+        }
+        if counted.insert(r.document_id) {
+            t.documents += 1;
         }
         if matches!(r.kind.as_str(), "RT01" | "RT02") {
             t.tax_base += r.base;
@@ -406,7 +522,7 @@ pub fn percipient_totals(rows: &[WithholdingRow]) -> Vec<PercipientTotal> {
         }
     }
     let mut v: Vec<PercipientTotal> = map.into_values().collect();
-    v.sort_by(|a, b| a.party_name.to_lowercase().cmp(&b.party_name.to_lowercase()));
+    v.sort_by_key(|p| p.party_name.to_lowercase());
     v
 }
 
@@ -489,6 +605,41 @@ mod tests {
         assert_eq!(s.enasarco_usage(c.id, 2026, None).unwrap().residual, None);
     }
 
+    /// Righe con l'IVA in una bozza di un forfettario (aggiunte dopo il primo salvataggio, o
+    /// salvate da una versione vecchia): si tolgono salvando ed emettendo. I documenti emessi e
+    /// quelli importati da un altro programma non si toccano.
+    #[test]
+    fn forfettario_niente_iva_nelle_bozze() {
+        let (s, c, v) = setup();
+        let line = |vat: &VatRef| DocLine { description: "Merce".into(), qty: dec!(1), unit_price: dec!(100), vat: vat.clone(), ..Default::default() };
+        let doc = |kind: DocKind| Document { party_id: Some(c.id), lines: vec![line(&v)], ..Document::new(kind) };
+        // salvate quando l'azienda era in regime ordinario
+        let old_invoice = s.save_document(&doc(DocKind::Invoice)).unwrap();
+        let old_quote = s.save_document(&doc(DocKind::Quote)).unwrap();
+        let issued = s.issue_document(s.save_document(&doc(DocKind::Proforma)).unwrap().id).unwrap();
+        s.set_company(&openfatt_core::model::Company { regime_fiscale: "RF19".into(), ..s.company().unwrap() }).unwrap();
+        let tax = |d: &Document| calc::compute(d).unwrap().tax;
+        assert_eq!((tax(&old_invoice), tax(&issued)), (dec!(22), dec!(22)));
+        // emessa dall'elenco, senza riaprirla
+        assert_eq!(tax(&s.issue_document(old_invoice.id).unwrap()), dec!(0));
+        // bozza nuova a cui si aggiunge un articolo dopo averla salvata
+        for kind in [DocKind::Invoice, DocKind::Quote, DocKind::DeliveryNote] {
+            let mut d = s.save_document(&doc(kind)).unwrap();
+            assert_eq!(tax(&d), dec!(0), "{:?}", kind);
+            d.lines.push(line(&v));
+            d.pension_fund = Some(PensionFund { rate: dec!(4), vat: v.clone(), ..Default::default() });
+            let d = s.save_document(&d).unwrap();
+            assert_eq!((tax(&d), d.lines[1].vat.natura.as_deref()), (dec!(0), Some("N2.2")), "{:?}", kind);
+            assert_eq!(s.document(d.id).unwrap().lines[1].vat.natura.as_deref(), Some("N2.2"));
+        }
+        assert_eq!(tax(&s.save_document(&old_quote).unwrap()), dec!(0));
+        // quello che è già emesso resta com'è, e un acquisto ha l'IVA del fornitore
+        let mut again = issued.clone();
+        again.internal_notes = "riletto".into();
+        assert_eq!(tax(&s.save_document(&again).unwrap()), dec!(22));
+        assert_eq!(tax(&s.save_document(&doc(DocKind::PurchaseInvoice)).unwrap()), dec!(22));
+    }
+
     #[test]
     fn regimi_forfettario_e_iva_per_cassa() {
         let (s, c, v) = setup();
@@ -532,6 +683,58 @@ mod tests {
         done.status = DocStatus::Issued;
         apply_regime(Regime::CashVat, &mut done, &vats);
         assert_eq!(done.vat_liability, "I");
+    }
+
+    #[test]
+    fn agente_forfettario_con_enasarco_e_nature_scelte() {
+        let (s, c, v) = setup();
+        let vats = s.vat_codes().unwrap();
+        let nat = |n: &str| VatRef { rate: Decimal::ZERO, natura: Some(n.into()), ..v.clone() };
+        // provvigioni: niente ritenuta d'acconto, ma il contributo Enasarco si trattiene
+        let mut doc = fee_doc(&s, &c, &v, d(2026, 5, 4), dec!(1000));
+        doc.lines.push(DocLine { description: "Spese anticipate".into(), qty: dec!(1), unit_price: dec!(30), vat: nat("N1"), ..Default::default() });
+        doc.lines.push(DocLine { description: "Servizio a cliente UE".into(), qty: dec!(1), unit_price: dec!(50), vat: nat("N2.1"), ..Default::default() });
+        doc.lines.push(DocLine { description: "Prestazione esente".into(), qty: dec!(1), unit_price: dec!(10), vat: nat("N4"), ..Default::default() });
+        apply_regime(Regime::Flat, &mut doc, &vats);
+        assert_eq!(doc.withholdings.iter().map(|w| w.kind.as_str()).collect::<Vec<_>>(), ["RT04"]);
+        assert_eq!(doc.lines.iter().map(|l| (l.vat.natura.as_deref().unwrap_or(""), l.withholding)).collect::<Vec<_>>(), [("N2.2", true), ("N1", false), ("N2.1", false), ("N2.2", false)]);
+        let t = calc::compute(&doc).unwrap();
+        assert_eq!((t.withholdings[0].base, t.withholding_total), (dec!(1000.00), dec!(85.00)));
+    }
+
+    #[test]
+    fn ritenuta_di_un_compenso_pagato_in_piu_volte() {
+        let (s, _, v) = setup();
+        let prof = s.save_party(&Party { role: PartyRole::Supplier, name: "Avv. Verdi".into(), tax_code: "VRDLGU70A01L378X".into(), ..Default::default() }).unwrap();
+        // parcella di novembre 2025: 1000 + IVA 220 - ritenuta 200 = 1020 da pagare
+        let mut doc = Document::new(DocKind::PurchaseInvoice);
+        doc.date = d(2025, 11, 20);
+        doc.external_number = "9".into();
+        doc.party_id = Some(prof.id);
+        doc.lines.push(DocLine { description: "Parcella".into(), qty: dec!(1), unit_price: dec!(1000), vat: v.clone(), withholding: true, ..Default::default() });
+        doc.withholdings.push(Withholding::default());
+        let doc = s.issue_document(s.save_document(&doc).unwrap().id).unwrap();
+        let due = s.dues_of_document(doc.id).unwrap().remove(0);
+        assert_eq!(due.amount, dec!(1020.00));
+        let pay = |date: NaiveDate, amount: Decimal| {
+            s.register_payment(&NewPayment { date, mp_code: "MP05".into(), account: "Banca".into(), reference: String::new(), notes: String::new(), allocations: vec![Allocation { due_id: due.id, amount, writeoff: false }] }).unwrap()
+        };
+        let year = |y: i32| s.withholding_rows(y, true).unwrap().iter().map(|r| (r.paid_on, r.base, r.amount)).collect::<Vec<_>>();
+        assert_eq!(year(2025), [(None, dec!(1000.00), dec!(200.00))]);
+        // un terzo a dicembre: la sua ritenuta si versa subito, il resto è ancora da pagare
+        pay(d(2025, 12, 10), dec!(340));
+        assert_eq!(year(2025), [(Some(d(2025, 12, 10)), dec!(333.33), dec!(66.67)), (None, dec!(666.67), dec!(133.33))]);
+        assert_eq!(s.f24_proposals(2025, 12).unwrap()[0].items[0].amount, dec!(66.67));
+        // il resto l'anno dopo, in due volte: ogni pagamento nel suo mese e nel suo anno
+        pay(d(2026, 2, 3), dec!(340));
+        pay(d(2026, 4, 7), dec!(340));
+        assert_eq!(year(2025).len(), 1);
+        assert_eq!(year(2026), [(Some(d(2026, 2, 3)), dec!(333.33), dec!(66.67)), (Some(d(2026, 4, 7)), dec!(333.34), dec!(66.66))]);
+        let tot = percipient_totals(&s.withholding_rows(2026, true).unwrap());
+        assert_eq!((tot.len(), tot[0].documents, tot[0].fee, tot[0].tax_base, tot[0].tax, tot[0].unpaid), (1, 1, dec!(666.67), dec!(666.67), dec!(133.33), 0));
+        // scadenza importata già pagata da un altro programma, senza il pagamento registrato
+        s.conn().execute("DELETE FROM payment_allocations", []).unwrap();
+        assert_eq!(year(2026), [(Some(d(2026, 4, 7)), dec!(1000.00), dec!(200.00))]);
     }
 
     #[test]

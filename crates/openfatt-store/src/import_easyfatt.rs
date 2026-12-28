@@ -160,7 +160,7 @@ fn country_code(name: &str) -> String {
 fn find_iban(text: &str) -> String {
     let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_uppercase();
     for i in 0..compact.len().saturating_sub(26) {
-        let cand = &compact[i..i + 27];
+        let Some(cand) = compact.get(i..i + 27) else { continue };
         if cand.starts_with("IT") && openfatt_core::fiscal::iban_valido(cand) {
             return cand.to_string();
         }
@@ -194,7 +194,7 @@ impl Store {
                 c.pec = s(cfg, r, "Az_Pec").into();
                 c.website = s(cfg, r, "Az_HomePage").into();
                 self.set_company(&c)?;
-                rep.warnings.push("Dati dell'azienda importati: controllare regime fiscale, REA e banca in Impostazioni".into());
+                rep.warnings.push("Dati dell'azienda importati: controllare regime fiscale, REA e banca in Opzioni > Azienda".into());
             }
         }
 
@@ -271,7 +271,7 @@ impl Store {
             rep.agents += 1;
         }
         if rep.agents > 0 {
-            rep.warnings.push("Agenti importati senza percentuale di provvigione: indicarla in Analisi > Agenti".into());
+            rep.warnings.push("Agenti importati senza percentuale di provvigione: indicarla in Analisi > Agenti e provvigioni".into());
         }
         let agent_id = |name: &str| agents.iter().find(|a| a.name.eq_ignore_ascii_case(name.trim())).map(|a| a.id);
 
@@ -618,11 +618,16 @@ impl Store {
             }
             let cassa = !s(dt, r, "ContrPrev_Nome").is_empty() && !dec(dt, r, "ContrPrev_Perc").is_zero();
             if cassa {
-                let name = s(dt, r, "ContrPrev_Nome").to_lowercase();
+                let name = s(dt, r, "ContrPrev_Nome");
+                let fund = openfatt_core::codes::pension_from_name(name);
                 let vat = vat_map.get(s(dt, r, "ContrPrev_CodIva")).map(|v| v.0.clone()).unwrap_or_else(|| vats.iter().find(|v| v.rate == Decimal::from(22) && v.natura.is_none()).map(VatRef::from_code).unwrap_or_default());
-                d.pension_fund = Some(PensionFund { kind: if name.contains("inps") || name.contains("rivalsa") { "TC22".into() } else { "TC22".into() }, rate: dec(dt, r, "ContrPrev_Perc"), vat, subject_to_withholding: flag(dt, r, "ContrPrev_SoggettoRA") });
-                if !rep.warnings.iter().any(|w| w.starts_with("Contributo cassa previdenziale")) {
-                    rep.warnings.push("Contributo cassa previdenziale importato come TC22 (INPS): se la cassa è un'altra cambiarla nei documenti da emettere".into());
+                d.pension_fund = Some(PensionFund { kind: fund.unwrap_or("TC22").into(), rate: dec(dt, r, "ContrPrev_Perc"), vat, subject_to_withholding: flag(dt, r, "ContrPrev_SoggettoRA") });
+                let note = match fund {
+                    Some(f) => format!("Contributo «{}» importato come {} ({})", name, f, openfatt_core::codes::describe(openfatt_core::codes::TIPO_CASSA, f)),
+                    None => format!("Contributo «{}»: cassa previdenziale non riconosciuta, importato come TC22 (INPS). Se la cassa è un'altra, cambiarla nei documenti da emettere", name),
+                };
+                if !rep.warnings.contains(&note) {
+                    rep.warnings.push(note);
                 }
             }
             let mut any_split = false;
@@ -651,7 +656,7 @@ impl Store {
                     qty: dec(dr, l, "Qta"),
                     unit: s(dr, l, "Udm").into(),
                     unit_price: if d.prices_include_vat { dec(dr, l, "PrezzoIvato") } else { dec(dr, l, "PrezzoNetto") },
-                    discounts: s(dr, l, "Sconti").replace('%', "").replace(' ', ""),
+                    discounts: s(dr, l, "Sconti").replace(['%', ' '], ""),
                     vat,
                     withholding: flag(dr, l, "RitAcconto"),
                     unit_cost: dec(dr, l, "PrezzoAcquisto"),
@@ -677,6 +682,8 @@ impl Store {
             if any_split {
                 d.vat_liability = "S".into();
             }
+            let tot_ef = dec(dt, r, "TotDoc");
+            openfatt_core::calc::fit_gross_rounding(&mut d, tot_ef);
             if rc_purchase {
                 rep.warnings.push(format!("{} {}: acquisto in reverse charge importato senza integrazione dell'IVA (registrare l'autofattura se il periodo è ancora da liquidare)", kind.label(), d.number_label()));
             }
@@ -689,7 +696,6 @@ impl Store {
                 d.number = None;
             }
             // confronto con il totale calcolato da Easyfatt
-            let tot_ef = dec(dt, r, "TotDoc");
             if let Ok(t) = calc::compute(&d) {
                 if !rc_purchase && !tot_ef.is_zero() && (t.total - tot_ef).abs() > Decimal::new(2, 2) {
                     mismatch += 1;
@@ -774,7 +780,10 @@ impl Store {
             rep.documents += 1;
         }
         if mismatch > 20 {
-            rep.warnings.push(format!("... e altri {} documenti con totale diverso", mismatch - 20));
+            rep.warnings.push(match mismatch - 20 {
+                1 => "... e un altro documento con totale diverso".to_string(),
+                n => format!("... e altri {} documenti con totale diverso", n),
+            });
         }
         // collegamenti riga per riga con i documenti d'origine (ordine -> arrivo, DDT -> fattura)
         for r in dr_rows {

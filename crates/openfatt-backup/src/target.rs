@@ -17,6 +17,10 @@ pub(crate) trait Target {
     fn put_small(&self, name: &str, data: &[u8]) -> Result<(), String>;
     fn get_to(&self, name: &str, local: &Path) -> Result<(), String>;
     fn get_small(&self, name: &str) -> Result<Vec<u8>, String>;
+    /// Dimensione del file, se si sa senza scaricarlo.
+    fn size(&self, _name: &str) -> Option<u64> {
+        None
+    }
     fn delete(&self, name: &str) -> Result<(), String>;
     /// Toglie i file provvisori rimasti da copie interrotte.
     fn cleanup_partial(&self);
@@ -82,6 +86,10 @@ impl Target for FolderTarget {
         std::fs::read(self.dir.join(name)).map_err(|e| e.to_string())
     }
 
+    fn size(&self, name: &str) -> Option<u64> {
+        std::fs::metadata(self.dir.join(name)).ok().map(|m| m.len())
+    }
+
     fn delete(&self, name: &str) -> Result<(), String> {
         std::fs::remove_file(self.dir.join(name)).map_err(|e| e.to_string())
     }
@@ -124,12 +132,11 @@ fn decode(s: &str) -> String {
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() + 0 && i + 2 <= b.len() - 1 {
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                out.push(v);
-                i += 3;
-                continue;
-            }
+        let digit = |k: usize| b.get(i + k).and_then(|c| (*c as char).to_digit(16));
+        if let (b'%', Some(h), Some(l)) = (b[i], digit(1), digit(2)) {
+            out.push((h * 16 + l) as u8);
+            i += 3;
+            continue;
         }
         out.push(b[i]);
         i += 1;
@@ -213,7 +220,8 @@ impl Target for WebDavTarget {
         let resp = self.retry(|| self.agent.request("PROPFIND", &format!("{}/", self.dir)).set("Authorization", &self.auth).set("Depth", "1").set("Content-Type", "application/xml").send_string("<?xml version=\"1.0\"?><propfind xmlns=\"DAV:\"><prop><resourcetype/></prop></propfind>"))?;
         let body = resp.into_string().map_err(|e| e.to_string())?;
         let mut out = Vec::new();
-        let lower = body.to_lowercase();
+        // solo le lettere semplici: le altre in minuscolo possono cambiare lunghezza
+        let lower = body.to_ascii_lowercase();
         let mut pos = 0;
         while let Some(i) = lower[pos..].find("href>") {
             let start = pos + i + 5;

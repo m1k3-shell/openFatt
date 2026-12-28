@@ -34,17 +34,20 @@ pub struct FreshReport {
 /// Tabelle svuotate nella copia: documenti e tutto ciò che ne deriva.
 /// Punti delle carte fedeltà e credito dei buoni regalo restano (sono dei clienti): i loro
 /// movimenti si tengono, senza il collegamento ai documenti.
-const CLEARED: [&str; 24] = [
+/// Prima le tabelle che si riferiscono alle altre (voci di distinta prima delle scadenze).
+const CLEARED: [&str; 26] = [
     "payment_allocations",
     "payments",
     "cash_entries",
     "stock_moves",
+    "bank_batch_items",
+    "bank_batches",
     "due_dates",
     "doc_lines",
     "einvoice_events",
     "einvoices",
-    "bank_batch_items",
-    "bank_batches",
+    "doc_history",
+    "trash",
     "mail_log",
     "mail_seen",
     "inventory_lines",
@@ -70,8 +73,7 @@ impl Store {
         }
         // valori da riportare, letti prima di copiare
         // giacenze per articolo, magazzino, variante, lotto (con scadenza) e numero di serie
-        type Key = (i64, String, String, String, Option<String>, String);
-        let stock: Vec<(Key, Decimal, Decimal)> = if o.opening_stock {
+        let stock: Vec<(StockKey, Decimal, Decimal)> = if o.opening_stock {
             let mut st = self.conn().prepare(
                 "SELECT m.product_id, COALESCE(m.warehouse, ''), COALESCE(m.variant, ''), COALESCE(m.lot, ''), m.expiry, COALESCE(m.serial, ''), m.qty, COALESCE(json_extract(p.data, '$.cost'), '0')
                  FROM stock_moves m JOIN products p ON p.id = m.product_id",
@@ -83,7 +85,7 @@ impl Store {
                     r.get::<_, Option<String>>(7)?,
                 ))
             })?;
-            let mut m: std::collections::BTreeMap<Key, (Decimal, Decimal)> = Default::default();
+            let mut m: std::collections::BTreeMap<StockKey, (Decimal, Decimal)> = Default::default();
             for r in rows {
                 let (k, q, c) = r?;
                 let e = m.entry(k).or_insert((Decimal::ZERO, dec_from_sql(c)));
@@ -100,44 +102,61 @@ impl Store {
         };
         let open_dues = self.due_list(true, None)?.len();
         self.backup_to(dest)?;
-        let fresh = Store::open(dest)?;
-        {
-            let tx = fresh.begin()?;
-            for t in CLEARED {
-                fresh.conn().execute(&format!("DELETE FROM {}", t), [])?;
-            }
-            if !o.keep_users {
-                fresh.conn().execute("DELETE FROM users", [])?;
-            }
-            fresh.conn().execute("UPDATE card_moves SET document_id = NULL", [])?;
-            fresh.conn().execute("DELETE FROM attachments WHERE entity = 'document'", [])?;
-            fresh.conn().execute("DELETE FROM pinned_notes WHERE entity = 'document'", [])?;
-            tx.commit()?;
+        let made = fill_fresh(dest, o, &stock, &balances, open_dues);
+        if made.is_err() {
+            // niente copie a metà, con dentro ancora i documenti
+            let _ = std::fs::remove_file(dest);
         }
-        let mut report = FreshReport { open_dues, ..Default::default() };
-        if !stock.is_empty() {
-            // carico iniziale scritto direttamente: le giacenze per variante, lotto e seriale
-            // sono già quelle verificate nell'archivio di partenza
-            let tx = fresh.begin()?;
-            for ((p, w, variant, lot, expiry, serial), q, cost) in &stock {
-                fresh.conn().execute(
-                    "INSERT INTO stock_moves(date, product_id, qty, warehouse, unit_value, reason, lot, variant, expiry, serial) VALUES (?1, ?2, ?3, ?4, ?5, 'Giacenza iniziale', ?6, ?7, ?8, ?9)",
-                    params![date_to_sql(o.start), p, crate::dec_to_sql(*q), w, crate::dec_to_sql(*cost), lot, variant, expiry, serial],
-                )?;
-                report.stock_rows += 1;
-            }
-            tx.commit()?;
-        }
-        for (a, b) in &balances {
-            fresh.set_opening_balance(a, o.start, *b)?;
-            report.balances += 1;
-        }
-        report.parties = fresh.conn().query_row("SELECT COUNT(*) FROM parties", [], |r| r.get(0))?;
-        report.products = fresh.conn().query_row("SELECT COUNT(*) FROM products", [], |r| r.get(0))?;
-        fresh.conn().execute("VACUUM", [])?;
-        fresh.audit("archive", 0, "fresh", &format!("archivio pulito dal {}", date_to_sql(o.start)))?;
-        Ok(report)
+        made
     }
+}
+
+/// Giacenza da riportare: articolo, magazzino, variante, lotto, scadenza, numero di serie.
+type StockKey = (i64, String, String, String, Option<String>, String);
+
+fn fill_fresh(dest: &Path, o: &FreshOptions, stock: &[(StockKey, Decimal, Decimal)], balances: &[(String, Decimal)], open_dues: usize) -> Result<FreshReport> {
+    let fresh = Store::open(dest)?;
+    {
+        let tx = fresh.begin()?;
+        for t in CLEARED {
+            fresh.conn().execute(&format!("DELETE FROM {}", t), [])?;
+        }
+        if !o.keep_users {
+            fresh.conn().execute("DELETE FROM users", [])?;
+        }
+        fresh.conn().execute("UPDATE card_moves SET document_id = NULL", [])?;
+        fresh.conn().execute("DELETE FROM attachments WHERE entity = 'document'", [])?;
+        fresh.conn().execute("DELETE FROM pinned_notes WHERE entity = 'document'", [])?;
+        // allegati e note di quello che era nel cestino
+        for (entity, table) in [("party", "parties"), ("product", "products"), ("product_photo", "products")] {
+            fresh.conn().execute(&format!("DELETE FROM attachments WHERE entity = ?1 AND entity_id NOT IN (SELECT id FROM {})", table), [entity])?;
+            fresh.conn().execute(&format!("DELETE FROM pinned_notes WHERE entity = ?1 AND entity_id NOT IN (SELECT id FROM {})", table), [entity])?;
+        }
+        tx.commit()?;
+    }
+    let mut report = FreshReport { open_dues, ..Default::default() };
+    if !stock.is_empty() {
+        // carico iniziale scritto direttamente: le giacenze per variante, lotto e seriale
+        // sono già quelle verificate nell'archivio di partenza
+        let tx = fresh.begin()?;
+        for ((p, w, variant, lot, expiry, serial), q, cost) in stock {
+            fresh.conn().execute(
+                "INSERT INTO stock_moves(date, product_id, qty, warehouse, unit_value, reason, lot, variant, expiry, serial) VALUES (?1, ?2, ?3, ?4, ?5, 'Giacenza iniziale', ?6, ?7, ?8, ?9)",
+                params![date_to_sql(o.start), p, crate::dec_to_sql(*q), w, crate::dec_to_sql(*cost), lot, variant, expiry, serial],
+            )?;
+            report.stock_rows += 1;
+        }
+        tx.commit()?;
+    }
+    for (a, b) in balances {
+        fresh.set_opening_balance(a, o.start, *b)?;
+        report.balances += 1;
+    }
+    report.parties = fresh.conn().query_row("SELECT COUNT(*) FROM parties", [], |r| r.get(0))?;
+    report.products = fresh.conn().query_row("SELECT COUNT(*) FROM products", [], |r| r.get(0))?;
+    fresh.conn().execute("VACUUM", [])?;
+    fresh.audit("archive", 0, "fresh", &format!("dal {}", crate::day(o.start)))?;
+    Ok(report)
 }
 
 #[cfg(test)]

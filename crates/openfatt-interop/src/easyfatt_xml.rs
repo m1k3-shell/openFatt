@@ -255,6 +255,7 @@ pub fn parse_documents(xml: &str, vat_codes: &[VatCode]) -> Result<Vec<ImportedD
             }
         }
         let declared_total = dec(d, "Total");
+        calc::fit_gross_rounding(&mut doc, declared_total.unwrap_or_default());
         let recomputed_total = calc::compute(&doc).ok().map(|t| t.total);
         match (declared_total, recomputed_total) {
             (Some(a), Some(b)) if (a - b).abs() > Decimal::new(1, 2) => {

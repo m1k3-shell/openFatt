@@ -150,9 +150,9 @@ pub fn driver_approved(driver: &openfatt_pos::Driver) -> Result<(), String> {
         return Ok(());
     }
     Err(if l.approved.contains_key("registratore") {
-        "il collegamento al registratore è cambiato (impostazioni o programma dell'adattatore) e non è ancora autorizzato su questo computer: Impostazioni > Registratore di cassa > Autorizza su questo computer".into()
+        "il collegamento al registratore è cambiato (impostazioni o programma dell'adattatore) e non è ancora autorizzato su questo computer: Opzioni > Registratore di cassa > Autorizza su questo computer".into()
     } else {
-        "il collegamento al registratore non è ancora autorizzato su questo computer: Impostazioni > Registratore di cassa > Autorizza su questo computer".into()
+        "il collegamento al registratore non è ancora autorizzato su questo computer: Opzioni > Registratore di cassa > Autorizza su questo computer".into()
     })
 }
 

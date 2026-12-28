@@ -4,6 +4,7 @@ use eframe::egui::{self, RichText};
 use openfatt_core::model::{DocKind, DocStatus};
 use openfatt_pdf::labels;
 
+use super::edited::Edited;
 use super::theme::{self, icon};
 use super::{Ctx, Msgs};
 use crate::printing::{self, KindPrint, LabelItem, PrintSettings};
@@ -15,19 +16,27 @@ use crate::services;
 
 #[derive(Default)]
 pub struct SettingsState {
-    pub(crate) s: Option<PrintSettings>,
-    kind: Option<DocKind>,
+    pub(crate) s: Edited<PrintSettings>,
+    pub(crate) kind: Option<DocKind>,
     pub(crate) layouts: super::layout_editor::EditorState,
 }
 
 const KINDS: [DocKind; 9] = [DocKind::Invoice, DocKind::AccompanyingInvoice, DocKind::CreditNote, DocKind::Quote, DocKind::CustomerOrder, DocKind::DeliveryNote, DocKind::Proforma, DocKind::Fee, DocKind::SupplierOrder];
 
+pub fn save_settings(cx: &mut Ctx, d: &mut Edited<PrintSettings>) -> bool {
+    let Some((_, s)) = d.both() else { return true };
+    let ok = cx.msgs.check(cx.store.set_setting("print", s), "Impostazioni di stampa salvate").is_some();
+    if ok {
+        d.close();
+    }
+    ok
+}
+
 pub fn settings_tab(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut SettingsState) {
-    let s = st.s.get_or_insert_with(|| printing::settings(cx.store));
-    let mut save = false;
+    let s = st.s.edit(cx.store.generation(), || printing::settings(cx.store));
     ui.label("Aspetto dei documenti stampati e inviati per email (anche il PDF di cortesia allegato alle fatture elettroniche).");
     ui.add_space(8.0);
-    ui.columns(2, |cols| {
+    theme::columns(ui, 2, |cols| {
         let ui = &mut cols[0];
         theme::card(ui, "Modello", |_| {}, |ui| {
             for (id, name, desc) in [
@@ -35,8 +44,8 @@ pub fn settings_tab(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut SettingsState) {
                 ("moderno", "Moderno", "colore aziendale su titolo, righe e totale"),
                 ("essenziale", "Essenziale", "solo linee sottili, nessun fondo colorato"),
             ] {
-                ui.horizontal(|ui| {
-                    ui.radio_value(&mut s.template, id.to_string(), theme::medium(name));
+                ui.horizontal_wrapped(|ui| {
+                    theme::choice(ui, &mut s.template, id.to_string(), theme::medium(name));
                     ui.label(theme::muted(desc));
                 });
             }
@@ -44,7 +53,7 @@ pub fn settings_tab(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut SettingsState) {
             ui.horizontal(|ui| {
                 ui.label("Colore aziendale");
                 let mut rgb = printing::parse_hex(&s.accent).map(|(r, g, b)| [r, g, b]).unwrap_or([0x1d, 0x5f, 0xbf]);
-                if egui::widgets::color_picker::color_edit_button_srgb(ui, &mut rgb).changed() {
+                if super::colors::button(ui, &mut rgb).changed() {
                     s.accent = format!("#{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2]);
                 }
                 ui.label(theme::muted(&s.accent));
@@ -55,6 +64,12 @@ pub fn settings_tab(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut SettingsState) {
             ui.checkbox(&mut s.show_discount, "sconto %");
             ui.checkbox(&mut s.show_vat, "aliquota IVA della riga");
             ui.checkbox(&mut s.page_numbers, "numero di pagina in fondo a ogni pagina");
+            ui.add_space(6.0);
+            ui.label(theme::medium("Pagamenti"));
+            ui.checkbox(&mut s.pay_qr, "codice QR per pagare con bonifico").on_hover_text("Su fatture e proforma da incassare con bonifico: il cliente inquadra il codice con l'app della sua banca e trova già scritti beneficiario, IBAN, importo e causale.");
+            if s.pay_qr && !printing::can_pay_by_qr(cx.store) {
+                ui.label(RichText::new("Per stampare il codice serve l'IBAN dell'azienda (Opzioni > Azienda).").color(theme::WARNING));
+            }
         });
         let ui = &mut cols[1];
         theme::card(ui, "Logo", |_| {}, |ui| {
@@ -91,7 +106,7 @@ pub fn settings_tab(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut SettingsState) {
         theme::card(ui, "Etichette", |_| {}, |ui| {
             ui.horizontal(|ui| {
                 ui.label("Formato predefinito");
-                egui::ComboBox::from_id_salt("lbl_fmt").width(300.0).selected_text(labels::format_by_id(&s.label_format).name).show_ui(ui, |ui| {
+                egui::ComboBox::from_id_salt("lbl_fmt").width(ui.available_width().clamp(120.0, 300.0)).truncate().selected_text(labels::format_by_id(&s.label_format).name).show_ui(ui, |ui| {
                     for f in labels::formats() {
                         ui.selectable_value(&mut s.label_format, f.id.to_string(), f.name);
                     }
@@ -110,10 +125,10 @@ pub fn settings_tab(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut SettingsState) {
             }
         });
         ui.add_space(6.0);
-        let k = s.kinds.entry(kind.code().to_string()).or_insert_with(KindPrint::default);
+        let k = s.kinds.entry(kind.code().to_string()).or_default();
         egui::Grid::new("kind_print").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
             ui.label("Titolo stampato");
-            ui.add(egui::TextEdit::singleline(&mut k.title).desired_width(260.0).hint_text(kind.label()));
+            super::widgets::sized(ui, egui::TextEdit::singleline(&mut k.title).hint_text(kind.label()), 260.0);
             ui.end_row();
             ui.label("Prezzi");
             ui.horizontal(|ui| {
@@ -132,8 +147,8 @@ pub fn settings_tab(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut SettingsState) {
                 let mut remove = None;
                 for (i, c) in k.copies.iter_mut().enumerate() {
                     ui.horizontal(|ui| {
-                        ui.add(egui::TextEdit::singleline(c).desired_width(260.0).hint_text("dicitura della copia"));
-                        if ui.small_button(icon::TRASH).clicked() {
+                        super::widgets::sized(ui, egui::TextEdit::singleline(c).hint_text("dicitura della copia"), 260.0);
+                        if theme::row_button(ui, icon::TRASH, "Elimina").clicked() {
                             remove = Some(i);
                         }
                     });
@@ -155,24 +170,24 @@ pub fn settings_tab(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut SettingsState) {
             ui.label("Carta");
             ui.horizontal(|ui| {
                 for (v, l) in [(0u32, "Foglio A4"), (80, "Rotolo 80 mm"), (58, "Rotolo 58 mm")] {
-                    ui.radio_value(&mut k.roll_mm, v, l);
+                    theme::choice(ui, &mut k.roll_mm, v, l);
                 }
             }).response.on_hover_text("Rotolo: per le stampanti termiche, una colonna stretta alta quanto serve");
             ui.end_row();
         });
     });
+    // un tipo appena aperto e lasciato com'è non è una modifica
+    s.kinds.retain(|_, v| *v != KindPrint::default());
     ui.add_space(10.0);
     ui.horizontal(|ui| {
         if theme::primary(ui, icon::FLOPPY_DISK, "Salva").clicked() {
-            save = true;
+            save_settings(cx, &mut st.s);
         }
-        if theme::button(ui, icon::EYE, "Anteprima").on_hover_text("Stampa di prova con l'ultimo documento del tipo scelto (salva prima le impostazioni)").clicked() {
-            save = true;
+        if theme::button(ui, icon::EYE, "Anteprima").on_hover_text("Stampa di prova con l'ultimo documento del tipo scelto (salva prima le impostazioni)").clicked() && save_settings(cx, &mut st.s) {
             let k = st.kind.unwrap_or(DocKind::Invoice);
             let list = cx.store.documents(&openfatt_store::DocFilter { kinds: vec![k], ..Default::default() }).unwrap_or_default();
             match list.iter().find(|d| d.status == DocStatus::Issued).or(list.first()) {
                 Some(d) => {
-                    let _ = cx.store.set_setting("print", st.s.as_ref().unwrap());
                     match cx.store.document(d.id).map_err(|e| e.to_string()).and_then(|doc| services::document_pdf(cx.store, &doc)) {
                         Ok(pdf) => {
                             if let Err(e) = services::open_bytes(&format!("Anteprima {}.pdf", k.label()), &pdf) {
@@ -185,12 +200,8 @@ pub fn settings_tab(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut SettingsState) {
                 None => cx.msgs.warn(format!("Nessun documento di tipo {} per l'anteprima", k.label())),
             }
         }
+        st.s.status(ui);
     });
-    if save {
-        let s = st.s.as_mut().unwrap();
-        s.kinds.retain(|_, v| *v != KindPrint::default());
-        cx.msgs.check(cx.store.set_setting("print", &*s), "Impostazioni di stampa salvate");
-    }
     ui.add_space(10.0);
     super::layout_editor::section(ui, cx, &mut st.layouts);
 }
@@ -225,7 +236,6 @@ impl LabelDialog {
         let fmt = labels::format_by_id(&self.format);
         crate::ui::theme::window(format!("{}  Etichette", icon::TAG))
             .id(egui::Id::new("labels_dialog"))
-            .collapsible(false)
             .resizable(true)
             .default_width(620.0)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])

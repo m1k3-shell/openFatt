@@ -243,9 +243,13 @@ pub fn build_message(acc: &SmtpAccount, reply_to: &str, bcc_self: bool, mail: &O
 
 /// Messaggio in formato .eml da aprire nel programma di posta come nuova email da inviare.
 pub fn draft_eml(acc: &SmtpAccount, reply_to: &str, bcc_self: bool, mail: &OutgoingMail) -> Result<Vec<u8>, PecError> {
-    let msg = build_message(acc, reply_to, bcc_self, mail)?;
+    let msg = build_message(acc, reply_to, false, mail)?;
     // X-Unsent: 1 fa aprire il file come bozza (Outlook, Posta di Windows)
     let mut out = b"X-Unsent: 1\r\n".to_vec();
+    if bcc_self {
+        // nei messaggi già pronti la copia nascosta non compare: qui la deve leggere chi invia
+        out.extend_from_slice(format!("Bcc: {}\r\n", acc.address.trim()).as_bytes());
+    }
     out.extend_from_slice(&msg.formatted());
     Ok(out)
 }
@@ -269,13 +273,18 @@ fn transport(acc: &SmtpAccount, password: &str) -> Result<lettre::SmtpTransport,
 pub fn send(acc: &SmtpAccount, password: &str, reply_to: &str, bcc_self: bool, mail: &OutgoingMail) -> Result<String, PecError> {
     use lettre::Transport;
     let msg = build_message(acc, reply_to, bcc_self, mail)?;
-    transport(acc, password)?.send(&msg).map_err(|e| PecError::Smtp(e.to_string()))?;
+    let server = transport(acc, password)?;
+    // prima il collegamento e l'accesso: se non riescono, di sicuro non è partito niente
+    if !server.test_connection().map_err(crate::smtp_error)? {
+        return Err(PecError::Smtp("il server SMTP non risponde".into()));
+    }
+    server.send(&msg).map_err(|e| if crate::refused(&e) { crate::smtp_error(e) } else { PecError::Uncertain(e.to_string()) })?;
     Ok(format!("inviata da {} a {}", acc.address, mail.to.join(", ")))
 }
 
 /// Verifica le credenziali collegandosi al server SMTP.
 pub fn test_smtp(acc: &SmtpAccount, password: &str) -> Result<String, PecError> {
-    let ok = transport(acc, password)?.test_connection().map_err(|e| PecError::Smtp(e.to_string()))?;
+    let ok = transport(acc, password)?.test_connection().map_err(crate::smtp_error)?;
     if ok {
         Ok(format!("Connessione riuscita a {}:{} come {}", acc.host, acc.port, acc.username))
     } else {
@@ -322,6 +331,9 @@ mod tests {
         assert!(raw.contains("Subject: Fattura n. 12 del 03/09/2026"));
         let eml = draft_eml(&acc(), "", false, &m).unwrap();
         assert!(eml.starts_with(b"X-Unsent: 1\r\n"));
+        // la copia a sé stessi resta scritta nella bozza che si apre nel programma di posta
+        let eml = String::from_utf8(draft_eml(&acc(), "", true, &m).unwrap()).unwrap();
+        assert!(eml.contains("\r\nBcc: amministrazione@rossi.example\r\n"));
     }
 
     #[test]
