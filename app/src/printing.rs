@@ -196,12 +196,14 @@ pub fn layout_for(store: &Store, kind: DocKind) -> Option<FreeLayout> {
     layouts(store).into_iter().find(|l| l.applies_to(kind.code()))
 }
 
-/// PDF di un documento con un modello libero.
+/// PDF di un documento con un modello libero, in tutte le copie scelte per il suo tipo.
 pub fn free_pdf(store: &Store, l: &FreeLayout, doc: &Document) -> Result<Vec<u8>, String> {
     let s = settings(store);
     let st = style(store, &s);
-    let p = print_doc(store, doc, &s, &st)?;
-    Ok(freeform::render(l, &[&p], logo_image(store).as_ref()))
+    let copies = s.kinds.get(doc.kind.code()).map(|k| k.copies.clone()).unwrap_or_default();
+    let docs = with_copies(print_doc(store, doc, &s, &st)?, &copies);
+    let refs: Vec<&PrintDoc> = docs.iter().collect();
+    Ok(freeform::render(l, &refs, logo_image(store).as_ref()))
 }
 
 pub fn document_pdf(store: &Store, doc: &Document) -> Result<Vec<u8>, String> {
@@ -422,6 +424,11 @@ mod tests {
         let three = String::from_utf8_lossy(&document_pdf(&s, &d).unwrap()).to_string();
         assert!(three.contains("/Count 3"), "tre pagine");
         assert!(three.contains("(COPIA PER IL VETTORE)"));
+        // le stesse copie con un modello libero
+        save_layouts(&s, &[FreeLayout { kinds: vec!["DDT".into()], ..FreeLayout::standard_a4("Prova") }]).unwrap();
+        let free = String::from_utf8_lossy(&document_pdf(&s, &d).unwrap()).to_string();
+        assert!(DDT_COPIES.iter().all(|c| free.contains(&format!("({})", c.to_uppercase()))));
+        save_layouts(&s, &[]).unwrap();
         ps3.kinds.get_mut("DDT").unwrap().roll_mm = 80;
         s.set_setting("print", &ps3).unwrap();
         let roll = String::from_utf8_lossy(&document_pdf(&s, &d).unwrap()).to_string();

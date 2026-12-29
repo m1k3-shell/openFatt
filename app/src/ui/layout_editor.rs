@@ -185,6 +185,8 @@ fn editor_window(ctx: &egui::Context, cx: &mut Ctx, st: &mut EditorState, list: 
                             FieldKind::Line => (60.0, 0.0),
                             FieldKind::Logo => (40.0, 18.0),
                             FieldKind::PartyBlock | FieldKind::CompanyBlock | FieldKind::InfoBlock | FieldKind::TotalsBlock | FieldKind::VatSummary => (80.0, 24.0),
+                            FieldKind::PayQr => (70.0, 27.0),
+                            FieldKind::Footer | FieldKind::Watermark => (130.0, 8.0),
                             _ => (50.0, 6.0),
                         };
                         let mut f = FreeField::new(k, 20.0, 20.0, w, h);

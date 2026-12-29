@@ -9,7 +9,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::writer::{fit, text_width, wrap, Align, Image, Pdf};
-use crate::{PrintDoc, PrintLine};
+use crate::{qr, PayQr, PrintDoc, PrintLine};
 
 /// Punti tipografici per millimetro.
 pub const PT_MM: f32 = 72.0 / 25.4;
@@ -46,10 +46,16 @@ pub enum FieldKind {
     Box,
     /// Linea orizzontale
     Line,
+    /// "BOZZA", "ANNULLATO" e la dicitura della copia
+    Watermark,
+    /// QR del bonifico con le sue righe
+    PayQr,
+    /// Piè di pagina dell'azienda
+    Footer,
 }
 
 impl FieldKind {
-    pub const ALL: [FieldKind; 22] = [
+    pub const ALL: [FieldKind; 25] = [
         FieldKind::Text,
         FieldKind::CompanyName,
         FieldKind::CompanyBlock,
@@ -72,6 +78,9 @@ impl FieldKind {
         FieldKind::Logo,
         FieldKind::Box,
         FieldKind::Line,
+        FieldKind::Watermark,
+        FieldKind::PayQr,
+        FieldKind::Footer,
     ];
 
     pub fn label(self) -> &'static str {
@@ -98,6 +107,9 @@ impl FieldKind {
             FieldKind::Logo => "Logo",
             FieldKind::Box => "Riquadro",
             FieldKind::Line => "Linea",
+            FieldKind::Watermark => "Bozza, annullato, copia",
+            FieldKind::PayQr => "QR del bonifico",
+            FieldKind::Footer => "Piè di pagina",
         }
     }
 
@@ -136,7 +148,7 @@ impl Default for FreeField {
 
 impl FreeField {
     pub fn new(kind: FieldKind, x: f32, y: f32, w: f32, h: f32) -> Self {
-        let last = matches!(kind, FieldKind::VatSummary | FieldKind::Taxable | FieldKind::Tax | FieldKind::Total | FieldKind::NetToPay | FieldKind::TotalsBlock | FieldKind::DueDates | FieldKind::Notes);
+        let last = matches!(kind, FieldKind::VatSummary | FieldKind::Taxable | FieldKind::Tax | FieldKind::Total | FieldKind::NetToPay | FieldKind::TotalsBlock | FieldKind::DueDates | FieldKind::Notes | FieldKind::PayQr);
         FreeField { kind, x, y, w, h, on_preprinted: !kind.is_decoration(), last_page_only: last, ..Default::default() }
     }
 }
@@ -262,11 +274,14 @@ impl FreeLayout {
             FreeField { size: 8.0, ..FreeField::new(FieldKind::VatSummary, 12.0, 228.0, 110.0, 20.0) },
             FreeField { size: 9.0, ..FreeField::new(FieldKind::TotalsBlock, 128.0, 228.0, 70.0, 26.0) },
             FreeField { size: 8.0, ..FreeField::new(FieldKind::DueDates, 12.0, 252.0, 110.0, 16.0) },
-            FreeField { size: 7.5, ..FreeField::new(FieldKind::Notes, 12.0, 268.0, 186.0, 16.0) },
+            FreeField { size: 7.5, ..FreeField::new(FieldKind::Notes, 12.0, 268.0, 112.0, 16.0) },
+            FreeField { size: 7.0, ..FreeField::new(FieldKind::PayQr, 128.0, 256.0, 70.0, 27.0) },
+            FreeField { size: 6.5, ..FreeField::new(FieldKind::Footer, 12.0, 284.5, 134.0, 8.5) },
+            watermark_field(210.0),
             FreeField { size: 7.0, align: 2, ..FreeField::new(FieldKind::PageNumber, 150.0, 288.0, 48.0, 5.0) },
         ];
         for x in f.iter_mut() {
-            x.last_page_only = matches!(x.kind, FieldKind::VatSummary | FieldKind::TotalsBlock | FieldKind::DueDates | FieldKind::Notes);
+            x.last_page_only = matches!(x.kind, FieldKind::VatSummary | FieldKind::TotalsBlock | FieldKind::DueDates | FieldKind::Notes | FieldKind::PayQr);
         }
         f.push(FreeField { kind: FieldKind::Box, x: 113.0, y: 43.0, w: 87.0, h: 31.0, on_preprinted: false, ..Default::default() });
         FreeLayout { name: name.into(), kinds: vec![], page_w: 210.0, page_h: 297.0, preprinted: false, offset_x: 0.0, offset_y: 0.0, background: String::new(), print_background: false, fields: f, table: TableArea::default() }
@@ -281,6 +296,11 @@ impl FreeLayout {
         let header = if self.table.header && !self.preprinted { 1.0 } else { 0.0 };
         (((self.table.h / self.table.row_h.max(2.0)) - header).floor() as usize).max(1)
     }
+}
+
+/// Posto della dicitura "BOZZA", "ANNULLATO" o della copia: in alto, al centro della pagina.
+fn watermark_field(page_w: f32) -> FreeField {
+    FreeField { size: 9.0, bold: true, align: 1, ..FreeField::new(FieldKind::Watermark, 10.0, 4.0, page_w - 20.0, 5.0) }
 }
 
 fn mm(v: f32) -> f32 {
@@ -419,6 +439,10 @@ pub fn draw(pdf: &mut Pdf, l: &FreeLayout, doc: &PrintDoc, logo: Option<usize>, 
             }
             draw_field(pdf, l, f, doc, logo, page + 1, pages);
         }
+        // un modello senza questo campo non deve far passare una bozza per un documento emesso
+        if !l.fields.iter().any(|f| f.kind == FieldKind::Watermark) {
+            draw_field(pdf, l, &watermark_field(l.page_w), doc, logo, page + 1, pages);
+        }
         // righe
         let t = &l.table;
         let x0 = mm(t.x + l.offset_x);
@@ -456,6 +480,18 @@ pub fn draw(pdf: &mut Pdf, l: &FreeLayout, doc: &PrintDoc, logo: Option<usize>, 
     }
 }
 
+/// QR del bonifico a sinistra del riquadro e le sue righe a destra, se c'è posto.
+fn pay_qr(pdf: &mut Pdf, l: &FreeLayout, f: &FreeField, pay: &PayQr) {
+    let Some(code) = qr::encode(pay.payload.as_bytes()) else { return };
+    let side = f.w.min(f.h);
+    code.draw(pdf, mm(f.x + l.offset_x), mm(f.y + l.offset_y), mm(side));
+    let gap = 2.0;
+    let left = f.w - side - gap;
+    if left >= 15.0 {
+        block(pdf, l, &FreeField { x: f.x + side + gap, w: left, ..f.clone() }, &pay.lines);
+    }
+}
+
 fn draw_field(pdf: &mut Pdf, l: &FreeLayout, f: &FreeField, doc: &PrintDoc, logo: Option<usize>, page: usize, pages: usize) {
     let one = |pdf: &mut Pdf, s: String| block(pdf, l, f, &[s]);
     match f.kind {
@@ -482,7 +518,13 @@ fn draw_field(pdf: &mut Pdf, l: &FreeLayout, f: &FreeField, doc: &PrintDoc, logo
         FieldKind::VatSummary => {
             if doc.show_prices {
                 let mut rows = vec![("Aliquota  Imponibile".to_string(), "Imposta".to_string(), true)];
-                rows.extend(doc.vat_rows.iter().map(|(a, t, i, _)| (format!("{}  {}", a, t), i.clone(), false)));
+                for (rate, taxable, tax, note) in &doc.vat_rows {
+                    rows.push((format!("{}  {}", rate, taxable), tax.clone(), false));
+                    // riferimento normativo: va a capo sotto la sua aliquota
+                    if !note.trim().is_empty() {
+                        rows.extend(wrap(note.trim(), mm(f.w), f.size.max(4.0), f.bold).into_iter().map(|t| (t, String::new(), false)));
+                    }
+                }
                 pairs(pdf, l, f, &rows);
             }
         }
@@ -521,6 +563,17 @@ fn draw_field(pdf: &mut Pdf, l: &FreeLayout, f: &FreeField, doc: &PrintDoc, logo
         }
         FieldKind::Box => pdf.rect(mm(f.x + l.offset_x), mm(f.y + l.offset_y), mm(f.w), mm(f.h), None, true),
         FieldKind::Line => pdf.line(mm(f.x + l.offset_x), mm(f.y + l.offset_y), mm(f.x + f.w + l.offset_x), mm(f.y + l.offset_y), 0.6),
+        FieldKind::Watermark => {
+            if let Some(w) = &doc.watermark {
+                one(pdf, w.clone());
+            }
+        }
+        FieldKind::PayQr => {
+            if let Some(p) = &doc.pay_qr {
+                pay_qr(pdf, l, f, p);
+            }
+        }
+        FieldKind::Footer => block(pdf, l, f, &doc.footer.lines().map(|s| s.to_string()).collect::<Vec<_>>()),
     }
 }
 
@@ -563,6 +616,8 @@ fn sample(lines: usize) -> PrintDoc {
         totals: vec![("Imponibile".into(), "100,00".into(), false), ("IVA".into(), "22,00".into(), false), ("Totale documento".into(), "EUR 122,00".into(), true)],
         payments: vec![("07/12/2026".into(), "Bonifico".into(), "122,00".into())],
         notes: vec!["Grazie".into()],
+        pay_qr: Some(PayQr { payload: "Esempio".into(), lines: vec!["Paga con il QR".into(), "Importo: € 122,00".into()] }),
+        footer: "Capitale sociale € 10.000,00 interamente versato".into(),
         show_prices: true,
         ..Default::default()
     }
@@ -625,5 +680,31 @@ mod tests {
         // se non ci sta niente da fare, si dice quante righe mancano
         l.fields = vec![FreeField { size: 8.0, ..FreeField::new(FieldKind::DueDates, 12.0, 252.0, 80.0, 7.0) }];
         assert!(text(&l, &d).contains("altre 5 righe"), "{}", text(&l, &d).lines().filter(|r| r.contains("Tj")).collect::<Vec<_>>().join("\n"));
+    }
+
+    /// Quello che i modelli fissi stampano sempre c'è anche nei modelli liberi.
+    #[test]
+    fn diciture_qr_e_riferimenti_normativi() {
+        let text = |l: &FreeLayout, d: &PrintDoc| String::from_utf8_lossy(&render(l, &[d], None)).to_string();
+        let mut l = FreeLayout::standard_a4("Prova");
+        let mut d = sample(60);
+        d.watermark = Some("BOZZA - documento non emesso".into());
+        d.vat_rows = vec![("N2.2".into(), "100,00".into(), "0,00".into(), "Operazione senza applicazione dell'IVA, riferimento normativo di prova abbastanza lungo da andare a capo".into())];
+        let s = text(&l, &d);
+        let pages = s.matches("/Type /Page ").count();
+        assert!(pages > 1);
+        assert_eq!(s.matches("(BOZZA - documento non emesso)").count(), pages, "su ogni pagina");
+        assert!(s.contains("Operazione senza applicazione") && s.contains("a capo)"), "riferimento normativo intero");
+        assert_eq!(s.matches("(Paga con il QR)").count(), 1, "solo nell'ultima pagina");
+        assert_eq!(s.matches("interamente versato)").count(), pages);
+        // modelli salvati prima di questi campi: la bozza si riconosce lo stesso, anche sul modulo
+        l.fields.retain(|f| !matches!(f.kind, FieldKind::Watermark | FieldKind::PayQr | FieldKind::Footer));
+        l.preprinted = true;
+        let old = text(&l, &d);
+        assert!(old.contains("(BOZZA - documento non emesso)"));
+        assert!(!old.contains("(Paga con il QR)"));
+        // documento emesso, senza diciture
+        d.watermark = None;
+        assert!(!text(&l, &d).contains("BOZZA"));
     }
 }
