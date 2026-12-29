@@ -137,6 +137,14 @@ pub fn purchase_document(f: &FatturaElettronica, body: usize) -> Option<Document
     Some(doc)
 }
 
+/// Giorno di scadenza di un pagamento: la data indicata o, se la fattura dà solo i termini, i
+/// giorni contati dalla data di riferimento (senza, dalla data del documento).
+fn due_day(p: &DettaglioPagamento, doc_date: chrono::NaiveDate) -> chrono::NaiveDate {
+    let start = p.data_riferimento_termini.unwrap_or(doc_date);
+    let from_terms = p.giorni_termini.and_then(|n| start.checked_add_days(chrono::Days::new(n.into())));
+    p.data_scadenza.or(from_terms).unwrap_or(doc_date)
+}
+
 /// Quello che un acquisto e una vendita ricavano allo stesso modo dal corpo della fattura.
 fn document_from(b: &Body, kind: DocKind) -> Document {
     let d = &b.dati_generali.documento;
@@ -212,7 +220,7 @@ fn document_from(b: &Body, kind: DocKind) -> Document {
         for dp in &p.dettagli {
             doc.due_dates.push(DueDate {
                 id: 0,
-                date: dp.data_scadenza.unwrap_or(doc.date),
+                date: due_day(dp, doc.date),
                 amount: dp.importo,
                 mp_code: dp.modalita_pagamento.clone(),
                 paid: Decimal::ZERO,
@@ -244,7 +252,7 @@ fn document_from(b: &Body, kind: DocKind) -> Document {
 }
 
 fn reference(kind: &str, o: &DatiDocumentiCorrelati) -> RelatedDoc {
-    RelatedDoc { kind: kind.into(), number: o.id_documento.clone(), date: o.data, cig: o.codice_cig.clone().unwrap_or_default(), cup: o.codice_cup.clone().unwrap_or_default(), ..Default::default() }
+    RelatedDoc { kind: kind.into(), number: o.id_documento.clone(), date: o.data, cig: o.codice_cig.clone().unwrap_or_default(), cup: o.codice_cup.clone().unwrap_or_default(), commessa: o.codice_commessa_convenzione.clone().unwrap_or_default() }
 }
 
 /// Tipo di documento del gestionale per una fattura emessa da questa azienda. None per le
@@ -368,6 +376,7 @@ pub fn sales_document(f: &FatturaElettronica, body: usize) -> Option<Document> {
     }
     doc.related.extend(g.contratti.iter().map(|o| reference("CONTRATTO", o)));
     doc.related.extend(g.convenzioni.iter().map(|o| reference("CONVENZIONE", o)));
+    doc.related.extend(g.ricezioni.iter().map(|o| reference("RICEZIONE", o)));
     if !g.ddt.is_empty() {
         let list: Vec<String> = g.ddt.iter().map(|x| format!("{} del {}", x.numero_ddt, x.data_ddt.format("%d/%m/%Y"))).collect();
         doc.internal_notes = format!("DDT: {}", list.join(", "));
