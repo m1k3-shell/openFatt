@@ -62,7 +62,7 @@ fn header(l: &mut Layout, cols: &[Col], main: bool) {
         if main {
             l.band_text(c.x, c.title, c.align);
         } else {
-            l.pdf.text(c.x, l.y, 7.5, true, c.title, c.align);
+            l.pdf.text(c.x, l.y, 7.5 * l.style.text_k(), true, c.title, c.align);
         }
     }
     l.y += 14.0;
@@ -71,6 +71,7 @@ fn header(l: &mut Layout, cols: &[Col], main: bool) {
 pub fn render_statement(doc: &StatementDoc) -> Vec<u8> {
     let mut l = Layout::new(&format!("{} {}", doc.title, doc.recipient.first().map(String::as_str).unwrap_or_default()));
     l.begin(true, &doc.style, doc.title.clone(), format!("{} {} (segue)", doc.title, doc.period), &doc.footer);
+    let k = doc.style.text_k();
     letterhead(
         &mut l,
         &Head { title: &doc.title, subtitle: doc.period.clone(), issuer: &doc.issuer, watermark: None, recipient_title: &doc.recipient_title, recipient: &doc.recipient, destination: &[], info: &doc.info },
@@ -83,13 +84,13 @@ pub fn render_statement(doc: &StatementDoc) -> Vec<u8> {
     let (left, edge) = (M + pad, A4_W - M - pad);
 
     // movimenti
-    let w = |title: &str, cell: fn(&StatementLine) -> &str| doc.lines.iter().map(|x| text_width(cell(x), 8.0, x.strong)).fold(text_width(title, 7.5, true).max(52.0), f32::max) + 10.0;
+    let w = |title: &str, cell: fn(&StatementLine) -> &str| doc.lines.iter().map(|x| text_width(cell(x), 8.0 * k, x.strong)).fold(text_width(title, 7.5 * k, true).max(52.0 * k), f32::max) + 10.0;
     let credit = edge - w("Saldo", |x| &x.balance);
     let charge = credit - w("Avere", |x| &x.credit);
-    let text_w = charge - w("Dare", |x| &x.charge) - (left + 56.0);
+    let text_w = charge - w("Dare", |x| &x.charge) - (left + 56.0 * k);
     let cols = [
         Col { title: "Data", x: left, align: Align::Left },
-        Col { title: "Movimento", x: left + 56.0, align: Align::Left },
+        Col { title: "Movimento", x: left + 56.0 * k, align: Align::Left },
         Col { title: "Dare", x: charge, align: Align::Right },
         Col { title: "Avere", x: credit, align: Align::Right },
         Col { title: "Saldo", x: edge, align: Align::Right },
@@ -97,31 +98,33 @@ pub fn render_statement(doc: &StatementDoc) -> Vec<u8> {
     if !doc.lines.is_empty() {
         header(&mut l, &cols, true);
     }
-    for r in &doc.lines {
-        let parts = wrap(&r.text, text_w, 8.0, r.strong);
-        if l.ensure((10.0 * parts.len() as f32 + 3.0).min(400.0)) {
+    for (i, r) in doc.lines.iter().enumerate() {
+        let parts = wrap(&r.text, text_w, 8.0 * k, r.strong);
+        let h = 10.0 * k * parts.len() as f32 + 3.0;
+        if l.ensure(h.min(400.0)) {
             header(&mut l, &cols, true);
         }
-        l.pdf.text(left, l.y, 8.0, r.strong, &r.date, Align::Left);
+        l.row_start(i, h);
+        l.pdf.text(left, l.y, 8.0 * k, r.strong, &r.date, Align::Left);
         for (x, v) in [(charge, &r.charge), (credit, &r.credit), (edge, &r.balance)] {
-            l.pdf.text(x, l.y, 8.0, r.strong, v, Align::Right);
+            l.pdf.text(x, l.y, 8.0 * k, r.strong, v, Align::Right);
         }
         for p in &parts {
-            l.pdf.text(left + 56.0, l.y, 8.0, r.strong, p, Align::Left);
-            l.y += 10.0;
+            l.pdf.text(left + 56.0 * k, l.y, 8.0 * k, r.strong, p, Align::Left);
+            l.y += 10.0 * k;
         }
         l.y += 3.0;
-        l.rule(l.y - 8.8);
+        l.row_end();
     }
     l.y += 10.0;
 
     // scadenze aperte
     if !doc.open.is_empty() {
-        let interest = if doc.show_interest { 62.0 } else { 0.0 };
+        let interest = if doc.show_interest { 62.0 * k } else { 0.0 };
         let cols = [
             Col { title: "Scadenza", x: left, align: Align::Left },
-            Col { title: "Documento", x: left + 56.0, align: Align::Left },
-            Col { title: "Ritardo", x: edge - interest - 78.0, align: Align::Right },
+            Col { title: "Documento", x: left + 56.0 * k, align: Align::Left },
+            Col { title: "Ritardo", x: edge - interest - 78.0 * k, align: Align::Right },
             Col { title: "Da saldare", x: edge - interest, align: Align::Right },
             Col { title: "Interessi", x: edge, align: Align::Right },
         ];
@@ -130,26 +133,28 @@ pub fn render_statement(doc: &StatementDoc) -> Vec<u8> {
         l.pdf.text(M, l.y, 9.0, true, &doc.open_title, Align::Left);
         l.y += 17.0;
         header(&mut l, cols, false);
-        for r in &doc.open {
-            if l.ensure(13.0) {
+        for (i, r) in doc.open.iter().enumerate() {
+            if l.ensure(10.0 * k + 3.0) {
                 header(&mut l, cols, false);
             }
-            l.pdf.text(left, l.y, 8.0, false, &r.due, Align::Left);
-            l.pdf.text(left + 56.0, l.y, 8.0, false, &fit(&r.text, edge - interest - 125.0 - left - 56.0, 8.0, false), Align::Left);
-            l.pdf.text(edge - interest - 78.0, l.y, 8.0, !r.late.is_empty(), &r.late, Align::Right);
-            l.pdf.text(edge - interest, l.y, 8.0, false, &r.amount, Align::Right);
+            l.row_start(i, 10.0 * k + 3.0);
+            l.pdf.text(left, l.y, 8.0 * k, false, &r.due, Align::Left);
+            l.pdf.text(left + 56.0 * k, l.y, 8.0 * k, false, &fit(&r.text, edge - interest - 125.0 * k - left - 56.0 * k, 8.0 * k, false), Align::Left);
+            l.pdf.text(edge - interest - 78.0 * k, l.y, 8.0 * k, !r.late.is_empty(), &r.late, Align::Right);
+            l.pdf.text(edge - interest, l.y, 8.0 * k, false, &r.amount, Align::Right);
             if doc.show_interest {
-                l.pdf.text(edge, l.y, 8.0, false, &r.interest, Align::Right);
+                l.pdf.text(edge, l.y, 8.0 * k, false, &r.interest, Align::Right);
             }
-            l.y += 13.0;
-            l.rule(l.y - 8.8);
+            l.y += 10.0 * k + 3.0;
+            l.row_end();
         }
         l.y += 10.0;
     }
 
     // totali a destra e QR del bonifico a sinistra
     let code = doc.pay_qr.as_ref().and_then(|q| Some((qr::encode(q.payload.as_bytes())?, &q.lines)));
-    let h: f32 = doc.totals.iter().map(|t| if t.2 { 20.0 } else { 11.0 }).sum();
+    let t = l.style.totals_k();
+    let h: f32 = doc.totals.iter().map(|r| t * if r.2 { 20.0 } else { 11.0 }).sum();
     l.ensure(if code.is_some() { h.max(QR_SIDE + 4.0) } else { h });
     let top = l.y;
     let mut bottom = l.amounts(&doc.totals, top);

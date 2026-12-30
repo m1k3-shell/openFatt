@@ -7,7 +7,7 @@ use openfatt_core::model::{Company, DocKind, DocStatus, Document, LineKind, Part
 use openfatt_core::money::fmt_eur;
 use openfatt_pdf::labels::LabelContent;
 use openfatt_pdf::freeform::{self, FreeLayout};
-use openfatt_pdf::{Image, PayQr, PrintDoc, PrintStyle, Template};
+use openfatt_pdf::{Image, PayQr, PrintDoc, PrintStyle, RowStyle, Template};
 use openfatt_store::Store;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -58,7 +58,19 @@ pub struct PrintSettings {
     pub template: String,
     /// Colore aziendale (#rrggbb) per il modello moderno.
     pub accent: String,
+    /// Colori (#rrggbb) di testi, linee e fondi; vuoto = quelli del modello.
+    pub ink: String,
+    pub line: String,
+    pub fill: String,
+    /// "linee", "alternate", "nessuna"
+    pub rows: String,
+    /// Corpo del titolo in punti; 0 = quello del modello.
+    pub title_size: f32,
+    pub text_size: f32,
     pub show_logo: bool,
+    /// Misura del logo in percentuale di quella normale.
+    pub logo_percent: u32,
+    pub logo_right: bool,
     pub show_codes: bool,
     pub show_discount: bool,
     pub show_vat: bool,
@@ -78,7 +90,15 @@ impl Default for PrintSettings {
         PrintSettings {
             template: "classico".into(),
             accent: "#1d5fbf".into(),
+            ink: String::new(),
+            line: String::new(),
+            fill: String::new(),
+            rows: "linee".into(),
+            title_size: 0.0,
+            text_size: 8.0,
             show_logo: true,
+            logo_percent: 100,
+            logo_right: false,
             show_codes: true,
             show_discount: true,
             show_vat: true,
@@ -109,6 +129,35 @@ pub fn parse_hex(s: &str) -> Option<(u8, u8, u8)> {
     Some((u8::from_str_radix(&h[0..2], 16).ok()?, u8::from_str_radix(&h[2..4], 16).ok()?, u8::from_str_radix(&h[4..6], 16).ok()?))
 }
 
+/// Contrasto fra due colori secondo le WCAG: da 1 (uguali) a 21 (nero su bianco).
+pub fn contrast(a: (u8, u8, u8), b: (u8, u8, u8)) -> f32 {
+    let channel = |c: u8| {
+        let c = c as f32 / 255.0;
+        if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+    };
+    let light = |(r, g, b): (u8, u8, u8)| 0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b);
+    let (a, b) = (light(a), light(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+/// Avvisi sui colori scelti che si leggono male, soprattutto stampati in bianco e nero.
+pub fn color_warnings(s: &PrintSettings) -> Vec<&'static str> {
+    let white = (255, 255, 255);
+    let ink = parse_hex(&s.ink).unwrap_or((0, 0, 0));
+    let mut out = Vec::new();
+    if contrast(ink, white) < 4.5 {
+        out.push("Il colore dei testi è troppo chiaro per il foglio bianco.");
+    }
+    if s.template != "essenziale" && parse_hex(&s.fill).is_some_and(|f| contrast(ink, f) < 4.5) {
+        out.push("I testi si leggono male sul colore dei fondi.");
+    }
+    // il titolo è grande: basta un contrasto minore
+    if s.template == "moderno" && parse_hex(&s.accent).is_some_and(|a| contrast(a, white) < 3.0) {
+        out.push("Il colore aziendale è troppo chiaro per il titolo.");
+    }
+    out
+}
+
 pub fn logo_image(store: &Store) -> Option<Image> {
     store.logo().ok().flatten().and_then(|b| Image::from_bytes(&b).ok())
 }
@@ -121,6 +170,18 @@ pub fn style(store: &Store, s: &PrintSettings) -> PrintStyle {
             _ => Template::Classic,
         },
         accent: parse_hex(&s.accent).unwrap_or((0x1d, 0x5f, 0xbf)),
+        ink: parse_hex(&s.ink),
+        line: parse_hex(&s.line),
+        fill: parse_hex(&s.fill),
+        rows: match s.rows.as_str() {
+            "alternate" => RowStyle::Striped,
+            "nessuna" => RowStyle::Plain,
+            _ => RowStyle::Lines,
+        },
+        title_size: (s.title_size > 0.0).then_some(s.title_size),
+        text_size: s.text_size,
+        logo_scale: s.logo_percent as f32 / 100.0,
+        logo_right: s.logo_right,
         logo: if s.show_logo { logo_image(store) } else { None },
         show_codes: s.show_codes,
         show_discount: s.show_discount,
@@ -454,6 +515,27 @@ mod tests {
             std::fs::write(out.join(format!("fattura-{}.pdf", t)), document_pdf(&s, &s.document(inv.id).unwrap()).unwrap()).unwrap();
         }
         std::fs::write(out.join("etichette-rotolo.pdf"), labels_pdf(&product_items(&s, &s.products("", false).unwrap().into_iter().take(3).collect::<Vec<_>>()), "roll-50x30", 0, false)).unwrap();
+    }
+
+    #[test]
+    fn colori_e_misure_dalle_impostazioni() {
+        let s = Store::open_in_memory().unwrap();
+        // impostazioni salvate da una versione precedente: l'aspetto non cambia
+        let old: PrintSettings = serde_json::from_str(r##"{"template":"moderno","accent":"#0a7d4b"}"##).unwrap();
+        let st = style(&s, &old);
+        assert_eq!(st, PrintStyle { template: Template::Modern, accent: (0x0a, 0x7d, 0x4b), ..Default::default() });
+        let new = PrintSettings { ink: "#1f1917".into(), rows: "alternate".into(), title_size: 20.0, logo_percent: 150, ..old };
+        let st = style(&s, &new);
+        assert_eq!((st.ink, st.line, st.rows, st.title_size, st.logo_scale), (Some((0x1f, 0x19, 0x17)), None, RowStyle::Striped, Some(20.0), 1.5));
+    }
+
+    #[test]
+    fn avvisi_sui_colori_poco_leggibili() {
+        assert!((contrast((0, 0, 0), (255, 255, 255)) - 21.0).abs() < 0.01);
+        let s = PrintSettings::default();
+        assert!(color_warnings(&s).is_empty());
+        let bad = PrintSettings { template: "moderno".into(), accent: "#ffe03a".into(), ink: "#bbbbbb".into(), fill: "#999999".into(), ..s };
+        assert_eq!(color_warnings(&bad).len(), 3);
     }
 
     /// Il QR del bonifico chiede la prossima rata ancora aperta; dove non c'è un bonifico da

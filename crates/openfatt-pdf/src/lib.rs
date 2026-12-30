@@ -16,7 +16,7 @@ use openfatt_core::model::{Company, DocKind, Document, LineKind};
 use openfatt_core::money::{fmt_eur, fmt_it_trim};
 use rust_decimal::Decimal;
 
-use writer::{fit, text_width, wrap, Align, Pdf, A4_H, A4_W};
+use writer::{fit, text_width, wrap, Align, Pdf, Rgb, A4_H, A4_W};
 pub use writer::Image;
 
 /// Impaginazione del documento.
@@ -31,12 +31,39 @@ pub enum Template {
     Essential,
 }
 
-/// Aspetto della stampa: modello, colore, logo e colonne visibili.
+/// Come si separano le righe di una tabella.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RowStyle {
+    /// Una linea sottile sotto ogni riga.
+    #[default]
+    Lines,
+    /// Fondo colorato una riga sì e una no.
+    Striped,
+    Plain,
+}
+
+/// Corpo del testo con cui sono pensate le misure della pagina.
+const TEXT_SIZE: f32 = 8.0;
+
+/// Aspetto della stampa: modello, colori, misure, logo e colonne visibili.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PrintStyle {
     pub template: Template,
     pub accent: (u8, u8, u8),
+    /// Colori di testi, linee e fondi; None = quelli del modello.
+    pub ink: Option<(u8, u8, u8)>,
+    pub line: Option<(u8, u8, u8)>,
+    pub fill: Option<(u8, u8, u8)>,
+    pub rows: RowStyle,
+    /// Corpo del titolo; None = quello del modello.
+    pub title_size: Option<f32>,
+    /// Corpo del testo (da 7 a 10).
+    pub text_size: f32,
     pub logo: Option<Image>,
+    /// Ingrandimento del logo (1 = al massimo 6 x 1,8 cm).
+    pub logo_scale: f32,
+    /// Logo a destra, sopra il titolo, invece che a sinistra sopra l'azienda.
+    pub logo_right: bool,
     pub show_codes: bool,
     pub show_discount: bool,
     pub show_vat: bool,
@@ -45,21 +72,38 @@ pub struct PrintStyle {
 
 impl Default for PrintStyle {
     fn default() -> Self {
-        PrintStyle { template: Template::Classic, accent: (0x1d, 0x5f, 0xbf), logo: None, show_codes: true, show_discount: true, show_vat: true, page_numbers: true }
+        PrintStyle { template: Template::Classic, accent: (0x1d, 0x5f, 0xbf), ink: None, line: None, fill: None, rows: RowStyle::Lines, title_size: None, text_size: TEXT_SIZE, logo: None, logo_scale: 1.0, logo_right: false, show_codes: true, show_discount: true, show_vat: true, page_numbers: true }
     }
 }
 
+fn rgb_f(c: (u8, u8, u8)) -> Rgb {
+    (c.0 as f32 / 255.0, c.1 as f32 / 255.0, c.2 as f32 / 255.0)
+}
+
 impl PrintStyle {
-    fn accent_f(&self) -> (f32, f32, f32) {
-        (self.accent.0 as f32 / 255.0, self.accent.1 as f32 / 255.0, self.accent.2 as f32 / 255.0)
+    fn accent_f(&self) -> Rgb {
+        rgb_f(self.accent)
+    }
+    /// Ingrandimento del testo rispetto alla misura normale.
+    fn text_k(&self) -> f32 {
+        self.text_size.clamp(7.0, 10.0) / TEXT_SIZE
+    }
+    /// Come `text_k` ma più contenuto, per i riquadri che stanno fianco a fianco (IVA e totali).
+    fn totals_k(&self) -> f32 {
+        self.text_k().min(1.1)
+    }
+    /// Fondo delle righe alternate: più chiaro di quello delle intestazioni.
+    fn stripe(&self) -> Rgb {
+        let (r, g, b) = self.fill.map(rgb_f).unwrap_or(if self.template == Template::Modern { self.accent_light() } else { (0.9, 0.9, 0.9) });
+        ((1.0 + r) / 2.0, (1.0 + g) / 2.0, (1.0 + b) / 2.0)
     }
     /// Colore aziendale schiarito (per i fondi).
-    fn accent_light(&self) -> (f32, f32, f32) {
+    fn accent_light(&self) -> Rgb {
         let (r, g, b) = self.accent_f();
         (0.86 + r * 0.14, 0.86 + g * 0.14, 0.86 + b * 0.14)
     }
     /// Colore del testo sopra il colore aziendale: bianco, o nero se il colore è chiaro.
-    fn on_accent(&self) -> (f32, f32, f32) {
+    fn on_accent(&self) -> Rgb {
         let (r, g, b) = self.accent_f();
         if 0.299 * r + 0.587 * g + 0.114 * b > 0.62 { (0.0, 0.0, 0.0) } else { (1.0, 1.0, 1.0) }
     }
@@ -114,6 +158,8 @@ pub struct PrintDoc {
 const M: f32 = 36.0; // margine
 /// Fine dello spazio per il contenuto: sotto stanno "segue", piè di pagina e numero di pagina.
 const BOTTOM: f32 = A4_H - 70.0;
+/// Dal bordo superiore di una riga di tabella alla base del suo testo.
+const ROW_TOP: f32 = 8.8;
 /// Lato del QR del bonifico, zona di rispetto compresa (circa 3 cm: si legge dal telefono).
 const QR_SIDE: f32 = 84.0;
 
@@ -144,6 +190,8 @@ impl Layout {
         }
         self.y = M + 10.0;
         self.style = style.clone();
+        self.pdf.ink = style.ink.map(rgb_f);
+        self.pdf.stroke = style.line.map(rgb_f);
         self.logo = style.logo.as_ref().map(|img| self.pdf.add_image(img));
         self.first_page = self.pdf.page_count() - 1;
         self.name = name;
@@ -188,30 +236,52 @@ impl Layout {
     fn band(&mut self, x: f32, w: f32, main: bool) {
         let y = self.y;
         match (self.style.template, main) {
-            (Template::Classic, _) => self.pdf.rect(x, y - 10.0, w, 14.0, Some(0.90), false),
+            (Template::Classic, _) => self.gray_box(x, y - 10.0, w, 14.0, 0.90),
             (Template::Modern, true) => self.pdf.rect_rgb(x, y - 10.0, w, 14.0, self.style.accent_f()),
-            (Template::Modern, false) => self.pdf.rect_rgb(x, y - 10.0, w, 14.0, self.style.accent_light()),
+            (Template::Modern, false) => self.pdf.rect_rgb(x, y - 10.0, w, 14.0, self.style.fill.map_or(self.style.accent_light(), rgb_f)),
             (Template::Essential, _) => self.pdf.line(x, y + 4.0, x + w, y + 4.0, 0.6),
         }
     }
 
-    /// Riga sottile fra due voci di una tabella.
-    fn rule(&mut self, y: f32) {
-        self.pdf.line_rgb(M, y, A4_W - M, y, 0.4, (0.75, 0.75, 0.75));
+    /// Fondo grigio del modello classico, o del colore scelto per i fondi.
+    fn gray_box(&mut self, x: f32, y: f32, w: f32, h: f32, gray: f32) {
+        match self.style.fill {
+            Some(c) => self.pdf.rect_rgb(x, y, w, h, rgb_f(c)),
+            None => self.pdf.rect(x, y, w, h, Some(gray), false),
+        }
+    }
+
+    /// Fondo della riga che comincia adesso, alta `h`, se il modello le alterna. Va chiamata
+    /// prima di scriverne il testo.
+    fn row_start(&mut self, index: usize, h: f32) {
+        // una riga più alta della pagina continua nella successiva: resta senza fondo
+        if self.style.rows == RowStyle::Striped && index % 2 == 1 && self.y + h <= BOTTOM {
+            self.pdf.rect_rgb(M, self.y - ROW_TOP, A4_W - 2.0 * M, h, self.style.stripe());
+        }
+    }
+
+    /// Fine di una riga: la linea sottile che la separa dalla successiva.
+    fn row_end(&mut self) {
+        if self.style.rows == RowStyle::Lines {
+            let y = self.y - ROW_TOP;
+            self.pdf.line_rgb(M, y, A4_W - M, y, 0.4, self.style.line.map_or((0.75, 0.75, 0.75), rgb_f));
+        }
     }
 
     /// Testo sulla fascia di una tabella principale.
     fn band_text(&mut self, x: f32, s: &str, align: Align) {
+        let size = 7.5 * self.style.text_k();
         if self.style.template == Template::Modern {
-            self.pdf.text_rgb(x, self.y, 7.5, true, s, align, self.style.on_accent());
+            self.pdf.text_rgb(x, self.y, size, true, s, align, self.style.on_accent());
         } else {
-            self.pdf.text(x, self.y, 7.5, true, s, align);
+            self.pdf.text(x, self.y, size, true, s, align);
         }
     }
 
     /// Voci e importi in fondo a destra; l'ultima di solito è il totale in evidenza.
     fn amounts(&mut self, rows: &[(String, String, bool)], top: f32) -> f32 {
-        let x = A4_W - M - 190.0;
+        let t = self.style.totals_k();
+        let x = A4_W - M - 190.0 * t;
         // dentro la fascia colorata il totale non tocca il bordo, e gli altri importi gli stanno
         // in colonna
         let edge = A4_W - M - if self.style.template == Template::Essential { 0.0 } else { 4.0 };
@@ -220,22 +290,23 @@ impl Layout {
             if *strong {
                 y += 4.0;
                 match self.style.template {
-                    Template::Classic => self.pdf.rect(x - 4.0, y - 10.0, 194.0, 15.0, Some(0.85), false),
-                    Template::Modern => self.pdf.rect_rgb(x - 4.0, y - 10.0, 194.0, 15.0, self.style.accent_f()),
-                    Template::Essential => self.pdf.line(x - 4.0, y - 11.0, A4_W - M, y - 11.0, 0.8),
+                    Template::Classic => self.gray_box(x - 4.0, y - 10.0 * t, A4_W - M - x + 4.0, 15.0 * t, 0.85),
+                    Template::Modern => self.pdf.rect_rgb(x - 4.0, y - 10.0 * t, A4_W - M - x + 4.0, 15.0 * t, self.style.accent_f()),
+                    Template::Essential => self.pdf.line(x - 4.0, y - 11.0 * t, A4_W - M, y - 11.0 * t, 0.8),
                 }
             }
-            let size = if *strong { 10.0 } else { 8.5 };
-            let label = fit(k, edge - x - 6.0 - text_width(v, size, *strong), if *strong { 9.5 } else { 8.0 }, *strong);
+            let size = t * if *strong { 10.0 } else { 8.5 };
+            let label_size = t * if *strong { 9.5 } else { 8.0 };
+            let label = fit(k, edge - x - 6.0 - text_width(v, size, *strong), label_size, *strong);
             if *strong && self.style.template == Template::Modern {
                 let ink = self.style.on_accent();
-                self.pdf.text_rgb(x, y, 9.5, true, &label, Align::Left, ink);
-                self.pdf.text_rgb(edge, y, 10.0, true, v, Align::Right, ink);
+                self.pdf.text_rgb(x, y, label_size, true, &label, Align::Left, ink);
+                self.pdf.text_rgb(edge, y, size, true, v, Align::Right, ink);
             } else {
-                self.pdf.text(x, y, if *strong { 9.5 } else { 8.0 }, *strong, &label, Align::Left);
+                self.pdf.text(x, y, label_size, *strong, &label, Align::Left);
                 self.pdf.text(edge, y, size, *strong, v, Align::Right);
             }
-            y += if *strong { 16.0 } else { 11.0 };
+            y += t * if *strong { 16.0 } else { 11.0 };
         }
         y
     }
@@ -256,11 +327,12 @@ impl Layout {
     }
 
     fn notes(&mut self, notes: &[String]) {
+        let k = self.style.text_k();
         for n in notes {
-            for p in wrap(n, A4_W - 2.0 * M, 8.0, false) {
-                self.ensure(10.0);
-                self.pdf.text(M, self.y, 8.0, false, &p, Align::Left);
-                self.y += 10.0;
+            for p in wrap(n, A4_W - 2.0 * M, 8.0 * k, false) {
+                self.ensure(10.0 * k);
+                self.pdf.text(M, self.y, 8.0 * k, false, &p, Align::Left);
+                self.y += 10.0 * k;
             }
             self.y += 4.0;
         }
@@ -286,12 +358,12 @@ const INFO_ROWS: usize = 24;
 
 /// Riferimenti da scrivere in testata e quelli di troppo (una differita con decine di DDT), che
 /// continuano fra le note: lì c'è il salto pagina.
-fn head_info(info: &[(String, String)]) -> (Vec<(String, String)>, Vec<String>) {
+fn head_info(info: &[(String, String)], size: f32) -> (Vec<(String, String)>, Vec<String>) {
     let mut used = 0;
     let mut shown: Vec<(String, String)> = Vec::new();
     let mut rest: Vec<(String, Vec<&str>)> = Vec::new();
     for (k, v) in info {
-        used += wrap(v, INFO_W, 8.0, false).len();
+        used += wrap(v, INFO_W, size, false).len();
         if used <= INFO_ROWS {
             shown.push((k.clone(), v.clone()));
         } else {
@@ -306,41 +378,48 @@ fn head_info(info: &[(String, String)]) -> (Vec<(String, String)>, Vec<String>) 
 
 fn letterhead(l: &mut Layout, h: &Head) {
     let room = A4_W - 2.0 * M;
-    // logo sopra i dati dell'emittente
-    if let (Some(idx), Some(img)) = (l.logo, l.style.logo.as_ref()) {
-        let ratio = img.width as f32 / img.height.max(1) as f32;
-        let (mw, mh) = (170.0_f32, 52.0_f32);
-        let (w, h) = if mw / ratio <= mh { (mw, mw / ratio) } else { (mh * ratio, mh) };
-        l.pdf.image(idx, M, M - 6.0, w, h);
-        l.y = M - 6.0 + h + 14.0;
-    }
-
+    let k = l.style.text_k();
     // titolo del documento a destra: se è lungo si rimpicciolisce
     let modern = l.style.template == Template::Modern;
     let title = h.title.to_uppercase();
-    let mut size = if modern { 17.0 } else { 15.0 };
+    let mut size = l.style.title_size.unwrap_or(if modern { 17.0 } else { 15.0 }).clamp(10.0, 24.0);
     while size > 10.0 && text_width(&title, size, true) > room * 0.6 {
         size -= 0.5;
     }
     let title = fit(&title, room * 0.6, size, true);
     let marks: Vec<String> = h.watermark.map(|w| wrap(w, room * 0.6, 9.0, true)).unwrap_or_default();
     let right = marks.iter().map(|w| text_width(w, 9.0, true)).chain([text_width(&title, size, true), text_width(&h.subtitle, 10.0, false)]).fold(0.0, f32::max);
+    // logo sopra i dati dell'emittente, oppure a destra sopra il titolo
+    let mut head = M;
+    if let (Some(idx), Some(img)) = (l.logo, l.style.logo.as_ref()) {
+        let ratio = img.width as f32 / img.height.max(1) as f32;
+        let scale = l.style.logo_scale.clamp(0.5, 2.0);
+        // a sinistra non deve arrivare al titolo
+        let (mw, mh) = ((170.0 * scale).min(if l.style.logo_right { room * 0.6 } else { (room - right - 14.0).max(150.0) }), 52.0 * scale);
+        let (w, h) = if mw / ratio <= mh { (mw, mw / ratio) } else { (mh * ratio, mh) };
+        l.pdf.image(idx, if l.style.logo_right { A4_W - M - w } else { M }, M - 6.0, w, h);
+        if l.style.logo_right {
+            head = M - 6.0 + h + 10.0;
+        } else {
+            l.y = M - 6.0 + h + 14.0;
+        }
+    }
     let tx = A4_W - M;
     if modern {
-        l.pdf.text_rgb(tx, M + 10.0, size, true, &title, Align::Right, l.style.accent_f());
+        l.pdf.text_rgb(tx, head + 10.0, size, true, &title, Align::Right, l.style.accent_f());
     } else {
-        l.pdf.text(tx, M + 10.0, size, true, &title, Align::Right);
+        l.pdf.text(tx, head + 10.0, size, true, &title, Align::Right);
     }
-    l.pdf.text(tx, M + 28.0, 10.0, false, &h.subtitle, Align::Right);
-    let mut title_bottom = M + 34.0;
+    l.pdf.text(tx, head + 28.0, 10.0, false, &h.subtitle, Align::Right);
+    let mut title_bottom = head + 34.0;
     for (i, w) in marks.iter().enumerate() {
-        l.pdf.text(tx, M + 42.0 + i as f32 * 10.0, 9.0, true, w, Align::Right);
-        title_bottom = M + 48.0 + i as f32 * 10.0;
+        l.pdf.text(tx, head + 42.0 + i as f32 * 10.0, 9.0, true, w, Align::Right);
+        title_bottom = head + 48.0 + i as f32 * 10.0;
     }
 
     // intestazione emittente: accanto al titolo la riga è più corta
     for (i, s) in h.issuer.iter().enumerate() {
-        let (size, bold, step) = if i == 0 { (13.0, true, 15.0) } else { (8.0, false, 10.0) };
+        let (size, bold, step) = if i == 0 { (13.0, true, 15.0) } else { (8.0 * k, false, 10.0 * k) };
         let width = if l.y - size < title_bottom { (room - right - 14.0).max(150.0) } else { room };
         for part in wrap(s, width, size, bold) {
             l.pdf.text(M, l.y, size, bold, &part, Align::Left);
@@ -356,16 +435,16 @@ fn letterhead(l: &mut Layout, h: &Head) {
     let boxed = |l: &mut Layout, by: f32, title: &str, lines: &[String], strong: bool| -> f32 {
         let mut parts: Vec<(String, f32, bool)> = Vec::new();
         for (i, s) in lines.iter().enumerate() {
-            let (size, bold) = if i == 0 && strong { (9.5, true) } else { (8.5, false) };
+            let (size, bold) = if i == 0 && strong { (9.5 * k, true) } else { (8.5 * k, false) };
             parts.extend(wrap(s, box_w - 12.0, size, bold).into_iter().map(|p| (p, size, bold)));
         }
-        let h = 19.0 + 10.0 * parts.len() as f32;
+        let h = 19.0 + 10.0 * k * parts.len() as f32;
         l.pdf.rect(box_x, by, box_w, h, None, true);
         l.pdf.text(box_x + 6.0, by + 11.0, 7.0, true, title, Align::Left);
-        let mut y = by + 22.0;
+        let mut y = by + 12.0 + 10.0 * k;
         for (p, size, bold) in &parts {
             l.pdf.text(box_x + 6.0, y, *size, *bold, p, Align::Left);
-            y += 10.0;
+            y += 10.0 * k;
         }
         by + h + 6.0
     };
@@ -377,15 +456,15 @@ fn letterhead(l: &mut Layout, h: &Head) {
     }
     // informazioni a sinistra (pagamento, riferimenti...)
     let mut iy = top + 14.0;
-    for (k, v) in h.info {
-        l.pdf.text(M, iy, 7.0, true, k, Align::Left);
-        for (j, part) in wrap(v, INFO_W, 8.0, false).iter().enumerate() {
+    for (label, v) in h.info {
+        l.pdf.text(M, iy, 7.0 * k, true, label, Align::Left);
+        for (j, part) in wrap(v, INFO_W, 8.0 * k, false).iter().enumerate() {
             if j > 0 {
-                iy += 9.5;
+                iy += 9.5 * k;
             }
-            l.pdf.text(M + 78.0, iy, 8.0, false, part, Align::Left);
+            l.pdf.text(M + 78.0, iy, 8.0 * k, false, part, Align::Left);
         }
-        iy += 11.0;
+        iy += 11.0 * k;
     }
     l.y = by.max(iy) + 10.0;
 }
@@ -410,11 +489,12 @@ struct LineCols {
 
 impl LineCols {
     fn new(style: &PrintStyle, doc: &PrintDoc) -> LineCols {
-        let widest = |label: &str, size: f32, cell: fn(&PrintLine) -> &str| doc.lines.iter().filter(|l| !l.is_text).map(|l| text_width(cell(l), size, false)).fold(text_width(label, 7.5, true), f32::max);
+        let k = style.text_k();
+        let widest = |label: &str, size: f32, cell: fn(&PrintLine) -> &str| doc.lines.iter().filter(|l| !l.is_text).map(|l| text_width(cell(l), size * k, false)).fold(text_width(label, 7.5 * k, true), f32::max);
         // sulla fascia dell'intestazione il testo sta un poco dentro
         let pad = if style.template == Template::Essential { 0.0 } else { 3.0 };
         let edge = A4_W - M - pad;
-        let unit_w = widest("U.M.", 7.5, |l| &l.unit).min(42.0);
+        let unit_w = widest("U.M.", 7.5, |l| &l.unit).min(42.0 * k);
         let (mut price, mut discount, total, unit);
         if doc.show_prices {
             total = if style.show_vat { edge - widest("IVA", 7.5, |l| &l.vat).max(15.0) - 8.0 } else { edge };
@@ -422,17 +502,17 @@ impl LineCols {
             discount = total - widest("Importo", 8.0, |l| &l.total) - 8.0;
             price = discount;
             if style.show_discount {
-                discount = discount.min(total - 52.0);
-                price = (discount - widest("Sc.%", 7.5, |l| &l.discount) - 8.0).min(discount - 36.0);
+                discount = discount.min(total - 52.0 * k);
+                price = (discount - widest("Sc.%", 7.5, |l| &l.discount) - 8.0).min(discount - 36.0 * k);
             }
             unit = (M + 336.0).min(price - widest("Prezzo", 8.0, |l| &l.price) - 8.0 - unit_w);
         } else {
             // senza prezzi la quantità sta in fondo a destra e la descrizione usa tutto il foglio
             (price, discount, total) = (edge, edge, edge);
-            unit = edge - unit_w.max(30.0);
+            unit = edge - unit_w.max(30.0 * k);
         }
         let qty = unit - 6.0;
-        let desc = if style.show_codes { M + 62.0 } else { M + pad };
+        let desc = if style.show_codes { M + 62.0 * k } else { M + pad };
         LineCols { code: M + pad, vat: edge, desc, desc_w: (qty - widest("Q.tà", 8.0, |l| &l.qty) - 8.0 - desc).max(100.0), qty, unit, unit_w, price, discount, total, codes: style.show_codes, prices: doc.show_prices }
     }
 
@@ -480,7 +560,8 @@ pub fn render_many(docs: &[PrintDoc]) -> Vec<u8> {
 }
 
 fn draw_doc(l: &mut Layout, doc: &PrintDoc) {
-    let (info, more) = head_info(&doc.info);
+    let (k, t) = (l.style.text_k(), l.style.totals_k());
+    let (info, more) = head_info(&doc.info, 8.0 * k);
     letterhead(
         l,
         &Head {
@@ -498,70 +579,71 @@ fn draw_doc(l: &mut Layout, doc: &PrintDoc) {
     // righe
     let cols = LineCols::new(&l.style, doc);
     cols.header(l);
-    for line in &doc.lines {
+    for (i, line) in doc.lines.iter().enumerate() {
         // le righe di solo testo non hanno importi: possono arrivare al margine
         let width = if line.is_text { A4_W - M - cols.desc } else { cols.desc_w };
-        let parts = wrap(&line.description, width, 8.0, line.is_text);
-        let codes = if cols.codes && !line.is_text { wrap(&line.code, cols.desc - cols.code - 4.0, 7.5, false) } else { Vec::new() };
+        let parts = wrap(&line.description, width, 8.0 * k, line.is_text);
+        let codes = if cols.codes && !line.is_text { wrap(&line.code, cols.desc - cols.code - 4.0, 7.5 * k, false) } else { Vec::new() };
         let count = parts.len().max(codes.len());
-        let h = 10.0 * count as f32 + 3.0;
+        let h = 10.0 * k * count as f32 + 3.0;
         // una riga resta intera, se sta in una pagina
         if l.ensure(if h <= 400.0 { h } else { 40.0 }) {
             cols.header(l);
         }
+        l.row_start(i, h);
         if !line.is_text {
             let y = l.y;
-            l.pdf.text(cols.qty, y, 8.0, false, &line.qty, Align::Right);
-            l.pdf.text(cols.unit, y, 7.5, false, &fit(&line.unit, cols.unit_w, 7.5, false), Align::Left);
+            l.pdf.text(cols.qty, y, 8.0 * k, false, &line.qty, Align::Right);
+            l.pdf.text(cols.unit, y, 7.5 * k, false, &fit(&line.unit, cols.unit_w, 7.5 * k, false), Align::Left);
             if doc.show_prices {
-                l.pdf.text(cols.price, y, 8.0, false, &line.price, Align::Right);
+                l.pdf.text(cols.price, y, 8.0 * k, false, &line.price, Align::Right);
                 if l.style.show_discount {
-                    l.pdf.text(cols.discount, y, 7.5, false, &line.discount, Align::Right);
+                    l.pdf.text(cols.discount, y, 7.5 * k, false, &line.discount, Align::Right);
                 }
-                l.pdf.text(cols.total, y, 8.0, false, &line.total, Align::Right);
+                l.pdf.text(cols.total, y, 8.0 * k, false, &line.total, Align::Right);
                 if l.style.show_vat {
-                    l.pdf.text(cols.vat, y, 7.5, false, &line.vat, Align::Right);
+                    l.pdf.text(cols.vat, y, 7.5 * k, false, &line.vat, Align::Right);
                 }
             }
         }
         for j in 0..count {
-            if l.ensure(10.0) {
+            if l.ensure(10.0 * k) {
                 cols.header(l);
             }
             if let Some(c) = codes.get(j) {
-                l.pdf.text(cols.code, l.y, 7.5, false, c, Align::Left);
+                l.pdf.text(cols.code, l.y, 7.5 * k, false, c, Align::Left);
             }
             if let Some(p) = parts.get(j) {
-                l.pdf.text(cols.desc, l.y, 8.0, line.is_text, p, Align::Left);
+                l.pdf.text(cols.desc, l.y, 8.0 * k, line.is_text, p, Align::Left);
             }
-            l.y += 10.0;
+            l.y += 10.0 * k;
         }
         l.y += 3.0;
-        l.rule(l.y - 8.8);
+        l.row_end();
     }
     l.y += 8.0;
 
     // riepilogo IVA e totali
     if doc.show_prices {
         let note_x = M + 218.0;
-        let notes: Vec<Vec<String>> = doc.vat_rows.iter().map(|(_, _, _, d)| if d.trim().is_empty() { Vec::new() } else { wrap(d, A4_W - M - 204.0 - note_x, 6.5, false) }).collect();
-        let row_h = |n: &Vec<String>| (n.len() as f32 * 7.5 + 3.5).max(11.0);
+        let notes: Vec<Vec<String>> = doc.vat_rows.iter().map(|(_, _, _, d)| if d.trim().is_empty() { Vec::new() } else { wrap(d, A4_W - M - 190.0 * t - 14.0 - note_x, 6.5, false) }).collect();
+        let row_h = |n: &Vec<String>| (n.len() as f32 * 7.5 + 3.5).max(11.0 * t);
         let vat_h: f32 = notes.iter().map(row_h).sum();
-        let tot_h: f32 = doc.totals.iter().map(|t| if t.2 { 20.0 } else { 11.0 }).sum();
+        let tot_h: f32 = doc.totals.iter().map(|r| if r.2 { 20.0 * t } else { 11.0 * t }).sum();
         l.ensure(vat_h.max(tot_h) + 24.0);
         let top = l.y;
         if !doc.vat_rows.is_empty() {
             l.band(M, 300.0, false);
-            l.pdf.text(M + 4.0, top, 7.5, true, "Aliquota", Align::Left);
-            l.pdf.text(M + 150.0, top, 7.5, true, "Imponibile", Align::Right);
-            l.pdf.text(M + 210.0, top, 7.5, true, "Imposta", Align::Right);
-            l.pdf.text(note_x, top, 7.5, true, "Note", Align::Left);
+            l.pdf.text(M + 4.0, top, 7.5 * t, true, "Aliquota", Align::Left);
+            l.pdf.text(M + 150.0, top, 7.5 * t, true, "Imponibile", Align::Right);
+            l.pdf.text(M + 210.0, top, 7.5 * t, true, "Imposta", Align::Right);
+            l.pdf.text(note_x, top, 7.5 * t, true, "Note", Align::Left);
         }
         let mut vy = top + 13.0;
         for ((a, imp, iva, _), note) in doc.vat_rows.iter().zip(&notes) {
-            l.pdf.text(M + 4.0, vy, 8.0, false, &fit(a, 140.0 - text_width(imp, 8.0, false), 8.0, false), Align::Left);
-            l.pdf.text(M + 150.0, vy, 8.0, false, imp, Align::Right);
-            l.pdf.text(M + 210.0, vy, 8.0, false, iva, Align::Right);
+            l.pdf.text(M + 4.0, vy, 8.0 * t, false, &fit(a, 140.0 - text_width(imp, 8.0 * t, false), 8.0 * t, false), Align::Left);
+            l.pdf.text(M + 150.0, vy, 8.0 * t, false, imp, Align::Right);
+            l.pdf.text(M + 210.0, vy, 8.0 * t, false, iva, Align::Right);
             for (j, p) in note.iter().enumerate() {
                 l.pdf.text(note_x, vy + j as f32 * 7.5, 6.5, false, p, Align::Left);
             }
@@ -574,22 +656,22 @@ fn draw_doc(l: &mut Layout, doc: &PrintDoc) {
     // scadenze, con il QR del bonifico accanto
     let code = doc.pay_qr.as_ref().and_then(|q| Some((qr::encode(q.payload.as_bytes())?, &q.lines)));
     if !doc.payments.is_empty() || code.is_some() {
-        let list = 20.0 + 10.0 * doc.payments.len() as f32;
+        let list = 20.0 + 10.0 * k * doc.payments.len() as f32;
         l.ensure(list.min(400.0).max(if code.is_some() { QR_SIDE + 4.0 } else { 0.0 }));
         let (top, page) = (l.y, l.pdf.page_count());
         if let Some((code, lines)) = &code {
             l.pay_box(code, lines, top - 12.0);
         }
         if !doc.payments.is_empty() {
-            l.pdf.text(M, l.y, 8.0, true, "SCADENZE", Align::Left);
-            l.y += 11.0;
+            l.pdf.text(M, l.y, 8.0 * k, true, "SCADENZE", Align::Left);
+            l.y += 11.0 * k;
         }
         for (data, mode, amount) in &doc.payments {
-            l.ensure(10.0);
-            l.pdf.text(M, l.y, 8.0, false, data, Align::Left);
-            l.pdf.text(M + 70.0, l.y, 8.0, false, &fit(mode, 212.0 - text_width(amount, 8.0, false), 8.0, false), Align::Left);
-            l.pdf.text(M + 290.0, l.y, 8.0, false, amount, Align::Right);
-            l.y += 10.0;
+            l.ensure(10.0 * k);
+            l.pdf.text(M, l.y, 8.0 * k, false, data, Align::Left);
+            l.pdf.text(M + 70.0, l.y, 8.0 * k, false, &fit(mode, 212.0 - text_width(amount, 8.0 * k, false), 8.0 * k, false), Align::Left);
+            l.pdf.text(M + 290.0, l.y, 8.0 * k, false, amount, Align::Right);
+            l.y += 10.0 * k;
         }
         l.y += 6.0;
         if code.is_some() && l.pdf.page_count() == page {
@@ -1154,6 +1236,51 @@ mod tests {
         assert!(placed(&with).iter().any(|t| t.text.contains("Paga con il QR")));
         d.pay_qr = None;
         assert!(render(&d).len() + 5000 < with.len(), "il codice è disegnato");
+    }
+
+    /// Con ogni misura e ogni tipo di riga la pagina resta ordinata e non si perde niente.
+    #[test]
+    fn misure_e_righe_a_scelta() {
+        let mut bytes = Vec::new();
+        let mut enc = png::Encoder::new(&mut bytes, 30, 10);
+        enc.set_color(png::ColorType::Grayscale);
+        enc.write_header().unwrap().write_image_data(&[90; 300]).unwrap();
+        let logo = Image::from_bytes(&bytes).unwrap();
+        for template in [Template::Classic, Template::Modern, Template::Essential] {
+            for (text_size, title_size, rows, logo_right, logo_scale) in [(7.0, 12.0, RowStyle::Plain, false, 0.5), (9.0, 20.0, RowStyle::Striped, true, 1.0), (10.0, 24.0, RowStyle::Striped, false, 2.0), (10.0, 24.0, RowStyle::Lines, true, 2.0)] {
+                for (prices, codes) in [(true, true), (false, true)] {
+                    let mut d = crowded(template, prices, codes);
+                    d.style = PrintStyle { text_size, title_size: Some(title_size), rows, logo_right, logo_scale, logo: Some(logo.clone()), ..d.style };
+                    let pdf = render(&d);
+                    let what = format!("{:?} corpo {} logo a destra {} prezzi {}", template, text_size, logo_right, prices);
+                    assert_tidy(&pdf, &what);
+                    let all = placed(&pdf);
+                    let has = |s: &str| all.iter().any(|t| t.text.contains(s));
+                    assert!(has("Ultima riga"), "{}", what);
+                    assert_eq!(has("modificazioni"), prices, "{}", what);
+                    assert_eq!(has("Totale documento"), prices, "{}: voce del totale intera", what);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn colori_a_scelta() {
+        let mut d = crowded(Template::Classic, true, true);
+        let count = |d: &PrintDoc, s: &str| String::from_utf8_lossy(&render(d)).matches(s).count();
+        // senza scelte il modello classico non usa colori per i testi
+        assert_eq!(count(&d, " rg\n"), 0);
+        d.style.ink = Some((255, 0, 0));
+        d.style.line = Some((0, 255, 0));
+        d.style.fill = Some((0, 0, 255));
+        assert_eq!(count(&d, "1.000 0.000 0.000 rg\n"), count(&d, "BT /F"), "tutti i testi");
+        assert!(count(&d, "0.000 1.000 0.000 RG") > 70, "linee e riquadri");
+        assert!(count(&d, "0.000 0.000 1.000 rg") > 0, "fondi");
+        // il QR resta nero, altrimenti non si legge
+        assert!(count(&d, "0.000 g") > 100);
+        // righe alternate: un fondo ogni due righe
+        d.style = PrintStyle { rows: RowStyle::Striped, ..Default::default() };
+        assert_eq!(count(&d, "0.950 0.950 0.950 rg"), 36);
     }
 
     #[test]

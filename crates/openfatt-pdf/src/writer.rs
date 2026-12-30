@@ -244,6 +244,9 @@ impl Image {
     }
 }
 
+/// Colore: rosso, verde e blu da 0 a 1.
+pub type Rgb = (f32, f32, f32);
+
 #[derive(Default)]
 pub struct Pdf {
     pages: Vec<Vec<u8>>,
@@ -253,6 +256,9 @@ pub struct Pdf {
     w: f32,
     h: f32,
     images: Vec<Image>,
+    /// Colore di testi e linee quando non è indicato; None = nero
+    pub ink: Option<Rgb>,
+    pub stroke: Option<Rgb>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -297,9 +303,9 @@ impl Pdf {
     }
 
     /// Testo colorato (r, g, b da 0 a 1).
-    pub fn text_rgb(&mut self, x: f32, y: f32, size: f32, bold: bool, s: &str, align: Align, rgb: (f32, f32, f32)) {
+    pub fn text_rgb(&mut self, x: f32, y: f32, size: f32, bold: bool, s: &str, align: Align, rgb: Rgb) {
         self.current.extend(format!("q {:.3} {:.3} {:.3} rg\n", rgb.0, rgb.1, rgb.2).into_bytes());
-        self.text(x, y, size, bold, s, align);
+        self.show(x, y, size, bold, s, align);
         self.current.extend(b"Q\n");
     }
 
@@ -340,6 +346,16 @@ impl Pdf {
         if s.is_empty() {
             return;
         }
+        match self.ink {
+            Some(rgb) => self.text_rgb(x, y, size, bold, s, align, rgb),
+            None => self.show(x, y, size, bold, s, align),
+        }
+    }
+
+    fn show(&mut self, x: f32, y: f32, size: f32, bold: bool, s: &str, align: Align) {
+        if s.is_empty() {
+            return;
+        }
         let w = text_width(s, size, bold);
         let x = match align {
             Align::Left => x,
@@ -354,12 +370,19 @@ impl Pdf {
     }
 
     pub fn line(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, width: f32) {
+        if let Some(rgb) = self.stroke {
+            return self.line_rgb(x1, y1, x2, y2, width, rgb);
+        }
         self.current
             .extend(format!("{:.2} w {:.2} {:.2} m {:.2} {:.2} l S\n", width, x1, self.h - y1, x2, self.h - y2).into_bytes());
     }
 
     pub fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, gray_fill: Option<f32>, stroke: bool) {
         let mut s = String::new();
+        let color = self.stroke.filter(|_| stroke);
+        if let Some((r, g, b)) = color {
+            s.push_str(&format!("q {:.3} {:.3} {:.3} RG ", r, g, b));
+        }
         if let Some(g) = gray_fill {
             s.push_str(&format!("{:.3} g ", g));
         }
@@ -370,7 +393,7 @@ impl Pdf {
             (false, true) => "S",
             (false, false) => "n",
         });
-        s.push_str(" 0 g\n");
+        s.push_str(if color.is_some() { " Q\n" } else { " 0 g\n" });
         self.current.extend(s.into_bytes());
     }
 

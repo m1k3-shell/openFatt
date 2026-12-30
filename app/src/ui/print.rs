@@ -6,6 +6,7 @@ use openfatt_pdf::labels;
 
 use super::edited::Edited;
 use super::theme::{self, icon};
+use super::widgets;
 use super::{Ctx, Msgs};
 use crate::printing::{self, KindPrint, LabelItem, PrintSettings};
 use crate::services;
@@ -30,6 +31,26 @@ pub fn save_settings(cx: &mut Ctx, d: &mut Edited<PrintSettings>) -> bool {
         d.close();
     }
     ok
+}
+
+/// Un colore facoltativo: vuoto vuol dire quello del modello (`base` è solo il punto di partenza).
+fn color_row(ui: &mut egui::Ui, name: &str, value: &mut String, base: &str) {
+    ui.horizontal(|ui| {
+        ui.label(name);
+        let (r, g, b) = printing::parse_hex(value).or_else(|| printing::parse_hex(base)).unwrap_or_default();
+        let mut rgb = [r, g, b];
+        if super::colors::button(ui, &mut rgb).changed() {
+            *value = format!("#{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2]);
+        }
+        if value.is_empty() {
+            ui.label(theme::muted("del modello"));
+        } else {
+            ui.label(theme::muted(value.as_str()));
+            if ui.small_button("Predefinito").clicked() {
+                value.clear();
+            }
+        }
+    });
 }
 
 pub fn settings_tab(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut SettingsState) {
@@ -57,6 +78,32 @@ pub fn settings_tab(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut SettingsState) {
                     s.accent = format!("#{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2]);
                 }
                 ui.label(theme::muted(&s.accent));
+            });
+            for (name, value, base) in [("Testi", &mut s.ink, "#000000"), ("Linee", &mut s.line, "#bfbfbf"), ("Fondi", &mut s.fill, "#e6e6e6")] {
+                color_row(ui, name, value, base);
+            }
+            for w in printing::color_warnings(s) {
+                ui.label(RichText::new(w).color(theme::WARNING));
+            }
+            ui.add_space(6.0);
+            ui.label(theme::medium("Righe della tabella"));
+            ui.horizontal_wrapped(|ui| {
+                for (id, name) in [("linee", "con linee"), ("alternate", "alternate"), ("nessuna", "senza linee")] {
+                    theme::choice(ui, &mut s.rows, id.to_string(), name);
+                }
+            });
+            ui.add_space(6.0);
+            ui.label(theme::medium("Caratteri"));
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Testo");
+                ui.add(widgets::drag(&mut s.text_size).speed(0.05).range(7.0..=10.0).suffix(" pt"));
+                let mut own = s.title_size > 0.0;
+                if ui.checkbox(&mut own, "titolo su misura").changed() {
+                    s.title_size = if own { 17.0 } else { 0.0 };
+                }
+                if own {
+                    ui.add(widgets::drag(&mut s.title_size).speed(0.1).range(12.0..=24.0).suffix(" pt"));
+                }
             });
             ui.add_space(6.0);
             ui.label(theme::medium("Colonne e numerazione"));
@@ -86,6 +133,13 @@ pub fn settings_tab(ui: &mut egui::Ui, cx: &mut Ctx, st: &mut SettingsState) {
                 }
             }
             ui.checkbox(&mut s.show_logo, "stampa il logo in testata");
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Posizione");
+                theme::choice(ui, &mut s.logo_right, false, "a sinistra");
+                theme::choice(ui, &mut s.logo_right, true, "a destra");
+                ui.label("Misura");
+                ui.add(widgets::drag(&mut s.logo_percent).speed(1.0).range(50..=200).suffix("%"));
+            });
             ui.horizontal(|ui| {
                 if theme::button(ui, icon::UPLOAD_SIMPLE, "Scegli immagine...").clicked() {
                     if let Some(p) = rfd::FileDialog::new().add_filter("Immagini", &["png", "jpg", "jpeg"]).pick_file() {
